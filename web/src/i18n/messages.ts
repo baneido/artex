@@ -2,6 +2,7 @@ import { chatUIMessages } from "./chat-ui-messages";
 import { errorMessages } from "./error-messages";
 import { findingMessages } from "./finding-messages";
 import { inlineEditorMessages } from "./inline-editor-messages";
+import jaMessages from "./ja.json";
 import { notifyMessages } from "./notify-messages";
 import { overviewMessages } from "./overview-messages";
 import { scheduleMessages } from "./schedule-messages";
@@ -294,8 +295,9 @@ const statuses: Record<string, readonly (readonly [string, string])[]> = {
   ],
 };
 
-export const resources: { en: { translation: Record<string, string> } } = {
+export const resources: Record<"en" | "ja", { translation: Record<string, string> }> = {
   en: { translation: { ...messages } },
+  ja: { translation: jaMessages as Record<string, string> },
 };
 
 for (const [domain, entries] of Object.entries(statuses)) {
