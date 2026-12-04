@@ -402,8 +402,8 @@ FROM task_llm_profiles WHERE task_id=$1 ORDER BY position`, taskID)
 // ReplaceTaskLLMProfiles atomically replaces and resets the explicit task chain.
 // activeProfileID=0 selects the first entry. An empty list restores the existing
 // agent-binding/global fallback behavior.
-// 終態（done/failed/timeout）のタスクも連鎖の変更を許す。タスク終了後も主 Agent の対話はこの連鎖を通る。
-// 連鎖上のモデルが使えないときは替えられなければならない。そうでないと、完了したタスクはもう対話できない。
+// Tasks in a terminal state (done/failed/timeout) may change the chain too: after a task ends, main agent conversations still go through this chain,
+// and it must be replaceable when a model on the chain is unavailable, otherwise a finished task could never be interacted with again.
 func (d *DB) ReplaceTaskLLMProfiles(taskID int64, profileIDs []int64, activeProfileID int64) error {
 	tx, err := d.Begin()
 	if err != nil {

@@ -101,23 +101,23 @@ func ParseScopeInput(input ScopeInput) (ParsedScope, error) {
 			return rule, err
 		}
 		if rule.Kind != kind {
-			return ParsedScope{Kind: kind, Raw: raw}, fmt.Errorf("%q は有効な %s の範囲ではありません", raw, kind)
+			return ParsedScope{Kind: kind, Raw: raw}, fmt.Errorf("%q is not a valid %s scope", raw, kind)
 		}
 		return rule, nil
 	case "icp":
 		value := NormalizeICP(raw)
 		if value == "" {
-			return ParsedScope{Kind: kind, Raw: raw}, fmt.Errorf("ICP は空にできません")
+			return ParsedScope{Kind: kind, Raw: raw}, fmt.Errorf("ICP must not be empty")
 		}
 		return ParsedScope{Kind: kind, Value: value, Raw: raw}, nil
 	case "keyword":
 		value := normalizeKeyword(raw)
 		if value == "" {
-			return ParsedScope{Kind: kind, Raw: raw}, fmt.Errorf("企業キーワードは空にできません")
+			return ParsedScope{Kind: kind, Raw: raw}, fmt.Errorf("company keyword must not be empty")
 		}
 		return ParsedScope{Kind: kind, Value: value, Raw: raw}, nil
 	default:
-		return ParsedScope{Kind: kind, Raw: raw}, fmt.Errorf("未対応の範囲種別: %s", kind)
+		return ParsedScope{Kind: kind, Raw: raw}, fmt.Errorf("unsupported scope type: %s", kind)
 	}
 }
 
@@ -127,7 +127,7 @@ func ParseScopeInput(input ScopeInput) (ParsedScope, error) {
 func ParseAutoScopeLine(line string) (ParsedScope, error) {
 	raw := strings.TrimSpace(line)
 	if raw == "" {
-		return ParsedScope{}, fmt.Errorf("空行")
+		return ParsedScope{}, fmt.Errorf("empty line")
 	}
 
 	if _, _, err := net.ParseCIDR(raw); err == nil {
@@ -139,12 +139,12 @@ func ParseAutoScopeLine(line string) (ParsedScope, error) {
 	if slash := strings.LastIndexByte(raw, '/'); slash > 0 {
 		address := strings.TrimSpace(raw[:slash])
 		if net.ParseIP(address) != nil || looksLikeIPAddress(address) {
-			return ParsedScope{Raw: raw}, fmt.Errorf("無効な CIDR: %s", raw)
+			return ParsedScope{Raw: raw}, fmt.Errorf("invalid CIDR: %s", raw)
 		}
 	}
 
 	if looksLikeIPAddress(raw) {
-		return ParsedScope{Raw: raw}, fmt.Errorf("無効な IP: %s", raw)
+		return ParsedScope{Raw: raw}, fmt.Errorf("invalid IP: %s", raw)
 	}
 
 	looksLikeDomain := strings.Contains(raw, "://") ||
@@ -152,9 +152,9 @@ func ParseAutoScopeLine(line string) (ParsedScope, error) {
 	if looksLikeDomain {
 		return ParseScopeLine(raw)
 	}
-	// ICP 届出番号そのものには点がない（例: 京ICP备12345678号-1）。点のある文はドメインやバージョン番号が混ざっていることが多く、
-	// ICP として保存すると、どの資産にも一致しない死んだルールになる。ICP の所属は完全一致
-	// （companies.go の kind='icp' の所属照会を参照）なので、この種の文はキーワードにする。
+	// An ICP filing number itself contains no dot (e.g. 京ICP备12345678号-1). Text with a dot most likely has a domain or version number mixed in;
+	// storing it as ICP would only yield a dead rule that never matches any asset - ICP attribution uses exact
+	// equality (see the kind='icp' attribution query in companies.go), so such text is classified as a keyword.
 	lower := strings.ToLower(raw)
 	if !strings.ContainsAny(raw, ".．。") &&
 		(strings.Contains(lower, "icp") || strings.Contains(raw, "备案")) {
@@ -166,7 +166,7 @@ func ParseAutoScopeLine(line string) (ParsedScope, error) {
 func scopeHostname(raw string) (string, error) {
 	candidate := strings.TrimSpace(raw)
 	if candidate == "" {
-		return "", fmt.Errorf("ホスト名が空です")
+		return "", fmt.Errorf("hostname is empty")
 	}
 	if strings.HasPrefix(candidate, "//") {
 		candidate = "http:" + candidate
@@ -176,13 +176,13 @@ func scopeHostname(raw string) (string, error) {
 	parsed, err := url.Parse(candidate)
 	if err != nil || parsed.Host == "" {
 		if err == nil {
-			err = fmt.Errorf("ホスト名がありません")
+			err = fmt.Errorf("missing hostname")
 		}
 		return "", err
 	}
 	host := strings.TrimSuffix(strings.TrimSpace(parsed.Hostname()), ".")
 	if host == "" {
-		return "", fmt.Errorf("ホスト名が空です")
+		return "", fmt.Errorf("hostname is empty")
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		return ip.String(), nil
@@ -193,19 +193,19 @@ func scopeHostname(raw string) (string, error) {
 	}
 	host = strings.ToLower(host)
 	if len(host) > 253 {
-		return "", fmt.Errorf("ドメインが 253 文字を超えています")
+		return "", fmt.Errorf("domain exceeds 253 characters")
 	}
 	labels := strings.Split(host, ".")
 	if len(labels) < 2 {
-		return "", fmt.Errorf("ドメインには 2 つ以上のラベルが必要です")
+		return "", fmt.Errorf("domain needs at least two labels")
 	}
 	for _, label := range labels {
 		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-			return "", fmt.Errorf("ドメインのラベルが無効です")
+			return "", fmt.Errorf("invalid domain label")
 		}
 		for _, r := range label {
 			if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-') {
-				return "", fmt.Errorf("ドメインに無効な文字が含まれています")
+				return "", fmt.Errorf("domain contains invalid characters")
 			}
 		}
 	}
@@ -219,16 +219,16 @@ func ParseScopeLine(line string) (ParsedScope, error) {
 	raw := strings.TrimSpace(line)
 	r := ParsedScope{Raw: raw}
 	if raw == "" {
-		return r, fmt.Errorf("空行")
+		return r, fmt.Errorf("empty line")
 	}
 	// CIDR first because URL parsing treats its slash as a path separator.
 	if _, ipnet, err := net.ParseCIDR(raw); err == nil {
 		ones, bits := ipnet.Mask.Size()
 		if bits == 32 && ones < 16 {
-			return r, fmt.Errorf("ネットワーク帯が広すぎます(IPv4 は /16 以上が必要): %s", raw)
+			return r, fmt.Errorf("network range too wide (IPv4 requires >= /16): %s", raw)
 		}
 		if bits == 128 && ones < 32 {
-			return r, fmt.Errorf("ネットワーク帯が広すぎます(IPv6 は /32 以上が必要): %s", raw)
+			return r, fmt.Errorf("network range too wide (IPv6 requires >= /32): %s", raw)
 		}
 		r.Kind, r.Net = "cidr", ipnet.String()
 		return r, nil
@@ -245,7 +245,7 @@ func ParseScopeLine(line string) (ParsedScope, error) {
 	}
 	host, err := scopeHostname(raw)
 	if err != nil {
-		return r, fmt.Errorf("有効なドメイン/IP/CIDR として認識できません: %s", raw)
+		return r, fmt.Errorf("not recognized as a valid domain/IP/CIDR: %s", raw)
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		r.Kind = "ip"
@@ -257,15 +257,15 @@ func ParseScopeLine(line string) (ParsedScope, error) {
 		return r, nil
 	}
 	if looksLikeIPAddress(host) {
-		return r, fmt.Errorf("無効な IP: %s", raw)
+		return r, fmt.Errorf("invalid IP: %s", raw)
 	}
 	if strings.Contains(raw, "-") && strings.Count(raw, ".") >= 6 {
-		return r, fmt.Errorf("IP の範囲は CIDR で指定してください(例 1.2.3.0/24): %s", raw)
+		return r, fmt.Errorf("use CIDR notation for IP ranges (e.g. 1.2.3.0/24): %s", raw)
 	}
 	// Domain (registrable). Reject bare TLDs / public suffixes.
 	d := DomainKey(host)
 	if suf, icann := publicsuffix.PublicSuffix(d); icann && suf == d {
-		return r, fmt.Errorf("TLD だけを範囲に使うことはできません: %s", raw)
+		return r, fmt.Errorf("a bare TLD cannot be used as a scope: %s", raw)
 	}
 	r.Kind, r.Domain = "domain", d
 	return r, nil

@@ -1,14 +1,17 @@
 package notify
 
-// Snapshot は notification_events.snapshot という JSONB 列の契約です。書き手は db 層の
-// 脆弱性保存トランザクション、読み手は server 層の配信エンジンとフィルタ一致です。このパッケージに置くのは、
-// これが「通知ドメイン」のペイロードだからです。db はシリアライズするだけで、フィールドの意味は知りません。
+// Snapshot is the contract of the notification_events.snapshot JSONB column. The writer is
+// the db layer's finding-persist transaction; the readers are the server layer's delivery
+// engine and filter matching. It is defined in this package because it is a payload of the
+// "notification domain": db only serializes it and does not understand the fields.
 //
-// 脆弱性フィールドを冗長に保存し、描画時に引き直さない理由: 脆弱性は後から名前、深刻度、状態を変えられます。
-// 通知の内容は事案当時の結論を反映する必要があります。引き直すと「後から low に変えられた」という
-// 危険な誤解を生みます。fan-out と描画も、findings、tasks、assets の 3 表を JOIN せずに済みます。
+// Why the finding fields are stored redundantly instead of looked up at render time: a
+// finding can later be renamed, re-rated or change status, while the pushed content should
+// reflect the conclusion **at the time of the event** - a lookup would yield the dangerously
+// misleading "later changed to low". It also means fan-out and rendering do not have to
+// JOIN the findings/tasks/assets tables.
 type Snapshot struct {
-	// イベント種別: finding_created / finding_status_changed
+	// Event kind: finding_created / finding_status_changed
 	Kind      string  `json:"kind"`
 	FindingID int64   `json:"finding_id"`
 	TaskID    int64   `json:"task_id"`
@@ -17,33 +20,35 @@ type Snapshot struct {
 	Severity  string  `json:"severity"`
 	Summary   string  `json:"summary"`
 	AssetIDs  []int64 `json:"asset_ids"`
-	// kind=finding_status_changed のときだけ空ではありません。
+	// Non-empty only when kind=finding_status_changed.
 	FromStatus string `json:"from_status,omitempty"`
 	ToStatus   string `json:"to_status,omitempty"`
 }
 
-// Item は配信待ちの脆弱性 1 件で、チャネルの描画に使います。
+// Item is one finding to be pushed, for channels to render.
 type Item struct {
 	FindingID int64
 	Name      string
 	VulnClass string
 	Severity  string
 	Summary   string
-	// Assets は解決済みの資産の表示名（ドメインや IP）です。server 層が埋めます。
-	// このパッケージはデータベースに触らないので、名前は取れません。
+	// Assets holds the resolved asset display names (e.g. domain/IP). Filled in by the
+	// server layer - this package never touches the database and cannot get the names.
 	Assets []string
-	// DetailURL は脆弱性詳細への戻りリンクです。空は public_base_url 未設定で、描画時に省きます。
+	// DetailURL is the link back to the finding detail; empty means public_base_url is not
+	// configured, and it is omitted when rendering.
 	DetailURL string
-	// 状態変更イベント専用です。両方とも空でないとき「未対応 から 修正済み」と描画します。
+	// Status-change events only; when both are non-empty it renders as "Pending → Fixed".
 	FromStatus string
 	ToStatus   string
 }
 
-// IsStatusChange は、この項目が状態変更イベントかを報告します。
+// IsStatusChange reports whether the item is a status-change event.
 func (i Item) IsStatusChange() bool { return i.FromStatus != "" || i.ToStatus != "" }
 
-// Title は項目の表示タイトルを返します。人が付けた name を優先し、無ければ脆弱性種別 vulnclass に戻ります。
-// どちらも空のときはプレースホルダを使い、空のタイトルは出しません。
+// Title returns the item's display title: the human-assigned name first, falling back to
+// the vulnerability class vulnclass, and a placeholder when both are empty - an empty title
+// is never emitted.
 func (i Item) Title() string {
 	if i.Name != "" {
 		return i.Name
@@ -51,19 +56,23 @@ func (i Item) Title() string {
 	if i.VulnClass != "" {
 		return i.VulnClass
 	}
-	return "(名称未設定の脆弱性)"
+	return "(unnamed finding)"
 }
 
-// Message はチャネル送信 1 回分の内容です。
+// Message is the full content of one channel send.
 type Message struct {
-	// 単発のときは長さ 1、まとめ（digest）のときは 1 バッチです。
-	// 空スライスは不正です。呼び出し側は 1 件以上を保証します。
+	// Length 1 for a single push; a whole batch for a digest push.
+	// An empty slice is invalid; the caller must guarantee at least one item.
 	Items []Item
-	// Batch=true のときまとめメッセージとして描画します（タイトルを変え、時間窓と件数を付けます）。
+	// When Batch=true it is rendered as a digest message (different title, with the time
+	// window and item count).
 	Batch bool
-	// WindowMinutes はまとめの周期（分）です。Batch=true のときの文面「直近 N 分」にだけ使います。
-	// 描画時に time.Since を計算せず、設定から明示的に渡します。描画を決定的にしてテストしやすくするためです。
+	// WindowMinutes is the digest period in minutes, used only when Batch=true for the
+	// "last N minutes" wording. It is deliberately passed in explicitly from config rather
+	// than computed with time.Since at render time: rendering stays deterministic, which
+	// keeps it testable.
 	WindowMinutes int
-	// HomeURL はプラットフォーム画面のアドレス（グローバルな public_base_url）です。空なら画面への入口は付けません。
+	// HomeURL is the platform console address (the global public_base_url); when empty no
+	// console link is included.
 	HomeURL string
 }

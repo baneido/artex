@@ -52,7 +52,7 @@ func verifyFile(path, hash string, length int64) error {
 		return err
 	}
 	if n != length || hex.EncodeToString(h.Sum(nil)) != hash {
-		return fmt.Errorf("証拠本文の検証に失敗しました: %s", hash)
+		return fmt.Errorf("evidence body verification failed: %s", hash)
 	}
 	return nil
 }
@@ -76,10 +76,10 @@ func (s *Store) writeBody(r io.Reader, expectedLength int64, expectedHash string
 	}
 	hash = hex.EncodeToString(h.Sum(nil))
 	if n != expectedLength {
-		return "", fmt.Errorf("本文が不完全です。想定は %d バイトで、読み取ったのは %d バイトです", expectedLength, n)
+		return "", fmt.Errorf("incomplete body: expected %d bytes, read %d bytes", expectedLength, n)
 	}
 	if expectedHash != "" && expectedHash != hash {
-		return "", errors.New("元のトラフィック本文のハッシュが一致しません")
+		return "", errors.New("raw traffic body hash mismatch")
 	}
 	if err = f.Sync(); err != nil {
 		return "", err
@@ -249,7 +249,7 @@ func (s *Store) OpenBody(snapshot db.TrafficEvidenceSnapshot, side string) (*os.
 	if side == "response" {
 		hash, length = snapshot.RespHash, snapshot.RespLen
 	} else if side != "request" {
-		return nil, 0, errors.New("side は request または response にしてください")
+		return nil, 0, errors.New("side must be request or response")
 	}
 	path, err := hashPath(s.Dir, hash)
 	if err != nil {
@@ -317,7 +317,7 @@ func (s *Store) WithInstalledSnapshots(ctx context.Context, snapshots []db.Traff
 	return s.DB.WithEvidenceTx(ctx, func(*sql.Tx) error {
 		for _, v := range snapshots {
 			if v.ID != db.TrafficSnapshotID(v) {
-				return errors.New("アーカイブした証拠スナップショットのメタデータハッシュが一致しません")
+				return errors.New("archived evidence snapshot metadata hash mismatch")
 			}
 			for _, body := range []struct {
 				hash   string

@@ -1,5 +1,5 @@
 const TOKEN_KEY = "artex_token";
-const COOKIE_MAX_AGE = 7 * 24 * 60 * 60; // 7 天（秒）
+const COOKIE_MAX_AGE = 7 * 24 * 60 * 60; // 7 days (seconds)
 
 export interface CurrentUser {
   id: string;
@@ -13,13 +13,13 @@ export interface CurrentUser {
 export const auth = {
   getToken(): string | null {
     if (typeof window === "undefined") return null;
-    // Mock demo。本物のログインはなく、仮トークンを返してルートガードを通し、メイン画面へ入る。
+    // Mock demo: no real login; return a fake token so the route guard passes and goes straight to the main UI.
     return localStorage.getItem(TOKEN_KEY) ?? (process.env.NEXT_PUBLIC_MOCK === "1" ? "mock-demo" : null);
   },
 
   setToken(token: string): void {
     localStorage.setItem(TOKEN_KEY, token);
-    // cookie も同時に書き、Next.js middleware がサーバー側で読めるようにする
+    // Also write a cookie so the Next.js middleware can read it server-side
     document.cookie = `${TOKEN_KEY}=${encodeURIComponent(token)}; path=/; max-age=${COOKIE_MAX_AGE}; SameSite=Lax`;
   },
 
@@ -28,7 +28,7 @@ export const auth = {
     document.cookie = `${TOKEN_KEY}=; path=/; max-age=0`;
   },
 
-  // JWT payload の sub から現在のユーザーを取り出す。表示専用で、署名は検証しない。
+  // Parse the current user from the JWT payload's sub field; display only, no signature verification.
   getCurrentUser(): CurrentUser | null {
     const token = this.getToken();
     if (!token) return null;

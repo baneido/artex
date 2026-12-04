@@ -1,15 +1,17 @@
 "use client";
-
 import * as React from "react";
 
 import { ExplorationGraph } from "@/components/exploration-graph";
+import { useUITranslation } from "@/i18n/use-ui-translation";
 import { api } from "@/lib/api";
 import type { Edge, TaskNode } from "@/lib/types";
 
 // FindingLineageView renders the exploration sub-graph from the task's initial
-// node down to this finding's node — the same 攻撃経路図 canvas as the task graph,
+// node down to this finding's node — the same attack-chain graph canvas as the task graph,
 // scoped to just this finding's lineage.
 export function FindingLineageView({ findingId }: { findingId: string }) {
+  const { ui } = useUITranslation();
+
   const [nodes, setNodes] = React.useState<TaskNode[]>([]);
   const [edges, setEdges] = React.useState<Edge[]>([]);
   const [loaded, setLoaded] = React.useState(false);
@@ -33,11 +35,7 @@ export function FindingLineageView({ findingId }: { findingId: string }) {
   }, [findingId]);
 
   if (loaded && nodes.length === 0) {
-    return (
-      <p className="text-muted-foreground p-6 text-sm">
-        表示できるチェーンがありません（この脆弱性が探索ノードに関連付けられていないか、所属タスクが削除されています）。
-      </p>
-    );
+    return <p className="text-muted-foreground p-6 text-sm">{ui("screen.081f5367ee5cc5")}</p>;
   }
 
   return (
@@ -45,7 +43,7 @@ export function FindingLineageView({ findingId }: { findingId: string }) {
       nodes={nodes}
       edges={edges}
       className="h-[68vh]"
-      emptyHint={loaded ? "チェーンなし" : "読み込み中…"}
+      emptyHint={loaded ? ui("screen.8a14e9e5a50155") : ui("screen.4927a53bcc886a")}
     />
   );
 }

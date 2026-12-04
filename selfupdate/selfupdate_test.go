@@ -10,8 +10,8 @@ import (
 	"testing"
 )
 
-// testPaths は隔離したアップデート用ディレクトリを作る。ResolvePaths() を直接使ってはいけない。
-// テストバイナリ自身を指し、実行すると go test の実行ファイルの名前が変わる。
+// testPaths builds an isolated upgrade directory. ResolvePaths() cannot be used directly -- it would point at the test
+// binary itself, and running it would rename the go test executable.
 func testPaths(t *testing.T) Paths {
 	t.Helper()
 	dir := t.TempDir()
@@ -25,13 +25,13 @@ func testPaths(t *testing.T) Paths {
 	}
 }
 
-// fakeBin は実行できるシェルスクリプトを書き、artex の代わりにする。smokeTest は -h で起動して終了コードを見るだけなので、
-// スクリプトで足りる。本物のバイナリをコンパイルするよりずっと速い。
+// fakeBin writes an executable shell script that poses as artex. smokeTest only launches it with -h and checks the exit code,
+// so a script is entirely sufficient, and far faster than compiling a real binary.
 func fakeBin(t *testing.T, path, marker string, exitCode int) {
 	t.Helper()
 	script := "#!/bin/sh\necho " + marker + "\nexit " + itoa(exitCode) + "\n"
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
-		t.Fatalf("仮のバイナリ %s を書けない: %v", path, err)
+		t.Fatalf("write fake binary %s: %v", path, err)
 	}
 }
 
@@ -42,16 +42,16 @@ func itoa(n int) string {
 	return string(rune('0' + n))
 }
 
-// stage は bin を「一時保存済みで、入れ替え待ち」の形にする。artex.new とその検証和を書く。
+// stage arranges bin to look "staged and awaiting swap": it writes artex.new and its checksum.
 func stage(t *testing.T, p Paths, marker string, exitCode int) {
 	t.Helper()
 	fakeBin(t, p.New, marker, exitCode)
 	sum, err := fileSHA256(p.New)
 	if err != nil {
-		t.Fatalf("検証和を計算できない: %v", err)
+		t.Fatalf("compute checksum: %v", err)
 	}
 	if err := os.WriteFile(p.Sum, []byte(sum), 0o644); err != nil {
-		t.Fatalf("検証和を書けない: %v", err)
+		t.Fatalf("write checksum: %v", err)
 	}
 }
 
@@ -59,7 +59,7 @@ func readAll(t *testing.T, path string) string {
 	t.Helper()
 	b, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("%s を読めない: %v", path, err)
+		t.Fatalf("read %s: %v", path, err)
 	}
 	return string(b)
 }
@@ -67,7 +67,7 @@ func readAll(t *testing.T, path string) string {
 func requireUnix(t *testing.T) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
-		t.Skip("仮のバイナリは sh スクリプトなので、Windows では実行できない")
+		t.Skip("the fake binary is an sh script and cannot run on Windows")
 	}
 }
 
@@ -80,11 +80,11 @@ func TestCompareVersions(t *testing.T) {
 		{"0.3.7", "0.3.8", -1, true},
 		{"0.3.8", "0.3.7", 1, true},
 		{"0.3.7", "0.3.7", 0, true},
-		{"v0.3.7", "0.3.8", -1, true}, // build.sh は v を外し、tag は v を付ける。どちらも認識する
+		{"v0.3.7", "0.3.8", -1, true}, // build.sh strips the v and the tag carries it; both must be accepted
 		{"0.3.7", "v0.3.7", 0, true},
-		{"0.9.0", "0.10.0", -1, true}, // 辞書順にはせず、数値で比べる
+		{"0.9.0", "0.10.0", -1, true}, // compared numerically, not lexicographically
 		{"1.0.0", "0.99.99", 1, true},
-		// 開発ビルドは比較できないと判定する。比較できると、正式版が未コミットの変更を上書きする。
+		// Development builds must be judged non-comparable, or a release would overwrite uncommitted changes.
 		{"dev", "0.3.8", 0, false},
 		{"0.3.7-2-gabc1234", "0.3.8", 0, false},
 		{"0.3.7-dirty", "0.3.8", 0, false},
@@ -94,11 +94,11 @@ func TestCompareVersions(t *testing.T) {
 	for _, c := range cases {
 		got, ok := CompareVersions(c.a, c.b)
 		if ok != c.comparable {
-			t.Errorf("CompareVersions(%q,%q) comparable=%v、期待は %v", c.a, c.b, ok, c.comparable)
+			t.Errorf("CompareVersions(%q,%q) comparable=%v, want %v", c.a, c.b, ok, c.comparable)
 			continue
 		}
 		if ok && got != c.want {
-			t.Errorf("CompareVersions(%q,%q)=%d、期待は %d", c.a, c.b, got, c.want)
+			t.Errorf("CompareVersions(%q,%q)=%d, want %d", c.a, c.b, got, c.want)
 		}
 	}
 }
@@ -108,17 +108,17 @@ func TestResolvePathsNaming(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolvePaths: %v", err)
 	}
-	// 重要な不変条件。アップデート用のファイルは、すべて実行ファイルと同じディレクトリに置く。CWD に落ちると、サービスとしての実行
-	// （作業ディレクトリが / のことがある）で、入れ替えが完全に効かなくなる。
+	// Key invariant: every upgrade file sits in the same directory as the executable. Landing in CWD would completely break the swap
+	// when running as a service (where the working directory may be /).
 	for name, path := range map[string]string{"New": p.New, "Sum": p.Sum, "Old": p.Old, "Marker": p.Marker} {
 		if filepath.Dir(path) != p.Dir {
-			t.Errorf("%s が実行ファイルのディレクトリに無い: %s (期待 %s)", name, path, p.Dir)
+			t.Errorf("%s is not under the executable directory: %s (want %s)", name, path, p.Dir)
 		}
 	}
-	// Windows では .new と .old が .exe を残す。残さないと、スモークテストと入れ替え後の実行が失敗する。
+	// On Windows .new/.old must keep .exe, otherwise both the smoke test and execution after the swap fail.
 	if runtime.GOOS == "windows" {
 		if !strings.HasSuffix(p.New, ".exe") || !strings.HasSuffix(p.Old, ".exe") {
-			t.Errorf("Windows では .new と .old が .exe で終わる必要がある: new=%s old=%s", p.New, p.Old)
+			t.Errorf("on Windows .new/.old must end with .exe: new=%s old=%s", p.New, p.Old)
 		}
 	}
 }
@@ -128,20 +128,20 @@ func TestVerifyStagedRejectsTamperedBinary(t *testing.T) {
 	p := testPaths(t)
 	stage(t, p, "new", 0)
 
-	// 検証和を書いたあとにファイルを変え、ダウンロードの破損とすり替えを模す。
+	// Modify the file after the checksum is written, simulating a corrupted download / a swapped-out file.
 	fakeBin(t, p.New, "tampered", 0)
 	if err := verifyStaged(p); err == nil {
-		t.Fatal("SHA256 不一致は拒否される必要がある。通過した")
+		t.Fatal("expected the SHA256 mismatch to be rejected, but it passed")
 	}
 }
 
 func TestVerifyStagedRejectsUnrunnableBinary(t *testing.T) {
 	requireUnix(t)
 	p := testPaths(t)
-	stage(t, p, "broken", 1) // 実行できるが終了コードは 0 ではない
+	stage(t, p, "broken", 1) // executable but exits non-zero
 
 	if err := verifyStaged(p); err == nil {
-		t.Fatal("スモークテストの失敗は拒否される必要がある。通過した")
+		t.Fatal("expected the smoke test failure to be rejected, but it passed")
 	}
 }
 
@@ -151,31 +151,31 @@ func TestApplyStagedHappyPath(t *testing.T) {
 	fakeBin(t, p.Current, "old", 0)
 	stage(t, p, "new", 0)
 	if err := writeMarker(p.Marker, marker{From: "0.3.7", To: "0.3.8"}); err != nil {
-		t.Fatalf("印を書けない: %v", err)
+		t.Fatalf("write marker: %v", err)
 	}
 
 	action, st := applyStaged(p)
 	if action != Restart {
-		t.Fatalf("Restart である必要がある。実際は %v", action)
+		t.Fatalf("want Restart, got %v", action)
 	}
 	if !st.Pending {
-		t.Error("入れ替え後の状態は Pending である必要がある")
+		t.Error("state after the swap should be Pending")
 	}
 	if !strings.Contains(readAll(t, p.Current), "new") {
-		t.Error("artex は新しいバージョンへ置き換わっている必要がある")
+		t.Error("artex should have been replaced with the new version")
 	}
 	if !strings.Contains(readAll(t, p.Old), "old") {
-		t.Error("旧バージョンは artex.old へバックアップされている必要がある")
+		t.Error("the old version should be backed up to artex.old")
 	}
 	if _, err := os.Stat(p.New); !os.IsNotExist(err) {
-		t.Error("入れ替え後、artex.new は消えている必要がある")
+		t.Error("artex.new should be gone after the swap")
 	}
 	if _, err := os.Stat(p.Sum); !os.IsNotExist(err) {
-		t.Error("入れ替え後、検証和のファイルは掃除されている必要がある")
+		t.Error("the checksum file should be cleaned up after the swap")
 	}
-	// 印は残す。次の起動（動くのは新しいバージョン）が、これで回数を数え、必要ならロールバックする。
+	// The marker must stay: the next start (running the new version) relies on it to count attempts and roll back if needed.
 	if _, ok := readMarker(p.Marker); !ok {
-		t.Error("入れ替え後、アップデートの印は残っている必要がある")
+		t.Error("the upgrade marker should be kept after the swap")
 	}
 }
 
@@ -184,20 +184,20 @@ func TestApplyStagedKeepsCurrentWhenVerifyFails(t *testing.T) {
 	p := testPaths(t)
 	fakeBin(t, p.Current, "old", 0)
 	stage(t, p, "new", 0)
-	fakeBin(t, p.New, "tampered", 0) // 検証和を壊す
+	fakeBin(t, p.New, "tampered", 0) // break the checksum
 
 	action, st := applyStaged(p)
 	if action != Continue {
-		t.Fatalf("検証失敗のときは Continue である必要がある。実際は %v", action)
+		t.Fatalf("want Continue on verification failure, got %v", action)
 	}
 	if !st.FailedStage {
-		t.Error("状態は FailedStage と印づけられる必要がある")
+		t.Error("state should be marked FailedStage")
 	}
 	if !strings.Contains(readAll(t, p.Current), "old") {
-		t.Fatal("検証に失敗したとき、現在のバージョンを動かしてはいけない")
+		t.Fatal("the current version must never be touched on verification failure")
 	}
 	if _, err := os.Stat(p.New); !os.IsNotExist(err) {
-		t.Error("検証に失敗した一時保存は掃除する必要がある。残すと、次の起動でもう一度試す")
+		t.Error("a staged file that failed verification should be cleaned up, or the next start would retry it")
 	}
 }
 
@@ -205,17 +205,17 @@ func TestSwapOverwritesPreviousBackup(t *testing.T) {
 	requireUnix(t)
 	p := testPaths(t)
 	fakeBin(t, p.Current, "v2", 0)
-	fakeBin(t, p.Old, "v1", 0) // 前回のアップデートが残したバックアップ
+	fakeBin(t, p.Old, "v1", 0) // backup left by the previous upgrade
 	stage(t, p, "v3", 0)
 
 	if err := swap(p); err != nil {
 		t.Fatalf("swap: %v", err)
 	}
 	if !strings.Contains(readAll(t, p.Current), "v3") {
-		t.Error("v3 へ入れ替わっている必要がある")
+		t.Error("should have swapped to v3")
 	}
 	if !strings.Contains(readAll(t, p.Old), "v2") {
-		t.Error("バックアップは、いま外された v2 に更新されている必要がある")
+		t.Error("the backup should be updated to the v2 that was just swapped out")
 	}
 }
 
@@ -226,39 +226,39 @@ func TestConfirmCountsAttemptsThenRollsBack(t *testing.T) {
 	fakeBin(t, p.Old, "good-old", 0)
 	m := marker{From: "0.3.7", To: "0.3.8"}
 
-	// 最初の maxAttempts 回の起動は回数を積むだけにする。新しいバージョンが自分で安定する機会を残す。
+	// The first maxAttempts starts only increment the counter, giving the new version a chance to settle on its own.
 	for i := 1; i <= maxAttempts; i++ {
 		action, st := confirmOrRollback(p, m)
 		if action != Continue {
-			t.Fatalf("%d 回目は Continue である必要がある。実際は %v", i, action)
+			t.Fatalf("attempt %d: want Continue, got %v", i, action)
 		}
 		if !st.Pending {
-			t.Errorf("%d 回目の状態は Pending である必要がある", i)
+			t.Errorf("attempt %d: state should be Pending", i)
 		}
 		got, ok := readMarker(p.Marker)
 		if !ok || got.Attempts != i {
-			t.Fatalf("%d 回目のあと attempts=%d（ok=%v）。期待は %d", i, got.Attempts, ok, i)
+			t.Fatalf("after attempt %d attempts=%d (ok=%v), want %d", i, got.Attempts, ok, i)
 		}
 		m = got
 	}
 
-	// もう一度落ちると上限を超え、旧バージョンを自動で戻す。
+	// One more crash exceeds the limit, and the old version is swapped back in automatically.
 	action, st := confirmOrRollback(p, m)
 	if action != Restart {
-		t.Fatalf("試行上限を超えたときは Restart である必要がある。実際は %v", action)
+		t.Fatalf("want Restart once the attempt limit is exceeded, got %v", action)
 	}
 	if !st.RolledBack {
-		t.Error("状態は RolledBack と印づけられる必要がある")
+		t.Error("state should be marked RolledBack")
 	}
 	if !strings.Contains(readAll(t, p.Current), "good-old") {
-		t.Fatal("旧バージョンへロールバックされている必要がある")
+		t.Fatal("should have rolled back to the old version")
 	}
 	if _, err := os.Stat(p.Marker); !os.IsNotExist(err) {
-		t.Error("ロールバック後、印は消える必要がある。残すとロールバックが終わらない")
+		t.Error("the marker should be cleared after a rollback, or it would roll back forever")
 	}
-	// 起動できなかったバージョンは調査用に残す。すぐには消さない。
+	// The version that cannot start is kept for troubleshooting, not deleted outright.
 	if _, err := os.Stat(p.Current + ".failed"); err != nil {
-		t.Error("失敗したバージョンは調査用に .failed として残る必要がある")
+		t.Error("the failed version should be kept as .failed for troubleshooting")
 	}
 }
 
@@ -268,7 +268,7 @@ func TestManualRollbackIsReversible(t *testing.T) {
 	fakeBin(t, p.Current, "v2", 0)
 	fakeBin(t, p.Old, "v1", 0)
 
-	// Rollback() は ResolvePaths() を通る。ここでは下位の入れ替えの意味を直接測る。
+	// Rollback() goes through ResolvePaths(); here the underlying exchange semantics are tested directly.
 	tmp := p.Current + ".swap"
 	if err := os.Rename(p.Current, tmp); err != nil {
 		t.Fatal(err)
@@ -280,10 +280,10 @@ func TestManualRollbackIsReversible(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !strings.Contains(readAll(t, p.Current), "v1") {
-		t.Error("ロールバック後の現在のバージョンは v1 である必要がある")
+		t.Error("the current version should be v1 after the rollback")
 	}
 	if !strings.Contains(readAll(t, p.Old), "v2") {
-		t.Error("ロールバック後のバックアップは v2 になる必要がある。もう一度戻せる")
+		t.Error("the backup should become v2 after the rollback, so it can be rolled forward again")
 	}
 }
 
@@ -292,29 +292,29 @@ func TestParseSums(t *testing.T) {
 		linuxSum = "1111111111111111111111111111111111111111111111111111111111111111"
 		winSum   = "ABCDEF0000000000000000000000000000000000000000000000000000000000"
 	)
-	// sha256sum の出力は空白 2 つ区切りである。shasum -a 256 はバイナリモードでファイル名の前に * を付ける。
+	// sha256sum output is separated by two spaces; shasum -a 256 in binary mode prefixes the filename with *.
 	raw := linuxSum + "  artex-0.3.8-linux-amd64.zip\n" +
 		winSum + " *artex-0.3.8-windows-amd64.zip\n" +
 		"\n" +
-		"garbage line\n" + // フィールドはちょうど 2 つだが、1 つ目は検証和ではない
-		"deadbeef  artex-0.3.8-darwin-arm64.zip\n" // 検証和の長さが違う
+		"garbage line\n" + // exactly two fields, but the first is not a digest
+		"deadbeef  artex-0.3.8-darwin-arm64.zip\n" // wrong digest length
 
 	out := parseSums(raw)
 	if out["artex-0.3.8-linux-amd64.zip"] != linuxSum {
-		t.Errorf("linux の項目の解析が違う: %v", out)
+		t.Errorf("linux entry parsed incorrectly: %v", out)
 	}
-	// 検証和は小文字に揃える。比べるとき、大文字小文字で不一致と誤って判定しない。
+	// Digests are lower-cased uniformly so a comparison is not misjudged as a mismatch because of case.
 	if got := out["artex-0.3.8-windows-amd64.zip"]; got != strings.ToLower(winSum) {
-		t.Errorf("windows の項目が違う（* 接頭辞は外し、検証和は小文字にする）: %q", got)
+		t.Errorf("wrong windows entry (the * prefix should be stripped and the digest lower-cased): %q", got)
 	}
 	if len(out) != 2 {
-		t.Errorf("空行、検証和ではない行、長さが違う行は無視する必要がある。実際は %v", out)
+		t.Errorf("blank lines, non-digest lines and wrong-length lines should be ignored, got %v", out)
 	}
 }
 
 func TestExtractBinaryFindsNestedEntry(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("パッケージ内のベース名は Windows では artex.exe である。この用例は Unix の名前で作っている")
+		t.Skip("the base name inside the package is artex.exe on Windows; this case is built with Unix naming")
 	}
 	dir := t.TempDir()
 	zipPath := filepath.Join(dir, "release.zip")
@@ -324,7 +324,7 @@ func TestExtractBinaryFindsNestedEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	zw := zip.NewWriter(f)
-	// 実際のリリースパッケージの構造は artex-<バージョン>-<os>-<arch>/artex で、邪魔になるファイルがいくつか付く。
+	// Layout of a real release package: artex-<version>-<os>-<arch>/artex, plus a few decoy files.
 	for name, body := range map[string]string{
 		"artex-0.3.8-linux-amd64/README.md":           "readme",
 		"artex-0.3.8-linux-amd64/skills/a.md":         "skill",
@@ -349,14 +349,14 @@ func TestExtractBinaryFindsNestedEntry(t *testing.T) {
 		t.Fatalf("extractBinary: %v", err)
 	}
 	if got := readAll(t, dst); !strings.Contains(got, "exit 0") {
-		t.Errorf("展開されたものが artex の実行ファイルではない: %q", got)
+		t.Errorf("the extracted file is not the artex executable: %q", got)
 	}
 	info, err := os.Stat(dst)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if info.Mode().Perm()&0o111 == 0 {
-		t.Error("展開したバイナリには実行ビットが必要である")
+		t.Error("the extracted binary must have the executable bit")
 	}
 }
 
@@ -374,39 +374,39 @@ func TestExtractBinaryMissingEntry(t *testing.T) {
 	f.Close()
 
 	if err := extractBinary(zipPath, filepath.Join(dir, "out")); err == nil {
-		t.Fatal("パッケージ内に実行ファイルが無いときはエラーになる必要がある")
+		t.Fatal("should error when the package contains no executable")
 	}
 }
 
 func TestCheckURLRejectsNonGitHub(t *testing.T) {
 	bad := []string{
-		"http://github.com/x",           // HTTPS ではない
-		"https://evil.com/artex.zip",    // ドメインが許可リストに無い
-		"https://github.com.evil.com/x", // 接尾辞を偽装している
+		"http://github.com/x",           // not HTTPS
+		"https://evil.com/artex.zip",    // host not on the allowlist
+		"https://github.com.evil.com/x", // suffix spoofing
 		"https://raw.githubusercontent.com.evil.com/x",
 	}
 	for _, raw := range bad {
 		u := mustParse(t, raw)
 		if err := checkURL(u); err == nil {
-			t.Errorf("checkURL(%q) は拒否する必要がある", raw)
+			t.Errorf("checkURL(%q) should be rejected", raw)
 		}
 	}
 	good := []string{
 		"https://api.github.com/repos/x/releases/latest",
 		"https://objects.githubusercontent.com/blah",
-		"https://GitHub.com/x", // ドメインの大文字小文字は区別しない
+		"https://GitHub.com/x", // host names are case-insensitive
 	}
 	for _, raw := range good {
 		u := mustParse(t, raw)
 		if err := checkURL(u); err != nil {
-			t.Errorf("checkURL(%q) は通す必要がある。エラー: %v", raw, err)
+			t.Errorf("checkURL(%q) should be allowed, but errored: %v", raw, err)
 		}
 	}
 }
 
 func TestAssetNameMatchesBuildScript(t *testing.T) {
-	// build.sh の package_binary は artex-<バージョン>-<os>-<arch>.zip を使い、バージョン番号から
-	// v の接頭辞を外している。ここを 1 文字間違えると、どのプラットフォームのワンクリックアップデートも資産を見つけられない。
+	// package_binary in build.sh uses artex-<version>-<os>-<arch>.zip, with the v prefix stripped from the
+	// version. Get a single character wrong here and one-click update cannot find the asset on any platform.
 	if got := AssetName("v0.3.8", "linux", "amd64"); got != "artex-0.3.8-linux-amd64.zip" {
 		t.Errorf("AssetName = %q", got)
 	}
@@ -419,7 +419,7 @@ func mustParse(t *testing.T, raw string) *url.URL {
 	t.Helper()
 	u, err := url.Parse(raw)
 	if err != nil {
-		t.Fatalf("%q を解析できない: %v", raw, err)
+		t.Fatalf("parse %q: %v", raw, err)
 	}
 	return u
 }
@@ -436,15 +436,15 @@ func TestSettleClearsMarkerAndStopsRollback(t *testing.T) {
 	settle(p)
 
 	if _, err := os.Stat(p.Marker); !os.IsNotExist(err) {
-		t.Fatal("安定を確認したあとは、アップデートの印を消す必要がある")
+		t.Fatal("the upgrade marker must be cleared once stability is confirmed")
 	}
-	// 印が無いと、その後の通常の再起動は回数を積まず、ロールバックを誤って起こさない。
+	// With the marker gone, later normal restarts no longer count attempts or trigger a rollback by mistake.
 	if _, ok := readMarker(p.Marker); ok {
-		t.Error("印の読み取りは失敗する必要がある")
+		t.Error("reading the marker should fail")
 	}
-	// バックアップは残す。ユーザーは手動でロールバックできる。
+	// The backup must stay so the user can still roll back manually.
 	if _, err := os.Stat(p.Old); err != nil {
-		t.Error("安定を確認したあとも、前のバージョンのバックアップは残る必要がある")
+		t.Error("the previous version backup should still be kept once stability is confirmed")
 	}
 }
 
@@ -452,8 +452,8 @@ func TestSettleIsNoopWithoutMarker(t *testing.T) {
 	requireUnix(t)
 	p := testPaths(t)
 	fakeBin(t, p.Current, "cur", 0)
-	settle(p) // 通常の起動経路。panic してはいけないし、どのファイルも動かしてはいけない
+	settle(p) // normal start path: must not panic or touch any file
 	if _, err := os.Stat(p.Current); err != nil {
-		t.Error("印が無いとき、settle はどのファイルにも影響してはいけない")
+		t.Error("settle should not affect any file when there is no marker")
 	}
 }

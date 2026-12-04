@@ -1,66 +1,66 @@
 # ARTEX `/btw`
 
-通常のチャット、タスクの MainAgent、そのタスク自身の Worker は、独立したサイド質問を受けます。主入力欄に `/btw 質問` と入れると送信できます。空の `/btw`、または「サイド質問」ボタンで履歴を開きます。デスクトップは幅を変えられるサイドバー、モバイルは Drawer です。
+Ordinary chat, a task's MainAgent, and the current task's own Workers support independent side questions. Type `/btw question` in the main input box to submit one; an empty `/btw` or the "Side question" button opens the history. The desktop layout uses a resizable side panel, and mobile uses a Drawer.
 
-サイド質問の回答は、送信時点の Agent コンテキストのスナップショットから作ります。ストリーム表示、追問、停止、クリアができます。パネルを閉じる、ページを再読み込みする、SSE が切れる、のいずれでもモデルリクエストはキャンセルしません。停止が効くのは現在のサイド質問だけです。クリアはサイド質問をキャンセルして履歴を消し、主コンテキストのスナップショットは残します。
+A side answer is generated from the Agent context snapshot captured at submission time, and supports streaming display, follow-ups, stop, and clear. Closing the panel, refreshing the page, or dropping the SSE connection does not cancel the model request. Stop affects only the current side question; Clear cancels the side question and deletes its history while keeping the main context snapshot.
 
-## 実装の境界
+## Implementation boundaries
 
-Go、norma v0.3.7、Next.js、既存の Markdown、ResizablePanel、Drawer、AlertDialog をそのまま使います。norma のソースは変えず、サイド質問用の依存も足しません。Planner、ほかのタスクから継承した Worker、ツール型サブタスクの昇格は、今回の範囲外です。
+Uses Go, norma v0.3.7, Next.js, and the existing Markdown / ResizablePanel / Drawer / AlertDialog components; no norma source was modified and no dependency was added for side questions. Planner, Workers inherited from other tasks, and upgrades of tool-type subtasks are out of scope.
 
 ```mermaid
 flowchart LR
-    A[主 Agent の QueryDeps] --> B[実際の Provider バインド]
-    B --> C[不変の構造化スナップショット]
-    B --> D[主 Agent の通常ツールループ]
-    C --> E[(PostgreSQL の最新スナップショット)]
-    E --> F[スナップショット + 直近の成功したサイド質問 + 質問]
-    F --> G[SideQuestionService の単発 Provider リクエスト]
-    G --> H[(独立したサイド質問の履歴と用量)]
-    H --> I[累積回答の SSE / サイド質問パネル]
+    A[Main Agent QueryDeps] --> B[Actual Provider binding]
+    B --> C[Immutable structured snapshot]
+    B --> D[Main Agent normal tool loop]
+    C --> E[(PostgreSQL latest snapshot)]
+    E --> F[Snapshot + most recent successful side Q&A + question]
+    F --> G[SideQuestionService single Provider request]
+    G --> H[(Independent side history and usage)]
+    H --> I[Cumulative answer SSE / side panel]
 ```
 
-- `capture.go` は、`Options.Deps.CallModel / CallModelSync` のときだけ主ループのリクエストに印を付けます。Provider デコレータは具体モデルの内側、ルートプールの外側の選択のあとにあるため、実際に選ばれたモデルを記録します。圧縮と要約のリクエストはスナップショットを上書きしません。
-- リクエスト開始、完全なモデル応答、実行の終態でスナップショットを公開します。生成途中の半分の応答は公開しません。ツール呼び出しは norma の `MessagesForAPI` でペアを保ち、ツール結果は次の主モデルリクエスト、または実行の終態でスナップショットに入ります。ストリーム中断は、直前の有効な境界を残します。
-- スナップショットは JSON のディープコピーで、構造化メッセージ、システムプロンプト、ツール定義、生成パラメータを残します。モデル推論はスナップショットのロックもデータベーストランザクションも持ちません。
-- `SideQuestionService` は具体 Provider を呼びます。必要なら先にサイド質問の要約を作り、最終回答は、初回のコンテキスト超過かつテキストもツール呼び出しもまだ出ていないときに限り、縮めたあと 1 回だけ再試行できます。agent session は作らず、ツール実行器、主 transcript、アクティビティストリーム、タスクグラフにもつながず、タスクのモデル切り替え連鎖も通りません。回答がツール定義を残すのは、既存の構造化ツールコンテキストとの互換のためです。要約リクエストはツールを渡しません。新しく返ったツール呼び出しに実行経路はありません。
-- 親セッションごとに実行中リクエストは 1 つ、サービスプロセス全体で最大 4 つ、1 回のタイムアウトは 120 秒です。サイド質問は、サービスのライフサイクルにぶら下がる独立したキャンセルコンテキストを使います。
-- サイド質問リクエストは、モデル設定への参照と、機微でない識別情報の要約を残します。リクエスト時に既存の設定から資格情報を取ります。設定が削除された、またはモデル、プロトコル、アドレスなどの識別フィールドが変わったときは、先に主 Agent を動かしてスナップショットを更新する必要があります。テストは製品の既定モデルを変えません。
+- `capture.go` marks only requests from the main loop via `Options.Deps.CallModel / CallModelSync`. The Provider decorator sits inside the concrete model, after the routing pool has selected a member, so it records the model actually chosen; compaction and summary requests do not overwrite the snapshot.
+- Snapshots are published at request start, on a complete model reply, and at a terminal run state. A partially generated reply is not published; tool calls stay paired through norma's `MessagesForAPI`, and tool results enter the snapshot on the next main model request or at the terminal run state. A streaming abort keeps the last valid boundary.
+- The snapshot keeps structured messages, the system prompt, tool definitions, and generation parameters via a JSON deep copy. Model inference holds neither the snapshot lock nor a database transaction.
+- `SideQuestionService` calls the concrete Provider; if needed it first generates a side summary, and the final answer may be retried once after shrinking only when the context is first exceeded and no text/tool call has been emitted yet. It creates no agent session, connects to no tool executor, main transcript, activity stream, or task graph, and bypasses the task model-switch chain. Answers keep tool definitions for compatibility with existing structured tool context; summary requests are given no tools. Any newly returned tool calls have no execution path.
+- One running request per parent session, at most four per service process, and a 120-second timeout per request. Side questions use an independent cancellation context under the service lifecycle.
+- Side requests keep the model configuration reference and a non-sensitive identity digest; credentials are read from the existing configuration at request time. If the configuration is deleted, or identity fields such as model, protocol, or address change, the main Agent must run first to refresh the snapshot. Tests do not change the product's default model.
 
-## 永続化と復元
+## Persistence and recovery
 
-`db/schema.sql` が `side_question_sessions` と `side_question_requests` を自動作成します。前者は親リソース、最新スナップショット、実行番号、バージョン、クリアバージョンを保存します。後者は質問、累積回答、状態、モデル、スナップショット時刻、用量、イベント番号、ページ番号を保存します。
+`db/schema.sql` creates `side_question_sessions` and `side_question_requests` automatically. The former stores the parent resource, latest snapshot, run number, version, and clear version; the latter stores the question, cumulative answer, status, model, snapshot time, usage, event sequence, and paging sequence.
 
-親セッションのキーは conversation ID、または task ID + exploration ID + intent ID です。Worker は再利用できる実行スロット名を使いません。
+The parent-session key uses the conversation ID, or task ID + exploration ID + intent ID. Workers do not use reusable execution-slot names.
 
-スナップショットは親セッション単位でまとめて書き、250 ms ごとにフラッシュします。データベースは `(run_id, version)` を比べ、古いバージョンが上書きするのを防ぎます。サイド質問の送信前に、選んだスナップショットをもう一度保存します。保存に成功したら、メモリ上の大きなスナップショットを解放します。失敗したときは、未書き込みのバージョンを残します。回答の累積内容は、ストリームイベントが来たとき最大 250 ms に 1 回書き、終態はすぐ保存し、データベースエラーでは限られた回数だけ再試行します。
+Snapshots are merged per parent session and flushed every 250 ms; the database compares `(run_id, version)` to prevent an older version from overwriting a newer one. The selected snapshot is saved again before a side question is submitted. After a successful save the large in-memory snapshot is released; on failure the version remains pending. Cumulative answer content is written at most once every 250 ms as streaming events arrive, saved immediately at the terminal state, and retried a bounded number of times on database errors.
 
-サービス起動時、残っていた `running` リクエストを `interrupted` にします。すでに落ちている部分回答と用量は残し、リクエストを自動では再送しません。直近で保存に成功したコンテキストは、次の質問にそのまま使えます。古いセッションにスナップショットが無いときは、先に主 Agent を動かす必要があり、UI のアクティビティ記録からコンテキストを再構成しません。
+At service startup, leftover `running` requests are marked `interrupted`, preserving the partial answer and usage already persisted, without automatically replaying requests. The most recently saved context can be used directly for the next question. If a task's main session has no main Agent snapshot, a read-only task-level context is used when the task already has a description, Planner/Worker results, or finding records; every GET/POST rebuilds a synthetic snapshot with `RunID=0, Version=0` from the current task material and the current model. Legacy `(0,0)` rows in the database are used only to initialize the side session; they are not returned as the final context and never enter `side.latest/seen`; a later real checkpoint (`RunID>0`) always takes precedence. Conversation, Worker, and approval side questions still require their own Agent snapshot or approval material; the matching preparation hint is shown only when there really is no usable material.
 
-クリアはクリアバージョンを増やしてリクエストを消します。条件付き更新が、遅れて届いたコールバックの書き戻しを止めます。物理的な親リソースの削除は外部キーのカスケードに任せます。Worker の論理削除は同じトランザクションでサイド質問データを消し、そのあとに遅れて来たスナップショットを拒否します。タスクアーカイブは、先に新しいリクエストを止め、主処理の停止を待ち、サイド質問をキャンセルして書き込みを待ちます。アーカイブ形式は v3 で、サイド質問テーブルの無い v1 と v2 も互換です。
+Clear increments the clear version and deletes the requests; conditional updates prevent late callbacks from writing them back. Physical parent-resource deletion relies on foreign-key cascades, while Worker logical deletion removes side data in the same transaction and rejects subsequent late snapshots. Task archiving first blocks new requests, waits for the main flow to stop, cancels and waits for side questions to persist; the archive format is v3 and remains compatible with v1/v2, which lack side tables.
 
-履歴はすべて保存し、番号カーソルで 1 ページ最大 20 件を返します。モデルリクエストは、成功した直近 20 組の原文を上限に再生し、同時に token 予算で再生量を制限します。それより古い問答は、独立したローリング要約を持ちます。主コンテキストが予算を超えたときは、サイド質問の複製のうち古い部分だけを要約し、直近の構造化ツール呼び出しと結果は残します。要約、準備の進捗、用量は、サイド質問の同時実行、キャンセル、120 秒タイムアウトの制限に入ります。詳細は [コンテキスト予算とオープンソースの参照](CONTEXT_BUDGET.md) です。
+History is kept in full and returned at most 20 entries per page using a sequence cursor. Model requests replay at most the 20 most recent successful Q&A pairs verbatim, while limiting replay volume by a token budget; older Q&A is kept in a separate rolling summary. When the main context exceeds budget, only the older portion of the side copy is summarized, keeping recent structured tool calls and results. Summaries, preparation progress, and usage all count toward the side question's concurrency, cancellation, and 120-second timeout limits. See [Context budget and open-source references](CONTEXT_BUDGET.md).
 
-## HTTP 契約
+## HTTP contract
 
-次のパスを `{parent}` とし、既存の認証とリソース検査を使います。
+The following paths serve as `{parent}`, reusing existing authentication and resource checks:
 
 - `/api/conversations/{id}`
 - `/api/tasks/{id}/chat`
 - `/api/tasks/{id}/intents/{iid}`
 
-| リクエスト | 戻り値と振る舞い |
+| Request | Response and behavior |
 | --- | --- |
-| `GET {parent}/side-questions?before={ordinal}` | `items` は新しい順。独立した `current` の実行状態、`snapshot` のメタ情報、`next_cursor`。カーソル 0 は最新ページ、または次ページ無し |
-| `POST {parent}/side-questions` | JSON `{ "question": "…", "client_request_id": "UUID" }`。新規は 202 とリクエストオブジェクト。同じ ID と同じ質問は既存オブジェクトを 200 で返す |
-| `DELETE {parent}/side-questions` | 現在の親セッションのサイド質問をキャンセルして空にする |
-| `GET /api/side-questions/{requestID}/events` | `snapshot` の SSE イベント。`id` は増加する番号。`data` は累積した完全なリクエストオブジェクト。クリア時は `cleared` を送る |
-| `POST /api/side-questions/{requestID}/cancel` | 明示的にキャンセルする。終態は履歴か SSE から読める |
+| `GET {parent}/side-questions?before={ordinal}` | `items` ordered newest to oldest, an independent `current` run state, `snapshot` metadata, `next_cursor`; a cursor of 0 means the newest page / no further page |
+| `POST {parent}/side-questions` | JSON `{ "question": "…", "client_request_id": "UUID" }`; a new request returns 202 and the request object; the same ID and question return the existing object with 200 |
+| `DELETE {parent}/side-questions` | Cancel and clear the current parent session's side questions |
+| `GET /api/side-questions/{requestID}/events` | `snapshot` SSE events with an increasing `id` and the full cumulative request object in `data`; sends `cleared` on clear |
+| `POST /api/side-questions/{requestID}/cancel` | Explicit cancel; the terminal state can be read from history or SSE |
 
-質問の上限は 4000 文字です。スナップショットが無い、モデル設定が変わった、同じ親セッションが忙しい、冪等 ID が衝突した、のいずれかは 409 です。全体の同時実行上限は 429 です。SSE 接続のたびに、先に累積状態を送り、クライアントが以前受け取ったテキスト断片には依存しません。フロントエンドはリクエスト ID と番号でマージし、親セッションの切り替えとクリアのときに古いコールバックを捨てます。
+Questions are limited to 4000 characters. A missing snapshot, a changed model configuration, a busy parent session, or an idempotency ID conflict returns 409; the global concurrency limit returns 429. Each SSE connection sends the cumulative state first and does not depend on text fragments the client received earlier. The frontend merges by request ID + sequence and discards old callbacks when switching parent sessions or clearing.
 
-## 検証と参照
+## Validation and references
 
-自動チェック、実際のモデル利用、既知の制限は [VALIDATION.md](VALIDATION.md) にあります。
+See [VALIDATION.md](VALIDATION.md) for automated checks, real-model usage, and known limitations.
 
-独立リクエストの参照は [Grok CLI side-question.ts（固定コミット）](https://github.com/superagent-ai/grok-cli/blob/fb97af83f06dca873281d60168430f06c8de6324/src/utils/side-question.ts)、実行の隔離の参照は [OpenCode（固定コミット）](https://github.com/anomalyco/opencode/tree/b3f1a96c6dd7adeb28b36dd11add1998fc84d67b) です。ARTEX のコンテキストは norma の構造化メッセージを使い、フロントエンドのログをつなげてテキストにする方式は採っていません。
+For independent requests, see [Grok CLI side-question.ts (pinned commit)](https://github.com/superagent-ai/grok-cli/blob/fb97af83f06dca873281d60168430f06c8de6324/src/utils/side-question.ts); for run isolation, see [OpenCode (pinned commit)](https://github.com/anomalyco/opencode/tree/b3f1a96c6dd7adeb28b36dd11add1998fc84d67b). ARTEX uses norma's structured messages for context rather than concatenating text from frontend logs.

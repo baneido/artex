@@ -7,19 +7,22 @@ import (
 	"testing"
 )
 
-// GetSetting は「キーが無い」と「読み取りエラー」の戻りが error の有無だけ違う。どちらの value も
-// 空文字である。パスワードの handler が error を「まだパスワードが無い」と扱うと、データベースが揺れている間
-// 初期化口を開けてしまう。authInit は未認証のリクエストを通し、既存の管理者パスワードを上書きする。
-// authStatus はフロントを /setup へ送り、同じことをさせる。
+// GetSetting's return values for "key does not exist" and "read failed" differ only in
+// the error: value is the empty string in both cases. Once a password-related handler
+// treats the error as "no password set yet", it leaves the init entry point wide open
+// during database flakiness: authInit lets an unauthenticated request overwrite the
+// existing admin password, and authStatus sends the frontend straight to /setup to do
+// exactly that.
 //
-// この 2 つのテストは handler の接続プールを閉じて読み取り失敗を作り、どちらも fail closed だと確認する。
+// These two tests close the handler's connection pool to force a read failure and
+// assert that both places fail closed.
 func TestAuthStatusFailsClosedWhenDataSourceUnavailable(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
 	defer m.Close()
-	// プールを閉じ、その後の GetSetting が sql.ErrNoRows でなく error を返すようにする。
+	// Close the pool so later GetSetting calls return an error rather than sql.ErrNoRows.
 	if err := m.pg.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -29,13 +32,13 @@ func TestAuthStatusFailsClosedWhenDataSourceUnavailable(t *testing.T) {
 	s.authStatus(w, httptest.NewRequest("GET", "/api/auth/status", nil))
 
 	if w.Code != 503 {
-		t.Fatalf("status=%d want 503 (読み取り失敗を未初期化と扱うと、ユーザーを /setup へ送りパスワードを上書きする); body=%s", w.Code, w.Body.String())
+		t.Fatalf("status=%d want 503 (treating a read failure as uninitialized sends the user to /setup to overwrite the password); body=%s", w.Code, w.Body.String())
 	}
 	var payload struct {
 		Initialized *bool `json:"initialized"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &payload); err == nil && payload.Initialized != nil {
-		t.Fatalf("読み取り失敗のとき initialized を返してはいけません。得た値 %v", *payload.Initialized)
+		t.Fatalf("must not answer initialized on a read failure, got %v", *payload.Initialized)
 	}
 }
 
@@ -55,10 +58,10 @@ func TestAuthInitFailsClosedWhenDataSourceUnavailable(t *testing.T) {
 	s.authInit(w, httptest.NewRequest("POST", "/api/auth/init", body))
 
 	if w.Code != 503 {
-		t.Fatalf("status=%d want 503 (読み取り失敗で通すと、未認証のリクエストが既存パスワードを上書きする); body=%s", w.Code, w.Body.String())
+		t.Fatalf("status=%d want 503 (letting requests through on a read failure allows an unauthenticated request to overwrite the existing password); body=%s", w.Code, w.Body.String())
 	}
 	if strings.Contains(w.Body.String(), "token") {
-		t.Fatalf("読み取り失敗のとき token を発行してはいけません: %s", w.Body.String())
+		t.Fatalf("must not issue a token on a read failure: %s", w.Body.String())
 	}
 }
 
@@ -67,13 +70,13 @@ func TestValidatePassword(t *testing.T) {
 		name, pw string
 		wantErr  bool
 	}{
-		{"空文字", "", true},
-		{"7文字", "1234567", true},
-		{"8文字", "12345678", false},
-		{"漢字 8 文字はバイト数ではなく文字数で数える", "密码密码密码密码", false},
-		{"漢字 3 文字は 9 バイトでも文字数は 3", "密码强", true},
-		{"72 バイト", strings.Repeat("a", 72), false},
-		{"73 バイトは bcrypt の上限を超える", strings.Repeat("a", 73), true},
+		{"empty", "", true},
+		{"seven characters", "1234567", true},
+		{"eight characters", "12345678", false},
+		{"eight Han characters count by runes not bytes", "密码密码密码密码", false},
+		{"three Han characters are 9 bytes but only 3 runes", "密码强", true},
+		{"72 bytes", strings.Repeat("a", 72), false},
+		{"73 bytes exceeds the bcrypt limit", strings.Repeat("a", 73), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := validatePassword(tc.pw); (got != "") != tc.wantErr {

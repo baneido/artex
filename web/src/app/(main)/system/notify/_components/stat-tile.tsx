@@ -1,3 +1,5 @@
+import type { TFunction } from "i18next";
+
 import { Card, CardContent } from "@/components/ui/card";
 
 export function StatTile({ label, value, hint, tone }: { label: string; value: string; hint?: string; tone?: string }) {
@@ -12,10 +14,10 @@ export function StatTile({ label, value, hint, tone }: { label: string; value: s
   );
 }
 
-// formatBacklog は滞留ミリ秒を、人が読める桁に描画する。
-export function formatBacklog(ms: number): string {
+// formatBacklog renders a millisecond backlog in a human-readable unit.
+export function formatBacklog(ms: number, translate: TFunction): string {
   if (!ms) return "—";
-  if (ms < 60_000) return `${Math.round(ms / 1000)} 秒`;
-  if (ms < 3_600_000) return `${Math.round(ms / 60_000)} 分`;
-  return `${(ms / 3_600_000).toFixed(1)} 時間`;
+  if (ms < 60_000) return translate("notify.seconds", { count: Math.round(ms / 1000) });
+  if (ms < 3_600_000) return translate("notify.minutes", { count: Math.round(ms / 60_000) });
+  return translate("notify.hours", { count: Number((ms / 3_600_000).toFixed(1)) });
 }

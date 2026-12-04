@@ -4,21 +4,26 @@ import { useEffect, useState } from "react";
 
 import { useRouter } from "next/navigation";
 
+import { useTranslation } from "react-i18next";
+
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { localizedError } from "@/i18n/errors";
 import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
 
 export default function SetupPage() {
+  const { t } = useTranslation();
   const router = useRouter();
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
-  const [error, setError] = useState("");
+  const [error, setError] = useState<unknown>("");
   const [loading, setLoading] = useState(false);
   const [checking, setChecking] = useState(true);
-  // 初期化状態が取れないとき、既定で「未初期化」と見なしてはならない。初期化フォームを、
-  // すでにパスワードを設定済みのインスタンスに出してしまう。ユーザーが入力すると元のパスワードを上書きする。このときは入口を閉じる。
+  // When the initialization status can't be determined, don't assume "not initialized" — that would show
+  // the setup form to an instance that already has a password, and submitting it would overwrite the existing password.
+  // In that case, close off the entry point.
   const [unavailable, setUnavailable] = useState(false);
 
   useEffect(() => {
@@ -28,7 +33,7 @@ export default function SetupPage() {
         if (initialized) router.replace("/login");
       })
       .catch((err) => {
-        setError(err instanceof Error ? err.message : "バックエンドに接続できません");
+        setError(err);
         setUnavailable(true);
       })
       .finally(() => setChecking(false));
@@ -37,11 +42,11 @@ export default function SetupPage() {
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (password !== confirm) {
-      setError("パスワードが一致しません");
+      setError("auth.passwordMismatch");
       return;
     }
     if (password.length < 8) {
-      setError("パスワードは8文字以上で入力してください");
+      setError("auth.passwordMin");
       return;
     }
     setLoading(true);
@@ -51,7 +56,7 @@ export default function SetupPage() {
       auth.setToken(token);
       router.replace("/function/tasks");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "初期設定に失敗しました");
+      setError(err);
     } finally {
       setLoading(false);
     }
@@ -77,49 +82,47 @@ export default function SetupPage() {
         <div className="w-full max-w-md space-y-10 py-24 lg:py-32">
           <div className="space-y-4 text-center">
             <h2 className="text-2xl font-medium tracking-tight">
-              {unavailable ? "初期設定の状態を確認できません" : "パスワードの初期設定"}
+              {unavailable ? t("auth.statusUnknown") : t("auth.initPassword")}
             </h2>
             <p className="mx-auto max-w-xl text-muted-foreground">
-              {unavailable
-                ? "バックエンドまたはデータベースが一時的に利用できません。設定済みのパスワードを上書きしないよう、初期設定を一時的に停止しています。サービスの復旧後にもう一度お試しください。"
-                : "ARTEX を初めて利用します。ログイン用のパスワード（8文字以上）を設定してください。"}
+              {unavailable ? t("auth.setupUnavailable") : t("auth.setupWelcome")}
             </p>
           </div>
           {unavailable ? (
             <div className="flex flex-col gap-4">
-              {error && <p className="text-center text-sm text-destructive">{error}</p>}
+              {Boolean(error) && <p className="text-center text-sm text-destructive">{localizedError(error, t)}</p>}
               <Button type="button" className="w-full" onClick={() => window.location.reload()}>
-                再試行
+                {t("common.retry")}
               </Button>
             </div>
           ) : (
             <form onSubmit={handleSubmit} className="flex flex-col gap-4">
               <div className="space-y-1.5">
-                <Label htmlFor="password">新しいパスワード</Label>
+                <Label htmlFor="password">{t("account.newPassword")}</Label>
                 <Input
                   id="password"
                   type="password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="8文字以上"
+                  placeholder={t("auth.minPlaceholder")}
                   autoFocus
                   autoComplete="new-password"
                 />
               </div>
               <div className="space-y-1.5">
-                <Label htmlFor="confirm">パスワード（確認）</Label>
+                <Label htmlFor="confirm">{t("auth.confirmPassword")}</Label>
                 <Input
                   id="confirm"
                   type="password"
                   value={confirm}
                   onChange={(e) => setConfirm(e.target.value)}
-                  placeholder="もう一度入力してください"
+                  placeholder={t("auth.reenterPassword")}
                   autoComplete="new-password"
                 />
               </div>
-              {error && <p className="text-sm text-destructive">{error}</p>}
+              {Boolean(error) && <p className="text-sm text-destructive">{localizedError(error, t)}</p>}
               <Button type="submit" className="w-full" disabled={loading || !password || !confirm}>
-                {loading ? "保存中..." : "パスワードを設定してログイン"}
+                {loading ? t("auth.saving") : t("auth.setupAndLogin")}
               </Button>
             </form>
           )}

@@ -2,21 +2,22 @@
 
 import * as React from "react";
 
-import { Card, CardContent } from "@/components/ui/card";
 import { ExplorationGraph } from "@/components/exploration-graph";
+import { Card, CardContent } from "@/components/ui/card";
 import { api } from "@/lib/api";
 import type { Edge, TaskNode } from "@/lib/types";
 
 export function GraphTab({ taskId }: { taskId: string }) {
   const [nodes, setNodes] = React.useState<TaskNode[]>([]);
   const [edges, setEdges] = React.useState<Edge[]>([]);
-  // 前回のグラフデータの署名。ポーリングで同じデータなら setState を飛ばし、グラフ全体の無駄な再構築を避ける（ドラッグ中に
-  // 20秒ポーリングで途切れないようにする）。描画に効くフィールドだけを取る。
+  // Signature of the previous graph data: skip setState when polling returns identical
+  // data, avoiding needless full-graph rebuilds (so dragging is not interrupted and made
+  // janky by the 20s poll). Only fields that affect rendering are included.
   const sigRef = React.useRef("");
 
   React.useEffect(() => {
     let cancelled = false;
-    sigRef.current = ""; // タスク切替: 次回の更新を強制する
+    sigRef.current = ""; // task changed: force the next refresh
     const load = () => {
       api
         .explorationGraph(taskId)
@@ -28,7 +29,7 @@ export function GraphTab({ taskId }: { taskId: string }) {
             ns.map((n) => [n.id, n.type, n.state, n.priority, n.payload]),
             es.map((e) => [e.src, e.dst, e.rel]),
           ]);
-          if (sig === sigRef.current) return; // 変化なし。再構築しない
+          if (sig === sigRef.current) return; // unchanged → do not rebuild
           sigRef.current = sig;
           setNodes(ns);
           setEdges(es);

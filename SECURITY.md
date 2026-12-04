@@ -13,6 +13,8 @@ will acknowledge within 3 business days and coordinate disclosure.
 For vulnerabilities in upstream ARTEX itself, also notify the upstream
 maintainers. For the November 2026 image backdoor, see the indicators in
 [`UPSTREAM.md`](UPSTREAM.md) and [`audit/artex-v0.3.15-audit.md`](audit/artex-v0.3.15-audit.md).
+The source review of the `v0.3.32` import is in
+[`audit/artex-v0.3.32-audit.md`](audit/artex-v0.3.32-audit.md).
 
 ## Supported versions
 
@@ -63,7 +65,7 @@ scope, rules of engagement, and applicable law.
 
 ## Known residual risks
 
-1. **Source provenance.** The `v0.3.15` source comes from a mirror of the
+1. **Source provenance.** The `v0.3.15` and `v0.3.32` source comes from a mirror of the
    original project because the original upstream is unavailable. The build is
    reproducible from this tree, but that proves the binary matches the tree,
    not that the tree matches the original author's last release.

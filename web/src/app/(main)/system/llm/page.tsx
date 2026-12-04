@@ -1,5 +1,4 @@
 "use client";
-
 import * as React from "react";
 
 import {
@@ -26,39 +25,40 @@ import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { type UITranslate, useUITranslation } from "@/i18n/use-ui-translation";
 import { api } from "@/lib/api";
 import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
 
-// 思考スイッチ（thinking.type）と思考の強さ（reasoning_effort）は【互いに独立】したフィールドである。
-// それぞれ別に設定する。thinking フィールドが無く、強さのパラメータだけで思考を有効にする API があるので、分ける必要がある。
-// 庫に空文字を入れるとそのフィールドを【送らない】。Radix Select は空の value を受け付けないので、UI は "none"
-// を哨兵にして送らないことを表し、保存と読み出しで "" と相互変換する（NONE / fromStore / toStore）。
+// The thinking toggle (thinking.type) and reasoning effort (reasoning_effort) are two [independent] fields,
+// each configured separately — some endpoints have no thinking field and can only activate thinking via the effort parameter, so they must be decoupled.
+// An empty string in storage = this field is [not sent]; Radix Select does not accept an empty value, so the UI uses "none"
+// as a sentinel meaning "not sent", converting to/from "" on load and save (NONE / fromStore / toStore).
 const NONE = "none";
 const fromStore = (v?: string) => (v ? v : NONE);
 const toStore = (v: string) => (v === NONE ? "" : v);
-const THINKING_TYPES: { value: string; label: string }[] = [
-  { value: NONE, label: "送信しない（デフォルト）" },
-  { value: "disabled", label: "無効" },
-  { value: "enabled", label: "有効" },
+const THINKING_TYPES = (ui: UITranslate): { value: string; label: string }[] => [
+  { value: NONE, label: ui("screen.d703a9bcd8b626") },
+  { value: "disabled", label: ui("screen.3fd47edce45b36") },
+  { value: "enabled", label: ui("screen.8da97ddda990e7") },
 ];
-// 出力上限に使うリクエストフィールド名（openai 形式だけ意味がある）。NONE と "" は同じ哨兵変換を使う。
-const MAX_TOKENS_FIELDS: { value: string; label: string }[] = [
-  { value: NONE, label: "max_tokens（デフォルト）" },
+// Which request field name carries the output limit (meaningful only for the openai format). NONE ↔ "" uses the same sentinel conversion.
+const MAX_TOKENS_FIELDS = (ui: UITranslate): { value: string; label: string }[] => [
+  { value: NONE, label: ui("screen.af7202f4ddd9ce") },
   { value: "max_completion_tokens", label: "max_completion_tokens" },
 ];
-// ほかの2形式はフィールド名が決まっている。選択肢はそれらには意味が無いので、説明文で直接書く。
-const MAX_TOKENS_FIELD_HINTS: Record<string, string> = {
-  openai:
-    "上限をどのキーで送るかを指定します。max_tokens がデフォルトで、ほとんどの互換ゲートウェイはこれだけを受け付けます。OpenAI 公式の推論モデル（o シリーズ / GPT-5）は逆に max_completion_tokens だけを受け付け、max_tokens を受け取ると unsupported_parameter を返します。",
-  anthropic: "openai 形式のときだけ選択できます。Anthropic のフィールド名は max_tokens で固定です。",
-  "openai-responses":
-    "openai 形式のときだけ選択できます。Responses API のフィールド名は max_output_tokens で固定です。",
-};
-const EFFORT_LEVELS: { value: string; label: string }[] = [
-  { value: NONE, label: "送信しない（デフォルト）" },
+// The other formats each hard-code the field name, so the option is meaningless for them; the hint
+// text says so directly.
+const MAX_TOKENS_FIELD_HINTS = (ui: UITranslate): Record<string, string> => ({
+  openai: ui("screen.8565b2d7398535"),
+  anthropic: ui("screen.55138cdb37fe16"),
+  "openai-responses": ui("screen.82b05dbd905574"),
+  gemini: ui("llm.maxTokensFieldHint.gemini"),
+});
+const EFFORT_LEVELS = (ui: UITranslate): { value: string; label: string }[] => [
+  { value: NONE, label: ui("screen.d703a9bcd8b626") },
   { value: "low", label: "low" },
   { value: "medium", label: "medium" },
   { value: "high", label: "high" },
@@ -72,36 +72,39 @@ function cooldownText(secs: number) {
   return `${Math.ceil(secs / 60)}min`;
 }
 
-// ある設定がカードに出す「正常か」。Key が空の設定はそもそもリクエストを出せないので、遮断より先に言う。
-// ほかの状態はローテーションの遮断記録から取る（ローテーションがオフのときは新しい記録ができない。このときの「正常」は既知の故障が無いこと）。
+// The "healthy?" status shown on each profile card. A profile without a Key cannot send requests at all, which matters more than a circuit breaker;
+// the remaining states come from the polled breaker records (when polling is off no new records are produced, so "healthy" = no known failures).
 type Health = { label: string; cls: string; hint?: string };
-function healthOf(p: LLMProfile, m?: LLMPoolMember): Health {
+function healthOf(p: LLMProfile, m: LLMPoolMember | undefined, ui: UITranslate): Health {
   if (!p.api_key_hint) {
     return {
-      label: "Key 未設定",
+      label: ui("screen.3c87680f913852"),
       cls: "border-muted-foreground/40 text-muted-foreground",
-      hint: "API Key が未入力のため、呼び出せません",
+      hint: ui("screen.2ca6df78a192e6"),
     };
   }
   if (m?.state === "tripped") {
     return {
-      label: m.cooldown_secs > 0 ? `遮断中 · ${cooldownText(m.cooldown_secs)}` : "遮断中",
+      label:
+        m.cooldown_secs > 0
+          ? ui("screen.68c534490c4ad4", { v0: cooldownText(m.cooldown_secs) })
+          : ui("screen.230ae98a62aa44"),
       cls: "border-destructive/50 text-destructive",
       hint: m.last_error,
     };
   }
   if (m?.state === "degraded") {
     return {
-      label: `異常 · 失敗 ${m.fails} 回`,
+      label: ui("screen.c00b3a9fb3e0b1", { v0: m.fails }),
       cls: "border-amber-500/50 text-amber-600 dark:text-amber-400",
       hint: m.last_error,
     };
   }
-  return { label: "正常", cls: "border-emerald-500/50 text-emerald-600 dark:text-emerald-400" };
+  return { label: ui("screen.296de0e31f8c22"), cls: "border-emerald-500/50 text-emerald-600 dark:text-emerald-400" };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ローテーション設定のドロワー
+// Polling settings drawer
 // ─────────────────────────────────────────────────────────────────────────────
 
 function PoolSheet({
@@ -115,9 +118,11 @@ function PoolSheet({
   pool: LLMPoolStatus | null;
   onReload: () => Promise<void>;
 }) {
+  const { ui } = useUITranslation();
+
   const [busy, setBusy] = React.useState(false);
 
-  // 冷却のカウントダウンはバックエンドが計算した残り秒。ドロワーが開いていて、正常でない設定があるときだけ定期的に取り、進ませる。
+  // The cooldown countdown is the remaining seconds computed by the backend — poll periodically only while the drawer is open and a profile is unhealthy, so it keeps ticking.
   React.useEffect(() => {
     if (!open || !pool?.enabled || !pool.chain.some((m) => m.state !== "ok")) return;
     const t = setInterval(() => void onReload(), 10_000);
@@ -131,14 +136,12 @@ function PoolSheet({
       await api.setSettings(patch);
       await onReload();
       if (patch.llm_pool_enabled !== undefined) {
-        toast.success(
-          patch.llm_pool_enabled ? "LLM ローテーションを有効にしました" : "LLM ローテーションを無効にしました",
-        );
+        toast.success(patch.llm_pool_enabled ? ui("screen.6ad92e056b6315") : ui("screen.d610844e23520e"));
       } else {
-        toast.success("フォールバック設定を更新しました");
+        toast.success(ui("screen.1bca47356a9bb2"));
       }
     } catch (e) {
-      toast.error(`設定に失敗しました：${(e as Error).message}`);
+      toast.error(ui("screen.f2270e97e1dbe8", { v0: (e as Error).message }));
     } finally {
       setBusy(false);
     }
@@ -148,15 +151,15 @@ function PoolSheet({
     try {
       await api.resetLLMPool(id);
       await onReload();
-      toast.success(id ? "この設定を復帰させました" : "すべての設定を復帰させました");
+      toast.success(id ? ui("screen.e8f2d98a9307ed") : ui("screen.462e8191ab7472"));
     } catch (e) {
-      toast.error(`復帰に失敗しました：${(e as Error).message}`);
+      toast.error(ui("screen.b50e3ec91f5284", { v0: (e as Error).message }));
     }
   }
 
   const enabled = pool?.enabled ?? false;
   const chain = pool?.chain ?? [];
-  // ローテーションに入るメンバー（「ローテーションに入らない」と印が付いたものは除く）。順序はバックエンドが実際に試す順序。
+  // Members participating in polling (excluding those marked "exclude from polling"); the order is the actual attempt order used by the backend.
   const inChain = chain.filter((m) => m.active || !m.excluded);
   const tripped = chain.filter((m) => m.state === "tripped");
 
@@ -165,27 +168,26 @@ function PoolSheet({
       <SheetContent side="right" className="flex flex-col gap-0 p-0 data-[side=right]:sm:max-w-lg">
         <SheetHeader className="px-4">
           <SheetTitle className="flex items-center gap-2">
-            <ZapIcon className="size-4" /> LLM ローテーション · フェイルオーバー
+            <ZapIcon className="size-4" /> {ui("screen.ee0d6c3483126c")}
           </SheetTitle>
           <SheetDescription>
-            有効にすると、<b>モデルを指定していない</b> Agent は、現在の設定が利用できないとき（残高不足 / Key 失効 /
-            レート制限 / サービス異常）に自動で次の設定へ切り替わります。
+            {ui("screen.74040e7db47c5f")}
+            <b>{ui("screen.2a26d0dfb00d18")}</b>
+            {ui("screen.5d7d896c053816")}
           </SheetDescription>
         </SheetHeader>
 
         <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pb-6">
           <div className="flex items-center justify-between gap-4 rounded-lg border p-3">
             <div className="grid gap-0.5">
-              <Label className="text-sm">ローテーションを有効にする</Label>
-              <p className="text-muted-foreground text-xs">
-                デフォルトは無効です。無効のときは常に有効な設定だけを使い、失敗したらそのまま失敗になります。
-              </p>
+              <Label className="text-sm">{ui("screen.dc35671c955127")}</Label>
+              <p className="text-muted-foreground text-xs">{ui("screen.4e7d9533dde487")}</p>
             </div>
             <Switch
               checked={enabled}
               disabled={busy}
               onCheckedChange={(v) => void toggle({ llm_pool_enabled: v })}
-              aria-label="LLM ローテーションのスイッチ"
+              aria-label={ui("screen.ff0ba9711f9c43")}
             />
           </div>
 
@@ -193,18 +195,14 @@ function PoolSheet({
             <>
               <div className="flex items-center justify-between gap-4 rounded-lg border p-3">
                 <div className="grid gap-0.5">
-                  <Label className="text-sm">モデル指定の失敗時もフォールバックする</Label>
-                  <p className="text-muted-foreground text-xs">
-                    デフォルトは無効：Agent
-                    またはタスクが特定の設定を指定している場合はそれだけを使い、失敗したらそのまま失敗になります（別のモデルに黙って切り替えることはありません）。
-                    有効にすると、指定した設定が失敗したときも下のローテーションチェーンにフォールバックします。
-                  </p>
+                  <Label className="text-sm">{ui("screen.55f46803c3cc2e")}</Label>
+                  <p className="text-muted-foreground text-xs">{ui("screen.649a58eb0d3e5e")}</p>
                 </div>
                 <Switch
                   checked={pool?.bind_fallback ?? false}
                   disabled={busy}
                   onCheckedChange={(v) => void toggle({ llm_pool_bind_fallback: v })}
-                  aria-label="紐付けた設定の失敗時フォールバックのスイッチ"
+                  aria-label={ui("screen.297f6440e9bfc7")}
                 />
               </div>
 
@@ -212,17 +210,17 @@ function PoolSheet({
 
               <div className="grid gap-2">
                 <div className="flex items-center justify-between">
-                  <Label className="text-sm">ローテーションの順序</Label>
+                  <Label className="text-sm">{ui("screen.10377d21cbd87a")}</Label>
                   {tripped.length > 0 && (
                     <Button size="sm" variant="ghost" onClick={() => void recover()}>
-                      <RotateCcwIcon /> すべて復帰
+                      <RotateCcwIcon /> {ui("screen.45dc341db3efb2")}
                     </Button>
                   )}
                 </div>
                 {inChain.length < 2 && (
                   <p className="text-muted-foreground text-xs">
-                    現在利用できる設定は {inChain.length} 個だけのため、ローテーションは機能しません。API Key
-                    を入力済みでローテーションに参加する設定が 2 個以上必要です。
+                    {ui("screen.f009a13b8b7ab0")}
+                    {inChain.length} {ui("screen.0796c6e039a0cb")}
                   </p>
                 )}
                 {chain.map((m) => {
@@ -244,26 +242,30 @@ function PoolSheet({
                         <span className="font-medium">{m.name}</span>
                         {m.active && (
                           <Badge variant="outline" className="border-amber-400/50 text-amber-500">
-                            有効
+                            {ui("screen.dd1286c29e9b15")}
                           </Badge>
                         )}
-                        {excluded && <Badge variant="outline">ローテーション対象外</Badge>}
+                        {excluded && <Badge variant="outline">{ui("screen.91dc49e5d5ca23")}</Badge>}
                         <div className="ml-auto flex items-center gap-2">
                           {m.state === "tripped" && m.cooldown_secs > 0 && (
                             <span className="text-muted-foreground text-xs">
-                              クールダウン {cooldownText(m.cooldown_secs)}
+                              {ui("screen.6cac16b3978937")}
+                              {cooldownText(m.cooldown_secs)}
                             </span>
                           )}
                           {m.state === "degraded" && (
-                            <span className="text-muted-foreground text-xs">連続失敗 {m.fails} 回</span>
+                            <span className="text-muted-foreground text-xs">
+                              {ui("screen.22f09c41b5a958")}
+                              {m.fails} {ui("screen.172fb7e67b9b09")}
+                            </span>
                           )}
                           {m.state !== "ok" && (
                             <Button
                               size="icon"
                               variant="ghost"
                               className="size-7"
-                              aria-label="すぐに復帰"
-                              title="すぐに復帰：遮断を解除し、次回の呼び出しでこの設定を再試行します"
+                              aria-label={ui("screen.904310a2a27a38")}
+                              title={ui("screen.73fe1d255e3c1b")}
                               onClick={() => void recover(m.profile_id)}
                             >
                               <RotateCcwIcon className="size-3.5" />
@@ -273,7 +275,12 @@ function PoolSheet({
                       </div>
                       <div className="flex flex-wrap items-center gap-x-3 pl-7 text-muted-foreground text-xs">
                         <code className="truncate font-mono">{m.model}</code>
-                        {!m.active && <span>優先度 {m.priority}</span>}
+                        {!m.active && (
+                          <span>
+                            {ui("screen.565d64601d4d17")}
+                            {m.priority}
+                          </span>
+                        )}
                       </div>
                       {m.last_error && (
                         <p className="truncate pl-7 font-mono text-muted-foreground text-xs" title={m.last_error}>
@@ -285,16 +292,13 @@ function PoolSheet({
                 })}
                 {chain.length === 0 && (
                   <div className="rounded-lg border border-dashed p-4 text-center text-muted-foreground text-sm">
-                    設定はありません
+                    {ui("screen.038591ac8878c5")}
                   </div>
                 )}
               </div>
 
               <div className="rounded-lg border border-dashed p-3 text-muted-foreground text-xs leading-relaxed">
-                有効な設定は常に 1 番目で、残りは優先度の高い順です（各設定で指定）。設定が失敗するとクールダウンに入り
-                （60s → 5min →
-                30min）、その間はスキップされ、復帰後は自動で戻ります。現在のリクエストがコンテキストウィンドウに収まらない設定はスキップされます。
-                モデルを指定した Agent とタスクは、デフォルトではローテーションに参加しません。
+                {ui("screen.10dc4f02ad4731")}
               </div>
             </>
           )}
@@ -305,7 +309,7 @@ function PoolSheet({
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// モデル設定のドロワー（新規と編集は同じフォーム）
+// Model profile drawer (new / edit share the same form)
 // ─────────────────────────────────────────────────────────────────────────────
 
 function ProfileSheet({
@@ -314,14 +318,18 @@ function ProfileSheet({
   onOpenChange,
   onSaved,
 }: {
-  profile: LLMProfile | null; // null = 新建
+  profile: LLMProfile | null; // null = new
   open: boolean;
   onOpenChange: (o: boolean) => void;
   onSaved: (id: string) => void;
 }) {
+  const { ui } = useUITranslation();
+
   const isNew = !profile;
   const [name, setName] = React.useState("");
-  const [format, setFormat] = React.useState<"anthropic" | "openai" | "openai-responses">("anthropic");
+  const [format, setFormat] = React.useState<"anthropic" | "openai" | "openai-responses" | "gemini" | "jev">(
+    "anthropic",
+  );
   const [model, setModel] = React.useState("");
   const [baseUrl, setBaseUrl] = React.useState("");
   const [proxy, setProxy] = React.useState("");
@@ -329,29 +337,36 @@ function ProfileSheet({
   const [keyHint, setKeyHint] = React.useState("");
   const [rps, setRps] = React.useState("0");
   const [rpm, setRpm] = React.useState("0");
-  const [cw, setCw] = React.useState("0"); // コンテキストウィンドウ（K tokens）。0 は既定 200K
+  const [cw, setCw] = React.useState("0"); // Context window (K tokens); 0 = default 200K
   const [thinkingType, setThinkingType] = React.useState(NONE);
   const [effort, setEffort] = React.useState(NONE);
-  const [priority, setPriority] = React.useState("0"); // ローテーションの順位。大きいほど先
+  const [priority, setPriority] = React.useState("0"); // Polling order; higher comes first
   const [poolExclude, setPoolExclude] = React.useState(false);
-  const [streaming, setStreaming] = React.useState(true); // true はストリーミング（既定）。false は非ストリーミング
-  const [maxTokens, setMaxTokens] = React.useState("0"); // 1回の応答の出力上限。0 は送らない
-  const [maxTokensField, setMaxTokensField] = React.useState(NONE); // 上限に使うフィールド名。NONE は max_tokens
-  const [sessionHeaderKey, setSessionHeaderKey] = React.useState(""); // カスタムのセッションヘッダ名。空は送らない
-  const [retry, setRetry] = React.useState<LLMRetryOverride>(ZERO_OVERRIDE); // この設定の再試行上書き。すべて 0 はグローバルに従う
+  const [streaming, setStreaming] = React.useState(true); // true = streaming (default); false = non-streaming
+  const [maxTokens, setMaxTokens] = React.useState("0"); // Output limit per reply; 0 = not sent
+  const [maxTokensField, setMaxTokensField] = React.useState(NONE); // Which field name to use for the limit; NONE = max_tokens
+  const [sessionHeaderKey, setSessionHeaderKey] = React.useState(""); // Custom session header name; empty = not sent
+  const [retry, setRetry] = React.useState<LLMRetryOverride>(ZERO_OVERRIDE); // Retry override for this profile; all 0 = follow global
   const [testing, setTesting] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [models, setModels] = React.useState<string[]>([]);
   const [loadingModels, setLoadingModels] = React.useState(false);
   const [modelsOpen, setModelsOpen] = React.useState(false);
 
-  // 開くたびに渡された profile でフォームを埋める（新規なら既定値へ戻す）。ドロワーを閉じて開き直すと
-  // きれいな開始になり、前の設定の残りは残らない。
+  // Populate the form from the given profile each time it opens (reset to defaults for a new profile). Closing and reopening
+  // the drawer gives a clean start without remnants of the previous profile.
   React.useEffect(() => {
     if (!open) return;
     setName(profile?.name ?? "");
-    setFormat(profile?.format === "openai" || profile?.format === "openai-responses" ? profile.format : "anthropic");
-    setModel(profile?.model ?? "");
+    setFormat(
+      profile?.format === "openai" ||
+        profile?.format === "openai-responses" ||
+        profile?.format === "gemini" ||
+        profile?.format === "jev"
+        ? profile.format
+        : "anthropic",
+    );
+    setModel(profile?.model ?? (profile?.format === "jev" ? "jev-latest" : ""));
     setBaseUrl(profile?.base_url ?? "");
     setProxy(profile?.proxy ?? "");
     setRps(String(profile?.rate_per_second ?? 0));
@@ -383,12 +398,12 @@ function ProfileSheet({
       if (r.ok && r.models && r.models.length > 0) {
         setModels(r.models);
         setModelsOpen(true);
-        toast.success(`${r.models.length} 個のモデルを読み込みました`);
+        toast.success(ui("screen.cba1025637836d", { v0: r.models.length }));
       } else {
-        toast.error(`モデルの読み込みに失敗しました：${r.error ?? "モデルを取得できませんでした"}`);
+        toast.error(ui("screen.72346c6155f559", { v0: r.error ?? ui("screen.093bf588b825d2") }));
       }
     } catch (e) {
-      toast.error(`モデルの読み込み中にエラーが発生しました：${(e as Error).message}`);
+      toast.error(ui("screen.bf7c248d779cd7", { v0: (e as Error).message }));
     } finally {
       setLoadingModels(false);
     }
@@ -398,8 +413,8 @@ function ProfileSheet({
     if (testing) return;
     setTesting(true);
     try {
-      // 設定が実際に使う思考パラメータで試す。そのフィールドをサポートしないモデルはここで失敗する。
-      // タスク実行まで待って壊れない。profile id を渡す。Key の入力欄が空なら、保存済みの Key を使う。
+      // Test with the thinking parameters the profile will actually use, so models that do not support the field fail
+      // here instead of blowing up during a task. Pass the profile id: when the Key field is left empty, the stored Key is used.
       const r = await api.testLLM(
         format,
         model,
@@ -412,14 +427,14 @@ function ProfileSheet({
         streaming,
         sessionHeaderKey.trim(),
       );
-      // 応答の内容も出す。モデルが本当に話したと見えて、セッションで通ったことと同じになる。
+      // Show the reply too: seeing that the model actually responded is what confirms it works just as it does in a conversation.
       if (r.ok)
-        toast.success(`接続成功 · ${r.latency_ms ?? "?"}ms · ${r.model ?? model}`, {
-          description: r.reply ? `応答：${r.reply}` : undefined,
+        toast.success(ui("screen.93d5dd1011a40a", { v0: r.latency_ms ?? "?", v1: r.model ?? model }), {
+          description: r.reply ? ui("screen.38982edd7ce6f4", { v0: r.reply }) : undefined,
         });
-      else toast.error(`接続に失敗しました：${r.error ?? "不明"}`);
+      else toast.error(ui("screen.a94694b2dddf55", { v0: r.error ?? ui("screen.4d8c1c5b428307") }));
     } catch (e) {
-      toast.error(`テスト中にエラーが発生しました：${(e as Error).message}`);
+      toast.error(ui("screen.51787f607cb79a", { v0: (e as Error).message }));
     } finally {
       setTesting(false);
     }
@@ -427,7 +442,7 @@ function ProfileSheet({
 
   async function save() {
     if (!name.trim() || !model.trim()) {
-      toast.error("名前とモデルを入力してください");
+      toast.error(ui("screen.423920e9ada105"));
       return;
     }
     if (saving) return;
@@ -450,21 +465,18 @@ function ProfileSheet({
         pool_exclude: poolExclude,
         streaming,
         max_tokens: Math.max(0, Number(maxTokens) || 0),
-        // フィールド名のスイッチは openai（Chat Completions）だけに意味がある。ほかの形式はすべて既定へ戻す。
-        // バックエンドも同じ正規化をもう一度する。ここでは UI が矛盾した値を送らないようにするだけ。
+        // The field-name switch is only meaningful for openai (Chat Completions); other formats always fall back to the default.
+        // The backend performs the same normalization again; this just keeps the UI from sending self-contradictory values.
         max_tokens_field: format === "openai" ? toStore(maxTokensField) : "",
         session_header_key: sessionHeaderKey.trim(),
         retry,
       });
-      if (isNew) toast.success(`作成しました：${name.trim()}（カードの「有効にする」で有効化できます）`);
-      else
-        toast.success(
-          profile?.is_default ? "保存しました。有効な設定はすぐに反映され、再起動は不要です" : "保存しました",
-        );
+      if (isNew) toast.success(ui("screen.f829d810ba52c6", { v0: name.trim() }));
+      else toast.success(profile?.is_default ? ui("screen.99d4670a4b1381") : ui("screen.1bd91a7d0c53c9"));
       onSaved(String(id));
       onOpenChange(false);
     } catch (e) {
-      toast.error(`保存に失敗しました：${(e as Error).message}`);
+      toast.error(ui("screen.20e1b0f2590bc7", { v0: (e as Error).message }));
     } finally {
       setSaving(false);
     }
@@ -478,53 +490,63 @@ function ProfileSheet({
       >
         <SheetHeader className="px-4">
           <SheetTitle className="flex items-center gap-2">
-            {isNew ? "モデル設定を新規作成" : `編集：${profile?.name}`}
+            {isNew ? ui("screen.98379af19aac76") : ui("screen.ba67c9a95861d5", { v0: profile?.name })}
             {profile?.is_default && (
               <Badge variant="outline" className="border-amber-400/50 text-amber-500">
-                有効
+                {ui("screen.4f056f1db6711a")}
               </Badge>
             )}
           </SheetTitle>
-          <SheetDescription>
-            {isNew
-              ? "新規作成しても自動では有効になりません。カードの「有効にする」で有効化してください。"
-              : "変更後に保存を押してください。有効な設定は、保存するとすべての Agent にすぐ反映されます。"}
-          </SheetDescription>
+          <SheetDescription>{isNew ? ui("screen.2b515ad30ad7d6") : ui("screen.ed62b89f2cd7f3")}</SheetDescription>
         </SheetHeader>
 
         <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pb-4">
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="grid gap-2">
-              <Label htmlFor="p-name">名前</Label>
-              <Input id="p-name" placeholder="例：OpenAI 本番" value={name} onChange={(e) => setName(e.target.value)} />
+              <Label htmlFor="p-name">{ui("screen.d44e9b3d3b31d3")}</Label>
+              <Input
+                id="p-name"
+                placeholder={ui("screen.a6bf40aad8ffb3")}
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+              />
             </div>
             <div className="grid gap-2">
-              <Label>形式</Label>
-              <Select value={format} onValueChange={(v) => setFormat(v as "anthropic" | "openai" | "openai-responses")}>
+              <Label>{ui("screen.0e8b1c78c5f335")}</Label>
+              <Select
+                value={format}
+                onValueChange={(v) => {
+                  const next = v as "anthropic" | "openai" | "openai-responses" | "gemini" | "jev";
+                  setFormat(next);
+                  if (next === "jev" && !model.trim()) setModel("jev-latest");
+                }}
+              >
                 <SelectTrigger>
-                  <SelectValue placeholder="形式を選択" />
+                  <SelectValue placeholder={ui("screen.8a9eac0ac485ca")} />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="anthropic">Anthropic</SelectItem>
                   <SelectItem value="openai">OpenAI (Chat Completions)</SelectItem>
                   <SelectItem value="openai-responses">OpenAI (Responses API)</SelectItem>
+                  <SelectItem value="gemini">Google Gemini</SelectItem>
+                  <SelectItem value="jev">{ui("screen.1959e996efa50a")}</SelectItem>
                 </SelectContent>
               </Select>
             </div>
           </div>
 
           <div className="grid gap-2">
-            <Label htmlFor="p-model">モデル</Label>
+            <Label htmlFor="p-model">{ui("screen.c98e118e0a43f0")}</Label>
             <div className="flex gap-2">
               <Input
                 id="p-model"
                 className="font-mono"
-                placeholder="claude-opus-4-8"
+                placeholder={format === "gemini" ? "gemini-2.5-pro" : "claude-opus-4-8"}
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
               />
-              {/* modal。この Popover の内容は <body> へ portal され、Sheet のスクロールロックの外にある。
-                  modal を付けないと一覧は描画されるがスクロールできない。modal は最上位のスクロールロックを自分で持つ。 */}
+              {/* modal: this Popover's content is portaled to <body>, outside the Sheet's scroll lock;
+                  without modal the list renders but cannot scroll. modal makes it hold its own top-layer scroll lock. */}
               <Popover open={modelsOpen} onOpenChange={setModelsOpen} modal>
                 <PopoverTrigger asChild>
                   <Button
@@ -534,7 +556,7 @@ function ProfileSheet({
                     className="shrink-0"
                     disabled={loadingModels}
                     onClick={loadModels}
-                    title="API から利用できるモデルを読み込む"
+                    title={ui("screen.8df45c6e6154da")}
                   >
                     {loadingModels ? <Loader2Icon className="animate-spin" /> : <RefreshCwIcon />}
                   </Button>
@@ -558,21 +580,29 @@ function ProfileSheet({
                 )}
               </Popover>
             </div>
+            {format === "jev" && (
+              <p className="text-muted-foreground text-xs">
+                {ui("screen.2b226df50885ba")}
+                <code className="font-mono">jev-latest</code>.
+              </p>
+            )}
           </div>
 
           <div className="grid gap-2">
-            <Label htmlFor="p-base-url">Base URL（任意）</Label>
+            <Label htmlFor="p-base-url">{ui("screen.d1200d4f462127")}</Label>
             <Input
               id="p-base-url"
               className="font-mono"
-              placeholder="https://api.openai.com/v1"
+              placeholder={
+                format === "gemini" ? "https://generativelanguage.googleapis.com/v1beta" : "https://api.openai.com/v1"
+              }
               value={baseUrl}
               onChange={(e) => setBaseUrl(e.target.value)}
             />
           </div>
 
           <div className="grid gap-2">
-            <Label htmlFor="p-proxy">プロキシ（任意）</Label>
+            <Label htmlFor="p-proxy">{ui("screen.a9b70f38a45cde")}</Label>
             <Input
               id="p-proxy"
               className="font-mono"
@@ -580,28 +610,22 @@ function ProfileSheet({
               value={proxy}
               onChange={(e) => setProxy(e.target.value)}
             />
-            <p className="text-muted-foreground text-xs">
-              LLM への送信リクエストだけがこのプロキシを経由します。http/https/socks5
-              に対応し、アカウントとパスワードも指定できます（例
-              socks5://user:pass@host:port。パスワードに特殊文字を含む場合は URL
-              エンコードが必要）。空欄の場合はプロキシを使いません（直接接続）。
-            </p>
+            <p className="text-muted-foreground text-xs">{ui("screen.e65751b638de61")}</p>
           </div>
 
           <div className="grid gap-2">
-            <Label htmlFor="p-session-header">カスタムセッションヘッダー（任意）</Label>
+            <Label htmlFor="p-session-header">{ui("screen.8d524f0d5c5951")}</Label>
             <Input
               id="p-session-header"
               className="font-mono"
-              placeholder="例 x-session-id（空欄=送信しない）"
+              placeholder={ui("screen.61e2ed5f4d43e5")}
               value={sessionHeaderKey}
               onChange={(e) => setSessionHeaderKey(e.target.value)}
             />
             <p className="text-muted-foreground text-xs">
-              ヘッダー名を入力すると、すべてのリクエストにこの HTTP ヘッダーを付け、値には{" "}
-              <b>現在のセッションの session id</b> を自動で設定します（chat セッションは conv-12、worker は
-              exp3-worker-i87 のような値）。session-id ヘッダーでプロンプトキャッシュや
-              スティッキールーティングを行うゲートウェイ向けです。同じセッションでは複数ターンを通じて同じ値、別のセッションでは別の値になります。空欄の場合は送信しません。
+              {ui("screen.b71d704f632bf3")}
+              <b>{ui("screen.b6b1d20850b049")}</b>
+              {ui("screen.ce053ce3d5ec1a")}
             </p>
           </div>
 
@@ -610,7 +634,7 @@ function ProfileSheet({
             <Input
               id="p-api-key"
               type="password"
-              placeholder={keyHint ? `設定済み（${keyHint}）。空欄の場合は変更しません` : "sk-…"}
+              placeholder={keyHint ? ui("screen.d717c6180a8bd7", { v0: keyHint }) : "sk-…"}
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
             />
@@ -618,15 +642,15 @@ function ProfileSheet({
 
           <div className="grid gap-4 sm:grid-cols-3">
             <div className="grid gap-2">
-              <Label htmlFor="p-rps">1 秒あたりの制限</Label>
+              <Label htmlFor="p-rps">{ui("screen.5056d3f98eb0a0")}</Label>
               <Input id="p-rps" type="number" min={0} value={rps} onChange={(e) => setRps(e.target.value)} />
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="p-rpm">1 分あたりの制限</Label>
+              <Label htmlFor="p-rpm">{ui("screen.88748996a5c2b6")}</Label>
               <Input id="p-rpm" type="number" min={0} value={rpm} onChange={(e) => setRpm(e.target.value)} />
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="p-cw">コンテキストウィンドウ(K)</Label>
+              <Label htmlFor="p-cw">{ui("screen.cecf4a065e4c78")}</Label>
               <Input
                 id="p-cw"
                 type="number"
@@ -638,21 +662,15 @@ function ProfileSheet({
               />
             </div>
           </div>
-          <p className="-mt-2 text-muted-foreground text-xs">
-            レート制限 0 = 無制限で、すべての Agent で共有します。コンテキストウィンドウの単位は K（千 token）で、0 =
-            デフォルトの 200K、上限は 1000（つまり 1M）です。高くしすぎると圧縮が発動しなくなります。
-          </p>
+          <p className="-mt-2 text-muted-foreground text-xs">{ui("screen.1307d9b7f2242d")}</p>
 
           <div className="grid gap-3 rounded-lg border p-3">
             <div className="flex items-center justify-between gap-4">
               <div className="grid gap-0.5">
                 <Label htmlFor="p-priority" className="text-sm">
-                  ローテーションの優先度
+                  {ui("screen.06291dedde05ce")}
                 </Label>
-                <p className="text-muted-foreground text-xs">
-                  数字が大きいほど先に選ばれます。有効な設定は常に 1
-                  番目で、この値とは関係ありません。同じ優先度の設定は順番に先頭になるため、クォータが自然に分散されます。
-                </p>
+                <p className="text-muted-foreground text-xs">{ui("screen.0f940d8051631f")}</p>
               </div>
               <Input
                 id="p-priority"
@@ -664,26 +682,17 @@ function ProfileSheet({
             </div>
             <div className="flex items-center justify-between gap-4 border-t pt-3">
               <div className="grid gap-0.5">
-                <Label className="text-sm">ローテーション対象外</Label>
-                <p className="text-muted-foreground text-xs">
-                  有効にすると、フェイルオーバー先として使われなくなります（Agent /
-                  タスクから明示的に指定して使うことはできます）。 「特定の Agent
-                  専用で、他の失敗時に消費されたくない」高価な設定に向いています。
-                </p>
+                <Label className="text-sm">{ui("screen.91dc49e5d5ca23")}</Label>
+                <p className="text-muted-foreground text-xs">{ui("screen.ea107b0bebccd2")}</p>
               </div>
-              <Switch checked={poolExclude} onCheckedChange={setPoolExclude} aria-label="ローテーション対象外" />
+              <Switch checked={poolExclude} onCheckedChange={setPoolExclude} aria-label={ui("screen.91dc49e5d5ca23")} />
             </div>
             <div className="flex items-center justify-between gap-4 border-t pt-3">
               <div className="grid gap-0.5">
-                <Label className="text-sm">ストリーミング出力 · streaming</Label>
-                <p className="text-muted-foreground text-xs">
-                  有効（デフォルト）ではストリーミング SSE を使い、実行中のリアルタイムの進捗と token
-                  カウントを表示します。 無効にすると本当の非ストリーミング（stream:false、
-                  完全なレスポンスを一度に返す）になります。一部のゲートウェイの不完全な SSE 実装（空フレーム /
-                  思考フィールドのフレーム欠落）を回避できますが、 実行中のリアルタイムの進捗は表示されなくなります。
-                </p>
+                <Label className="text-sm">{ui("screen.d018137e5c29ca")}</Label>
+                <p className="text-muted-foreground text-xs">{ui("screen.f390431c7b9d51")}</p>
               </div>
-              <Switch checked={streaming} onCheckedChange={setStreaming} aria-label="ストリーミング出力" />
+              <Switch checked={streaming} onCheckedChange={setStreaming} aria-label={ui("screen.c65e6c6ea8ca51")} />
             </div>
           </div>
 
@@ -691,14 +700,9 @@ function ProfileSheet({
             <div className="flex items-center justify-between gap-4">
               <div className="grid gap-0.5">
                 <Label htmlFor="p-max-tokens" className="text-sm">
-                  出力上限 · max tokens
+                  {ui("screen.8f5eff776ea80b")}
                 </Label>
-                <p className="text-muted-foreground text-xs">
-                  1 回の応答で生成する token の最大数で、リクエストごとに送信します。0（デフォルト）=
-                  このフィールドを送信せず、サーバー側のデフォルト値に任せます。
-                  上の「コンテキストウィンドウ」とは別のものです。そちらはモデルの総容量で、ローカルで圧縮のしきい値を計算するためだけに使います。
-                  小さくしすぎると、推論モデルが思考の段階で切り詰められ、回答が 1 文字も出なくなります。
-                </p>
+                <p className="text-muted-foreground text-xs">{ui("screen.30681a7feec710")}</p>
               </div>
               <Input
                 id="p-max-tokens"
@@ -712,8 +716,8 @@ function ProfileSheet({
             </div>
             <div className="flex items-center justify-between gap-4 border-t pt-3">
               <div className="grid gap-0.5">
-                <Label className="text-sm">上限のフィールド名</Label>
-                <p className="text-muted-foreground text-xs">{MAX_TOKENS_FIELD_HINTS[format]}</p>
+                <Label className="text-sm">{ui("screen.8928d6ea882585")}</Label>
+                <p className="text-muted-foreground text-xs">{MAX_TOKENS_FIELD_HINTS(ui)[format]}</p>
               </div>
               <Select
                 value={format === "openai" ? maxTokensField : NONE}
@@ -724,7 +728,7 @@ function ProfileSheet({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {MAX_TOKENS_FIELDS.map((o) => (
+                  {MAX_TOKENS_FIELDS(ui).map((o) => (
                     <SelectItem key={o.value} value={o.value}>
                       {o.label}
                     </SelectItem>
@@ -737,19 +741,15 @@ function ProfileSheet({
           <div className="grid gap-3 rounded-lg border p-3">
             <div className="flex items-center justify-between gap-4">
               <div className="grid gap-0.5">
-                <Label className="text-sm">思考スイッチ · thinking.type</Label>
-                <p className="text-muted-foreground text-xs">
-                  thinking フィールドを送信するかどうかを制御します。送信しない=フィールドを付けない（MiniMax
-                  など非対応のモデル向け）。無効にすると disabled を、有効にすると enabled
-                  を送信します。下の強度とは独立しています。
-                </p>
+                <Label className="text-sm">{ui("screen.2b3cb23e2fac87")}</Label>
+                <p className="text-muted-foreground text-xs">{ui("screen.3937928bb46ddd")}</p>
               </div>
               <Select value={thinkingType} onValueChange={setThinkingType}>
                 <SelectTrigger className="w-32 shrink-0">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {THINKING_TYPES.map((o) => (
+                  {THINKING_TYPES(ui).map((o) => (
                     <SelectItem key={o.value} value={o.value}>
                       {o.label}
                     </SelectItem>
@@ -759,19 +759,15 @@ function ProfileSheet({
             </div>
             <div className="flex items-center justify-between gap-4 border-t pt-3">
               <div className="grid gap-0.5">
-                <Label className="text-sm">思考の強度 · reasoning_effort</Label>
-                <p className="text-muted-foreground text-xs">
-                  独立した強度レベルです（OpenAI reasoning_effort / Anthropic output_config.effort）。 一部の API には
-                  thinking
-                  フィールドがなく、強度だけで思考を有効にできるため、思考スイッチを送信せずに単独で設定できます。
-                </p>
+                <Label className="text-sm">{ui("screen.3357601c368024")}</Label>
+                <p className="text-muted-foreground text-xs">{ui("screen.dcbb23dc9258c8")}</p>
               </div>
               <Select value={effort} onValueChange={setEffort}>
                 <SelectTrigger className="w-32 shrink-0">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {EFFORT_LEVELS.map((o) => (
+                  {EFFORT_LEVELS(ui).map((o) => (
                     <SelectItem key={o.value} value={o.value}>
                       {o.label}
                     </SelectItem>
@@ -787,12 +783,12 @@ function ProfileSheet({
         <div className="flex gap-2 border-t px-4 py-3">
           <Button variant="outline" onClick={testConnection} disabled={testing}>
             {testing ? <Loader2Icon className="animate-spin" /> : <PlugZapIcon />}
-            {testing ? "テスト中…" : "接続をテスト"}
+            {testing ? ui("screen.105a9082c346f9") : ui("screen.0a98a48eaaac41")}
           </Button>
           <Button onClick={save} disabled={saving} className="flex-1">
             {saving && <Loader2Icon className="animate-spin" />}
             {!saving && (isNew ? <PlusIcon /> : <SaveIcon />)}
-            {isNew ? "新規作成" : "保存"}
+            {isNew ? ui("screen.50ef2f4cf6a469") : ui("screen.a3030bf8f16dc6")}
           </Button>
         </div>
       </SheetContent>
@@ -803,11 +799,13 @@ function ProfileSheet({
 // ─────────────────────────────────────────────────────────────────────────────
 
 export default function LLMPage() {
+  const { ui } = useUITranslation();
+
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [pool, setPool] = React.useState<LLMPoolStatus | null>(null);
   const [poolOpen, setPoolOpen] = React.useState(false);
-  // ドロワーの開閉と内容は別に持つ。閉じるとき editing は変えない。変えると、閉じるアニメーションのあいだタイトルが
-  // 「X を編集」から「新規」へちらつく。editing = null は新規。
+  // Store the drawer's open state and content separately: keep editing unchanged while closing, otherwise the title flashes from
+  // "Edit X" to "New" during the close animation. editing = null means new.
   const [editOpen, setEditOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<LLMProfile | null>(null);
   const openEditor = React.useCallback((p: LLMProfile | null) => {
@@ -836,7 +834,7 @@ export default function LLMPage() {
     void load();
   }, [load]);
 
-  // カードの健全性バッジは profile id でローテーション状態を取る。
+  // The health badge on each card looks up polling state by profile id.
   const health = React.useMemo(() => {
     const m = new Map<string, LLMPoolMember>();
     for (const c of pool?.chain ?? []) m.set(c.profile_id, c);
@@ -846,24 +844,24 @@ export default function LLMPage() {
   async function activate(id: string, name: string) {
     try {
       await api.activateLLMProfile(id);
-      toast.success(`有効にしました：${name}`);
+      toast.success(ui("screen.9656bea09ffebb", { v0: name }));
       await load();
     } catch (e) {
-      toast.error(`有効化に失敗しました：${(e as Error).message}`);
+      toast.error(ui("screen.183c05557317c6", { v0: (e as Error).message }));
     }
   }
 
   async function remove(p: LLMProfile) {
     if (p.is_default) {
-      toast.error("現在有効な設定は削除できません");
+      toast.error(ui("screen.0ff5af7ae5d53c"));
       return;
     }
     try {
       await api.deleteLLMProfile(p.id);
-      toast.success(`削除しました：${p.name}`);
+      toast.success(ui("screen.e196bc4beeeaad", { v0: p.name }));
       await load();
     } catch (e) {
-      toast.error(`削除に失敗しました：${(e as Error).message}`);
+      toast.error(ui("screen.77dcc9d08e857c", { v0: (e as Error).message }));
     }
   }
 
@@ -874,38 +872,35 @@ export default function LLMPage() {
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="font-semibold text-xl tracking-tight">LLM</h1>
-          <p className="text-muted-foreground text-sm">
-            すべての Agent で共有する形式 / モデル /
-            レート制限の設定です。カードをクリックして編集します。星印が現在有効な設定です。
-          </p>
+          <p className="text-muted-foreground text-sm">{ui("screen.2599dbd3765970")}</p>
         </div>
         <div className="flex items-center gap-2">
           <Button size="sm" variant="outline" onClick={() => setPoolOpen(true)}>
-            <ZapIcon /> ローテーション設定
+            <ZapIcon /> {ui("screen.a3ae904222e90f")}
             {poolOn && (
               <Badge variant="outline" className="ml-1 border-emerald-500/50 text-emerald-600 dark:text-emerald-400">
-                有効
+                {ui("screen.8a4ef3e48e4e8a")}
               </Badge>
             )}
           </Button>
           <Button size="sm" variant="outline" onClick={() => openEditor(null)}>
-            <PlusIcon /> 新規作成
+            <PlusIcon /> {ui("screen.50ef2f4cf6a469")}
           </Button>
         </div>
       </div>
 
       <Tabs defaultValue="profiles" className="flex-1">
         <TabsList>
-          <TabsTrigger value="profiles">モデル設定</TabsTrigger>
-          <TabsTrigger value="retry">リトライとバックオフ</TabsTrigger>
+          <TabsTrigger value="profiles">{ui("screen.8cbcf741e727db")}</TabsTrigger>
+          <TabsTrigger value="retry">{ui("screen.939dba970cbff9")}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="profiles" className="mt-4">
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
             {profiles.map((p) => {
-              const h = healthOf(p, health.get(p.id));
+              const h = healthOf(p, health.get(p.id), ui);
               return (
-                // biome-ignore lint/a11y/useSemanticElements: カードは自分の操作ボタンを含む。ネイティブの <button> を使うとボタンの入れ子になり、不正な HTML になる
+                // biome-ignore lint/a11y/useSemanticElements: the card contains its own action buttons; using a native <button> would nest buttons (invalid HTML)
                 <Card
                   key={p.id}
                   role="button"
@@ -934,7 +929,7 @@ export default function LLMPage() {
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="truncate font-medium text-sm">{p.name}</span>
                           <Badge variant="outline" className="uppercase">
-                            {p.format}
+                            {p.format === "jev" ? "Jev / System One" : p.format}
                           </Badge>
                           <Badge variant="outline" className={cn("ml-auto", h.cls)} title={h.hint}>
                             {h.label}
@@ -949,14 +944,29 @@ export default function LLMPage() {
                       <span>
                         {p.rate_per_second}/s · {p.rate_per_minute}/min
                       </span>
-                      {p.proxy && <span className="truncate">プロキシ {p.proxy}</span>}
-                      {p.reasoning_effort && (
-                        <span>思考 {p.reasoning_effort === "off" ? "オフ" : p.reasoning_effort}</span>
+                      {p.proxy && (
+                        <span className="truncate">
+                          {ui("screen.5e84ea61e8386a")}
+                          {p.proxy}
+                        </span>
                       )}
-                      {/* ローテーションに関係する2つのフィールドは、ローテーションがオンのときだけ意味がある。オフのときは場所を取らない */}
+                      {p.reasoning_effort && (
+                        <span>
+                          {ui("screen.8cf0105d35ee8d")}
+                          {p.reasoning_effort === "off" ? ui("screen.5d0ae622f61f8e") : p.reasoning_effort}
+                        </span>
+                      )}
+                      {/* The two polling-related fields are only meaningful when polling is on; they take no space when off */}
                       {poolOn &&
                         !p.is_default &&
-                        (p.pool_exclude ? <span>ローテーション対象外</span> : <span>優先度 {p.priority ?? 0}</span>)}
+                        (p.pool_exclude ? (
+                          <span>{ui("screen.91dc49e5d5ca23")}</span>
+                        ) : (
+                          <span>
+                            {ui("screen.565d64601d4d17")}
+                            {p.priority ?? 0}
+                          </span>
+                        ))}
                     </div>
 
                     <div className="mt-1 flex gap-2">
@@ -964,18 +974,22 @@ export default function LLMPage() {
                         size="sm"
                         variant="outline"
                         className="flex-1"
-                        disabled={p.is_default}
+                        disabled={p.is_default || p.format === "jev"}
                         onClick={(e) => {
                           e.stopPropagation();
                           void activate(p.id, p.name);
                         }}
                       >
-                        {p.is_default ? "有効" : "有効にする"}
+                        {p.is_default
+                          ? ui("screen.8f3c822f08add5")
+                          : p.format === "jev"
+                            ? ui("screen.a50267496fb58e")
+                            : ui("screen.4b670950419567")}
                       </Button>
                       <Button
                         size="icon"
                         variant="outline"
-                        aria-label="設定を削除"
+                        aria-label={ui("screen.49b82b04bd1a7d")}
                         onClick={(e) => {
                           e.stopPropagation();
                           void remove(p);
@@ -990,7 +1004,7 @@ export default function LLMPage() {
             })}
             {profiles.length === 0 && (
               <div className="col-span-full rounded-lg border border-dashed p-10 text-center text-muted-foreground text-sm">
-                モデル設定はまだありません。右上の「新規作成」から最初の設定を作成してください。
+                {ui("screen.39aa348a5b607d")}
               </div>
             )}
           </div>

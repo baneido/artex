@@ -6,10 +6,10 @@ import (
 	"strconv"
 )
 
-var ErrInterceptTaskDeleted = errors.New("タスクは削除またはアーカイブされました")
-var ErrInterceptSessionDeleted = errors.New("対応するセッションまたは実行記録は削除されたか、存在しません")
+var ErrInterceptTaskDeleted = errors.New("task has been deleted or archived")
+var ErrInterceptSessionDeleted = errors.New("the corresponding conversation or execution record has been deleted or does not exist")
 
-var ErrInterceptExecutionUnavailable = errors.New("一意に関連付けできる元のツール呼び出しが見つかりません。記録が削除されたか、古い承認に関連付け ID が保存されていない可能性があります")
+var ErrInterceptExecutionUnavailable = errors.New("no uniquely matching original tool call found; the record may have been deleted, or the legacy approval did not save a correlation ID")
 
 // InterceptExecution is a navigation target read from original activity rows.
 // It is not model context and never falls back to matching command text.

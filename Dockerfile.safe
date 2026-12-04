@@ -2,7 +2,7 @@
 #
 # FailSafe ARTEX full build.
 #
-# Builds ARTEX v0.3.15 from source with the upstream runtime capabilities:
+# Builds ARTEX v0.3.32 from source with the upstream runtime capabilities:
 # Node 22, Playwright MCP/CLI, Chromium, and the usual recon tools. It does not
 # pull a prebuilt ARTEX image. The runtime runs as root, as upstream does, so
 # nmap raw scans and runtime tool installation work; the compose file still
@@ -40,7 +40,7 @@ RUN CGO_ENABLED=0 go build \
       -trimpath \
       -buildvcs=false \
       -tags embedui \
-      -ldflags="-buildid= -X main.version=v0.3.15-failsafe.2" \
+      -ldflags="-buildid= -X main.version=v0.3.32-failsafe.1" \
       -o /out/artex ./cmd/artex
 
 FROM ${PYTHON_IMAGE} AS runtime

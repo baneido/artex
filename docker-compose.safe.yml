@@ -22,7 +22,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.safe
-    image: failsafe-security/artex:v0.3.15-safe
+    image: failsafe-security/artex:v0.3.32-safe
     depends_on:
       postgres:
         condition: service_healthy
@@ -31,6 +31,17 @@ services:
     environment:
       ARTEX_PG_DSN: postgres://${POSTGRES_USER:-artex}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-artex}?sslmode=disable
       NORMA_RIPGREP_NO_INSTALL: "1"
+      ARTEX_HTTP_USER_AGENT: ${ARTEX_HTTP_USER_AGENT:-}
+      ARTEX_TOOL_MEMORY_LIMIT_MB: ${ARTEX_TOOL_MEMORY_LIMIT_MB:-}
+      ARTEX_TOOL_TIMEOUT_S: ${ARTEX_TOOL_TIMEOUT_S:-}
+      ARTEX_TOOL_PIDS_LIMIT: ${ARTEX_TOOL_PIDS_LIMIT:-}
+    # Container-wide memory and process caps, so one heavy tool (an archive
+    # extractor, a browser, a fuzzer) cannot exhaust the host. memswap_limit
+    # equals mem_limit, which keeps the container off host swap. Adjust with
+    # ARTEX_MEMORY_LIMIT / ARTEX_PIDS_LIMIT in .env.safe.
+    mem_limit: ${ARTEX_MEMORY_LIMIT:-4g}
+    memswap_limit: ${ARTEX_MEMORY_LIMIT:-4g}
+    pids_limit: ${ARTEX_PIDS_LIMIT:-1024}
     ports:
       # Console and API. Localhost only by default.
       - "127.0.0.1:8787:8787"

@@ -1,13 +1,14 @@
 "use client";
+import { type UITranslate, useUITranslation } from "@/i18n/use-ui-translation";
 
-// LLM 再試行設定の共通部品。5層の再試行それぞれの「回数 + 間隔」。
+// Shared pieces for LLM retry settings: the "attempts + interval" of each of the five retry layers.
 //
-// 5層は内側から、接続確立（SDK）、空レスポンス（SDK）、同じ provider の安全窓、ローテーション遮断、インテント再実行。
-// 前の3層はエンドポイントに付くので、各モデル設定がグローバル既定を上書きできる。後ろの2層はプロセス単位で、グローバルに1つだけ。
+// The five layers, from innermost to outermost: connect (SDK) → empty response (SDK) → same-provider safe window → polling breaker → intent rerun.
+// The first three follow the endpoint, so each model profile can override the global defaults; the last two are process-wide and only have a global copy.
 //
-// 入力はすべて同じ「空のまま = 設定しない」という意味で、バックエンドの db.RetryRule と同じ。
-//   回数   空/0 は組み込み既定 | -1 はこの層の再試行をオフ | >0 はこの回数を使う
-//   間隔   空/0 はこの層本来の指数バックオフ | >0 はこの固定ミリ秒間隔に変える
+// All inputs follow the same "empty = not configured" semantics, matching the backend db.RetryRule:
+//   attempts  empty/0 = use built-in default | -1 = disable this retry layer | >0 = use this count
+//   interval  empty/0 = use this layer's original exponential backoff | >0 = use this fixed millisecond interval
 
 import * as React from "react";
 
@@ -34,93 +35,84 @@ const ZERO_POLICY: LLMRetryPolicy = {
 
 type LayerMeta = {
   title: string;
-  /** この層の再試行がどこで、誰が実行するか */
+  /** Where this retry layer lives and who runs it */
   where: string;
-  /** どんなエラーがこの層へ来るか。ステータスコードまで書く。推測させない */
+  /** What kind of errors reach this layer — down to the status codes, so nobody has to guess */
   trigger: string;
-  /** 似ているがこの層へ【来ない】エラー。記入しても反応が無く、バグだと思わせないため */
+  /** Errors that look similar but do [not] go through this layer, so a no-op setting is not mistaken for a bug */
   skips?: string;
   desc: string;
   attemptsLabel: string;
-  /** 回数を空にしたときの既定値。プレースホルダ用 */
+  /** Default when attempts is empty, used for the placeholder */
   defAttempts: number;
-  /** 間隔を空にしたときの既定方針。プレースホルダ用 */
+  /** Default policy when interval is empty, used for the placeholder */
   defInterval: string;
-  /** 回数に -1 を入れたときの意味 */
+  /** Meaning of entering -1 for attempts */
   offHint: string;
 };
 
-export const RETRY_LAYERS = {
-  connect: {
-    title: "接続確立のリトライ",
-    where: "SDK · 200 を受け取る前",
-    trigger:
-      "接続できない、またはまだ 200 を受け取っていない場合：接続リセット / 読み書きのタイムアウト / DNS 失敗などのネットワーク層のエラー、および HTTP 408、429、500、502、503、504。",
-    skips:
-      "それ以外のステータスコード（400 / 401 / 403 / 404 / 413 / 422 など）は確定的な拒否で、再送しても同じく失敗するため、そのまま上位に返します。",
-    desc: "同じリクエストをそのまま再送します。ストリームが始まったあと（200 を受け取ったあと）に途中で切れた場合は、この層の対象外です。",
-    attemptsLabel: "リトライ回数",
-    defAttempts: 3,
-    defInterval: "0.5s→1s→2s の指数（上限 8s）",
-    offHint: "-1 = 一度もリトライせず、失敗したらすぐ上位に返す",
-  },
-  empty: {
-    title: "空レスポンスのリトライ",
-    where: "SDK · openai 形式のみ",
-    trigger:
-      "HTTP 200 で finish_reason も正常な stop なのに、レスポンス全体にコンテンツブロックが 1 つもない場合です。ゲートウェイの空フレーム、思考フィールドのフレーム欠落、サンプリングの不調でこうなります。",
-    skips:
-      "max_tokens による切り詰めで内容がない場合は対象外です（出力上限を上げて解決するもので、再送しても同じ結果になります）。",
-    desc: "prompt 全体を再送するため、長いコンテキストではコストが高くなります。回数は大きくしないほうがよいでしょう。",
-    attemptsLabel: "リトライ回数",
-    defAttempts: 2,
-    defInterval: "0.5s→1s→2s の指数（上限 8s）",
-    offHint: "-1 = 空レスポンスをそのまま返す",
-  },
-  stream: {
-    title: "同一 provider の安全ウィンドウでのリトライ",
-    where: "本プロジェクト · 出力を渡す前",
-    trigger:
-      "ストリームが確立したあと（200 を受け取ったあと）に問題が起きた場合：接続の途中切断、プロバイダーの overloaded、ストリーム内の 429 / 5xx エラーイベント。かつ、呼び出し元に token を 1 つも渡していないとき。",
-    skips:
-      "クォータ切れ（402 / insufficient_quota、ローテーションで設定を切り替え）、コンテキスト超過（413 / context length、圧縮で対応）、400 / 401 / 403 / 404 / 422 の確定的な拒否は、いずれもリトライしません。",
-    desc: "同じ設定で同じリクエストを再実行します。出力をまだ何も渡していないため、再実行してもモデル出力やツール実行は重複しません。",
-    attemptsLabel: "リトライ回数",
-    defAttempts: 2,
-    defInterval: "0.5s→1s の指数（上限 4s）",
-    offHint: "-1 = ストリーム切断をそのまま外側のインテント再実行に任せる",
-  },
-  breaker: {
-    title: "ローテーションの遮断",
-    where: "本プロジェクト · プロセス単位、全体で 1 つ",
-    trigger:
-      "一時的な失敗（429、5xx、ネットワークエラー）が連続してしきい値に達すると遮断します。残高不足（402）、キー失効（401 / 403）、モデルが存在しない（404）といった確定的な失敗はしきい値に関係なく、1 回目で遮断します。",
-    skips:
-      "1 回成功すればカウントをリセットするため、たまに不調になるだけの設定が少しずつ遮断に近づくことはありません。",
-    desc: "遮断後はクールダウンに入り、その間ローテーションはこの設定をスキップします。状態はデータベースに保存され、再起動しても失われません。",
-    attemptsLabel: "連続何回の失敗で遮断するか",
-    defAttempts: 3,
-    defInterval: "1min→5min→30min の段階",
-    offHint: "-1 = 一時的な失敗では遮断しない（確定的な失敗では遮断する）",
-  },
-  intent: {
-    title: "インテント再実行",
-    where: "本プロジェクト · プロセス単位、全体で 1 つ",
-    trigger:
-      "内側の層で救えなかった場合：worker が model_error で終了したとき。内側のリトライをすべて使い切ったか、ストリームが出力を渡し始めたあとに切れた場合です（その時点では再実行が安全でないため、全体をやり直すしかありません）。",
-    skips:
-      "クォータ切れはローテーションによる設定切り替えで処理済みのため、ここでは再実行しません。タスクが一時停止 / 終了 / ラップアップに入った場合はすぐに譲り、バックオフ時間を消費しません。",
-    desc: "インテント全体を最初からもう一度実行します。最も外側の層なので、1 回の再実行で内側の各層の回数がもう一度掛け合わされます。",
-    attemptsLabel: "再実行回数",
-    defAttempts: 2,
-    defInterval: "固定 3s",
-    offHint: "-1 = 再実行せず、そのインテントを blocked と判定する",
-  },
-} satisfies Record<string, LayerMeta>;
+export const RETRY_LAYERS = (ui: UITranslate) =>
+  ({
+    connect: {
+      title: ui("screen.f10e6e26e3b4db"),
+      where: ui("screen.96f41f47244804"),
+      trigger: ui("screen.34bcbeff509b9d"),
+      skips: ui("screen.b156e722d3f90b"),
+      desc: ui("screen.5ff0611e6216e8"),
+      attemptsLabel: ui("screen.9f28a8874c7855"),
+      defAttempts: 3,
+      defInterval: ui("screen.17b54d221fb211"),
+      offHint: ui("screen.3bffc3cc4bb7ad"),
+    },
+    empty: {
+      title: ui("screen.b9b3e2527d706b"),
+      where: ui("screen.698031464bb2de"),
+      trigger: ui("screen.98af99aa70bbb3"),
+      skips: ui("screen.b775a3506d00e0"),
+      desc: ui("screen.5c4e394f1b3286"),
+      attemptsLabel: ui("screen.9f28a8874c7855"),
+      defAttempts: 2,
+      defInterval: ui("screen.17b54d221fb211"),
+      offHint: ui("screen.940ad28cee9933"),
+    },
+    stream: {
+      title: ui("screen.c45140d655f136"),
+      where: ui("screen.8a2198ed8f7327"),
+      trigger: ui("screen.71f6a47c0d23d3"),
+      skips: ui("screen.4744b18e90048d"),
+      desc: ui("screen.2006e8af042274"),
+      attemptsLabel: ui("screen.9f28a8874c7855"),
+      defAttempts: 2,
+      defInterval: ui("screen.fd7a86f5e612aa"),
+      offHint: ui("screen.8dab06c9fd6148"),
+    },
+    breaker: {
+      title: ui("screen.f5dd5e99ea6525"),
+      where: ui("screen.28c87fa227102e"),
+      trigger: ui("screen.cf6f67d2e78e44"),
+      skips: ui("screen.c87a57293a93da"),
+      desc: ui("screen.9a02de63a3f797"),
+      attemptsLabel: ui("screen.7b44ab286a1f2b"),
+      defAttempts: 3,
+      defInterval: ui("screen.804fbeef471c8a"),
+      offHint: ui("screen.d9f1563e424da7"),
+    },
+    intent: {
+      title: ui("screen.8b2e74ec654500"),
+      where: ui("screen.28c87fa227102e"),
+      trigger: ui("screen.949e15cbc8e7df"),
+      skips: ui("screen.c414a339416e82"),
+      desc: ui("screen.8d36bac3ae4454"),
+      attemptsLabel: ui("screen.ae029c6105f38e"),
+      defAttempts: 2,
+      defInterval: ui("screen.028dd484bd73c5"),
+      offHint: ui("screen.3b04f47779cc8c"),
+    },
+  }) satisfies Record<string, LayerMeta>;
 
-type LayerKey = keyof typeof RETRY_LAYERS;
+type LayerKey = keyof ReturnType<typeof RETRY_LAYERS>;
 
-/** ミリ秒を人が読める言い方にする。入力欄の横に出すだけで、ゼロを数えさせない。 */
+/** Human-readable milliseconds, used only for echo beside the input so nobody has to count zeros. */
 function humanMs(ms: number) {
   if (!Number.isFinite(ms) || ms <= 0) return "";
   if (ms < 1000) return `${ms}ms`;
@@ -128,7 +120,7 @@ function humanMs(ms: number) {
   return `${Number((ms / 60_000).toFixed(2))}min`;
 }
 
-/** 制御された数値入力。空文字と 0 を対応させる。途中の状態（"-"、"1e"）はそのままローカルに残し、親を邪魔しない。 */
+/** Controlled numeric input: empty string ↔ 0; intermediate states ("-", "1e") stay local without bothering the parent. */
 function NumField({
   id,
   value,
@@ -143,8 +135,8 @@ function NumField({
   min: number;
 }) {
   const [text, setText] = React.useState(value === 0 ? "" : String(value));
-  // 親が一式の値を変えたとき（方針を読んだ、設定を切り替えた）追従する。自分で打っているときはここへ来ない。
-  // そのときは value がすでにローカルテキストを parse した結果と同じだから。
+  // Keep up when the parent swaps in a whole new set of values (policy loaded, profile switched); typing locally does not reach here,
+  // because at that point value already equals the parsed local text.
   React.useEffect(() => {
     const incoming = value === 0 ? "" : String(value);
     setText((cur) => (Number(cur || 0) === value ? cur : incoming));
@@ -166,7 +158,7 @@ function NumField({
   );
 }
 
-/** 1層の再試行の2つのつまみ。idPrefix は同じページに複数出るとき、label の htmlFor を保つ。 */
+/** The two knobs of one retry layer. idPrefix keeps the label's htmlFor unique when rendered multiple times on one page. */
 export function RetryRuleFields({
   layer,
   idPrefix,
@@ -178,10 +170,12 @@ export function RetryRuleFields({
   idPrefix: string;
   value: LLMRetryRule;
   onChange: (r: LLMRetryRule) => void;
-  /** true は設定ドロワーの詰め版。展開の説明を省き、「どんなエラーがこの層へ来るか」の1文だけ残す */
+  /** true = compact version in the profile drawer: omit the expanded explanation and keep only the "what errors reach this layer" line */
   compact?: boolean;
 }) {
-  const meta = RETRY_LAYERS[layer];
+  const { ui } = useUITranslation();
+
+  const meta = RETRY_LAYERS(ui)[layer];
   const human = humanMs(value.interval_ms);
   return (
     <div className={compact ? "grid gap-2" : "grid gap-3 rounded-lg border p-3"}>
@@ -190,13 +184,17 @@ export function RetryRuleFields({
           <Label className="text-sm">{meta.title}</Label>
           <span className="text-muted-foreground text-xs">{meta.where}</span>
         </div>
-        {/* どのエラーがこの層へ来るか。ステータスコードまで。つまみを入れても効果が見えないときは、そのエラーがそもそもこの層に来ていないことが多い。 */}
+        {/* Which errors reach this layer, down to status codes — if a knob seems to have no effect, the error probably does not land here at all. */}
         <p className="text-muted-foreground text-xs">
-          <span className="font-medium text-foreground">トリガー</span>：{meta.trigger}
+          <span className="font-medium text-foreground">{ui("screen.250bf9d56316ae")}</span>
+          {ui("punctuation.f114611cd6")}
+          {meta.trigger}
         </p>
         {!compact && meta.skips && (
           <p className="text-muted-foreground text-xs">
-            <span className="font-medium text-foreground">この層を通りません</span>：{meta.skips}
+            <span className="font-medium text-foreground">{ui("screen.424093defe547b")}</span>
+            {ui("punctuation.f114611cd6")}
+            {meta.skips}
           </p>
         )}
         {!compact && <p className="text-muted-foreground text-xs">{meta.desc}</p>}
@@ -210,30 +208,37 @@ export function RetryRuleFields({
             id={`${idPrefix}-${layer}-n`}
             min={-1}
             value={value.attempts}
-            placeholder={`デフォルト ${meta.defAttempts}`}
+            placeholder={ui("screen.e9ba66dfa284be", { v0: meta.defAttempts })}
             onChange={(n) => onChange({ ...value, attempts: n })}
           />
         </div>
         <div className="flex items-center gap-2">
           <Label htmlFor={`${idPrefix}-${layer}-ms`} className="text-muted-foreground text-xs">
-            間隔 ms
+            {ui("screen.d09afdca01c185")}
           </Label>
           <NumField
             id={`${idPrefix}-${layer}-ms`}
             min={0}
             value={value.interval_ms}
-            placeholder="デフォルトのバックオフ"
+            placeholder={ui("screen.868e4eaa774794")}
             onChange={(n) => onChange({ ...value, interval_ms: n })}
           />
-          <span className="text-muted-foreground text-xs">{human ? `固定 ${human}` : meta.defInterval}</span>
+          <span className="text-muted-foreground text-xs">
+            {human ? ui("screen.fd847c3eb0f351", { v0: human }) : meta.defInterval}
+          </span>
         </div>
       </div>
-      {!compact && <p className="text-muted-foreground text-xs">空欄 = デフォルトを使用。{meta.offHint}。</p>}
+      {!compact && (
+        <p className="text-muted-foreground text-xs">
+          {ui("screen.9a44a0eae5441a")}
+          {meta.offHint}.
+        </p>
+      )}
     </div>
   );
 }
 
-/** モデル設定ドロワーの 3 段の上書き（エンドポイントに従う 3 段）。 */
+/** The three-layer override in the model profile drawer (the three layers tied to the endpoint). */
 export function ProfileRetryFields({
   value,
   onChange,
@@ -241,15 +246,13 @@ export function ProfileRetryFields({
   value: LLMRetryOverride;
   onChange: (o: LLMRetryOverride) => void;
 }) {
+  const { ui } = useUITranslation();
+
   return (
     <div className="grid gap-3 rounded-lg border p-3">
       <div className="grid gap-0.5">
-        <Label className="text-sm">リトライの上書き</Label>
-        <p className="text-muted-foreground text-xs">
-          この設定にだけ有効で、「リトライとバックオフ」のグローバルなデフォルトを上書きします。各欄を空欄にするとグローバルに従い、回数を
-          -1 にするとその層のリトライを無効にします。
-          間隔を入力すると、指数バックオフの代わりに固定間隔を使います。遮断とインテント再実行はプロセス単位のため、グローバルのページでのみ調整できます。
-        </p>
+        <Label className="text-sm">{ui("screen.d21ea16ca37479")}</Label>
+        <p className="text-muted-foreground text-xs">{ui("screen.57747cb1872bcc")}</p>
       </div>
       {(["connect", "empty", "stream"] as const).map((k) => (
         <div key={k} className="border-t pt-3 first:border-t-0 first:pt-0">
@@ -266,8 +269,10 @@ export function ProfileRetryFields({
   );
 }
 
-/** 「再試行とバックオフ」タブ。5層のグローバル既定値。 */
+/** "Retry and backoff" tab: global defaults for the five layers. */
 export function RetryPolicyPanel() {
+  const { ui, liveUI } = useUITranslation();
+
   const [policy, setPolicy] = React.useState<LLMRetryPolicy>(ZERO_POLICY);
   const [loading, setLoading] = React.useState(true);
   const [saving, setSaving] = React.useState(false);
@@ -278,11 +283,11 @@ export function RetryPolicyPanel() {
       const p = await api.llmRetryPolicy();
       setPolicy({ ...ZERO_POLICY, ...p });
     } catch (e) {
-      toast.error(`リトライポリシーの読み込みに失敗しました：${(e as Error).message}`);
+      toast.error(liveUI("screen.da1cf835d4509f", { v0: (e as Error).message }));
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [liveUI]);
 
   React.useEffect(() => {
     void load();
@@ -292,12 +297,12 @@ export function RetryPolicyPanel() {
     if (saving) return;
     setSaving(true);
     try {
-      // バックエンドは範囲外の値を区間へ挟んで返し、返した値でそのまま更新する。見えているものが保存されたもの。
+      // The backend clamps out-of-range values and returns them; refresh directly with the returned values, so what you see is what is stored.
       const saved = await api.saveLLMRetryPolicy(policy);
       setPolicy({ ...ZERO_POLICY, ...saved });
-      toast.success("保存しました。すぐに有効になります（実行中の呼び出しは古いパラメータのままです）");
+      toast.success(ui("screen.2911d45d27017a"));
     } catch (e) {
-      toast.error(`保存に失敗しました：${(e as Error).message}`);
+      toast.error(ui("screen.20e1b0f2590bc7", { v0: (e as Error).message }));
     } finally {
       setSaving(false);
     }
@@ -308,7 +313,7 @@ export function RetryPolicyPanel() {
   if (loading) {
     return (
       <div className="flex items-center gap-2 rounded-lg border border-dashed p-10 text-muted-foreground text-sm">
-        <Loader2Icon className="size-4 animate-spin" /> リトライポリシーを読み込み中…
+        <Loader2Icon className="size-4 animate-spin" /> {ui("screen.1571880c887d86")}
       </div>
     );
   }
@@ -316,20 +321,15 @@ export function RetryPolicyPanel() {
   return (
     <div className="grid gap-4">
       <div className="rounded-lg border bg-muted/30 p-3 text-muted-foreground text-xs leading-relaxed">
-        1 回のモデル呼び出しの失敗は、内側から外側へ 5 層のリトライを順に通ります：
-        <span className="text-foreground">
-          {" "}
-          接続確立 → 空レスポンス → 同一 provider の安全ウィンドウ → ローテーション遮断 → インテント再実行
-        </span>
-        。内側を使い切ってから外側に進むため、回数は
-        <span className="text-foreground">掛け算</span>
-        になります。各層を上限まで上げると、1 回の揺らぎで数十回のリクエストを消費します。
-        すべて空欄なら現在のデフォルト値になり、このページがない場合とまったく同じ動作です。内側の 3
-        層は、モデル設定ごとに個別に上書きできます。
+        {ui("screen.c76253318904fb")}
+        <span className="text-foreground"> {ui("screen.bb077bd715b98d")}</span>
+        {ui("screen.ca351d8692c5f1")}
+        <span className="text-foreground">{ui("screen.4d6e8527d60665")}</span>
+        {ui("screen.15d1a795428466")}
       </div>
 
       <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-        {(Object.keys(RETRY_LAYERS) as LayerKey[]).map((k) => (
+        {(Object.keys(RETRY_LAYERS(ui)) as LayerKey[]).map((k) => (
           <RetryRuleFields key={k} layer={k} idPrefix="gl" value={policy[k]} onChange={set(k)} />
         ))}
       </div>
@@ -337,10 +337,10 @@ export function RetryPolicyPanel() {
       <div className="flex gap-2">
         <Button onClick={save} disabled={saving}>
           {saving ? <Loader2Icon className="animate-spin" /> : <SaveIcon />}
-          保存
+          {ui("screen.a3030bf8f16dc6")}
         </Button>
         <Button variant="outline" onClick={() => setPolicy(ZERO_POLICY)} disabled={saving}>
-          すべてデフォルトに戻す
+          {ui("screen.3b6c48ce496bdf")}
         </Button>
       </div>
     </div>

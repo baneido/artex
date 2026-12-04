@@ -1,17 +1,17 @@
 "use client";
-
 import * as React from "react";
 
 import { CheckIcon, CopyIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
+import { useUITranslation } from "@/i18n/use-ui-translation";
 import { cn, copyText } from "@/lib/utils";
 
 type CopyButtonProps = {
-  // コピーするテキスト。空ならボタンは無効。
+  // Text to copy; the button is disabled when empty.
   text: string | null | undefined;
-  // コピー成功後の toast 文言。既定は「コピーしました」。
+  // Toast text after a successful copy; defaults to "Copied".
   successMessage?: string;
   label?: React.ReactNode;
   size?: React.ComponentProps<typeof Button>["size"];
@@ -19,16 +19,22 @@ type CopyButtonProps = {
   className?: string;
 };
 
-// CopyButton は共通の「クリップボードへコピー」ボタン。成功と失敗のフィードバックを内蔵し、HTTP の非セキュアコンテキストでは
-// 自動でフォールバックする（copyText を参照）。
+// CopyButton is the shared "copy to clipboard" button: built-in success/failure feedback, and automatic
+// fallback in non-secure HTTP contexts (see copyText).
 export function CopyButton({
   text,
-  successMessage = "コピーしました",
-  label = "コピー",
+  successMessage,
+  label,
   size = "sm",
   variant = "outline",
   className,
 }: CopyButtonProps) {
+  const { ui } = useUITranslation();
+
+  label ??= ui("screen.63d90d977348ab");
+
+  successMessage ??= ui("screen.8f6f8d979c981c");
+
   const [copied, setCopied] = React.useState(false);
   const timer = React.useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -47,19 +53,12 @@ export function CopyButton({
       if (timer.current) clearTimeout(timer.current);
       timer.current = setTimeout(() => setCopied(false), 1500);
     } else {
-      toast.error("コピーに失敗しました。テキストを手動で選択してコピーしてください");
+      toast.error(ui("screen.c883084221db6b"));
     }
   }
 
   return (
-    <Button
-      type="button"
-      size={size}
-      variant={variant}
-      className={cn(className)}
-      disabled={!text}
-      onClick={handleCopy}
-    >
+    <Button type="button" size={size} variant={variant} className={cn(className)} disabled={!text} onClick={handleCopy}>
       {copied ? <CheckIcon /> : <CopyIcon />}
       {label}
     </Button>

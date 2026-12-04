@@ -1,5 +1,4 @@
 "use client";
-
 import * as React from "react";
 
 import {
@@ -50,7 +49,8 @@ import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useSideQuestions } from "@/hooks/use-side-questions";
-import { api, sseUrl } from "@/lib/api";
+import { type UITranslate, useUITranslation } from "@/i18n/use-ui-translation";
+import { api, openSSE } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { MOCK } from "@/lib/mock/enabled";
 import { isBtwCommand } from "@/lib/side-questions";
@@ -59,7 +59,6 @@ import type {
   Activity,
   ChatAttachment,
   IntentAsset,
-  InterceptApprovalRow,
   Session,
   SessionStatus,
   SessionTokenUsage,
@@ -73,8 +72,8 @@ import { cn } from "@/lib/utils";
 // resolutionLabel names the LLM a session runs on. The badge shows this alone and
 // keeps the model id in its tooltip. Env-backed configs can arrive without a name,
 // so fall back to the model id rather than rendering an empty badge.
-function resolutionLabel(r: TaskLLMResolution): string {
-  return r.name || r.model || "名称未設定の設定";
+function resolutionLabel(r: TaskLLMResolution, ui: UITranslate): string {
+  return r.name || r.model || ui("screen.3f3bd1799ec1f3");
 }
 
 // fmtBytes renders a human file size for attachment chips (mirrors transcript.tsx).
@@ -163,25 +162,25 @@ function mergeBySeq(current: Activity[], incoming: Activity[]): Activity[] {
 }
 
 // statusIcon maps a session status to its icon. Worker terminal states are
-// distinct & color-coded: 完了（緑のチェック円） / 取消停止（琥珀のスラッシュ円） / エラー（赤のバツ円） /
-// ステップ枯渇（紫）。running は青い回転、pending（受け取り待ち）は灰色の時計。
+// distinct & color-coded: done (green check circle) / cancelled-stopped (amber slash circle) /
+// error (red X circle) / steps exhausted (violet). running = blue spinner, pending (unclaimed) = gray clock.
 function statusIcon(status: SessionStatus) {
   switch (status) {
-    case "running": // 実行中
+    case "running": // executing
       return <Loader2Icon className="size-3.5 animate-spin text-blue-500" />;
     case "paused":
       return <PauseIcon className="size-3.5 text-amber-500" />;
-    case "pending": // 受け取り待ち（open intent）
+    case "pending": // unclaimed (open intent)
       return <ClockIcon className="size-3.5 text-muted-foreground" />;
-    case "done": // 完了
+    case "done": // done
       return <CircleCheckIcon className="size-3.5 text-emerald-500" />;
-    case "stopped": // 取消または停止（planner が止めた）
+    case "stopped": // cancelled/stopped (terminated by the planner)
       return <CircleSlashIcon className="size-3.5 text-amber-500" />;
-    case "blocked": // エラー
+    case "blocked": // error
       return <CircleXIcon className="size-3.5 text-red-500" />;
-    case "exhausted": // ステップ枯渇（max_turns に達した）
+    case "exhausted": // steps exhausted (hit max_turns)
       return <ZapOffIcon className="size-3.5 text-violet-500" />;
-    case "deleted": // ユーザーの論理削除
+    case "deleted": // soft-deleted by the user
       return <CircleSlashIcon className="size-3.5 text-muted-foreground" />;
   }
 }
@@ -202,7 +201,11 @@ const TokenMetrics = React.forwardRef<
     labels?: "short" | "long";
   }
 >(({ input, cache, output, labels = "short", className, ...props }, ref) => {
-  const names = labels === "short" ? ["入力", "キャッシュ", "出力"] : ["input", "cache", "output"];
+  const { ui } = useUITranslation();
+  const names =
+    labels === "short"
+      ? [ui("screen.c404effc172031"), ui("screen.acffbca9d286c5"), ui("screen.4d5f7e15c8a569")]
+      : ["input", "cache", "output"];
   const values = [input, cache, output];
   return (
     <span
@@ -233,60 +236,61 @@ function fmtDuration(ms: number): string {
   return `${h}h${String(m % 60).padStart(2, "0")}m`;
 }
 
-const roleMeta = {
-  mainagent: { label: "メイン Agent", icon: UserIcon },
-  planner: { label: "計画 Planner", icon: BrainIcon },
-  worker: { label: "Workers", icon: RadioIcon },
-  system: { label: "システム監査", icon: HistoryIcon },
-} as const;
+const roleMeta = (ui: UITranslate) =>
+  ({
+    mainagent: { label: ui("screen.565311dc5e56ac"), icon: UserIcon },
+    planner: { label: ui("screen.acd72a15e06e97"), icon: BrainIcon },
+    worker: { label: "Workers", icon: RadioIcon },
+    system: { label: ui("screen.dd0bee3359fe82"), icon: HistoryIcon },
+  }) as const;
 
 // The main-agent session is the interactive entry point of this tab and has no
 // dedicated backend "sessions" endpoint — it is a fixed UI affordance whose
 // transcript is the main-agent activity stream (worker="mainagent") for the task.
 // A main-agent session is one resettable conversation segment. Segment 0 is the
-// original session; "新規セッション" creates further segments (seq 1,2,…) so the agent
+// original session; "New session" creates further segments (seq 1,2,…) so the agent
 // starts on a clean transcript while the task's graph/assets/goal stay shared. Each
 // segment is a switchable UI session; only the current (highest) one is writable.
 const mainSessionId = (seg: number) => `s-main-${seg}`;
 const mainSessionKey = (seg: number) => `main:${seg}`;
-const mainSessionTitle = (seg: number) => `メイン Agent · セッション #${seg + 1}`;
+const mainSessionTitle = (seg: number, ui: UITranslate) => ui("screen.324bc8c62d2b2d", { v0: seg + 1 });
 const MAIN_ID = mainSessionId(0);
-const MAIN_SESSION: Session = {
+const MAIN_SESSION = (ui: UITranslate): Session => ({
   id: MAIN_ID,
   role: "mainagent",
-  title: mainSessionTitle(0),
+  title: mainSessionTitle(0, ui),
   status: "running",
   live: true,
   last_activity: "",
   seg: 0,
-};
+});
 
 // The planner session is, like the main-agent session, a fixed UI affordance with
 // no dedicated backend "sessions" endpoint — its transcript is every activity step
 // the planner emits (worker === "planner", which also carries the Goal Agent's
 // round-0 decomposition; the planner carries no intent_id since it generates intents).
 const PLANNER_ID = "s-planner";
-const PLANNER_SESSION: Session = {
+const PLANNER_SESSION = (ui: UITranslate): Session => ({
   id: PLANNER_ID,
   role: "planner",
-  title: "計画 Planner · 状況判断",
+  title: ui("screen.74f13d6c56db66"),
   status: "running",
   live: true,
   last_activity: "",
-};
+});
 
 // LLM provider switches are task-level audit events rather than agent output. The
 // history endpoint has no "system" filter, so this fixed session is populated by
 // scanning the generic incremental activity endpoint and then tailed by task SSE.
 const SYSTEM_ID = "s-system";
-const SYSTEM_SESSION: Session = {
+const SYSTEM_SESSION = (ui: UITranslate): Session => ({
   id: SYSTEM_ID,
   role: "system",
-  title: "システムイベント · LLM フェイルオーバー",
+  title: ui("screen.9e97742c3305a2"),
   status: "done",
   live: false,
   last_activity: "",
-};
+});
 
 // keyForSession maps a UI Session → its stable store key (main:<seg> | plan | intent:<id>).
 function keyForSession(s: Session): string {
@@ -309,9 +313,9 @@ function intentStatus(state: string): SessionStatus {
       return "stopped";
     case "paused":
       return "paused";
-    case "open": // 受け取り待ち。実行中とは分ける
+    case "open": // unclaimed, as opposed to executing
       return "pending";
-    case "deleted": // ユーザーの論理削除
+    case "deleted": // soft-deleted by the user
       return "deleted";
     default: // running
       return "running";
@@ -357,6 +361,8 @@ function SessionItem({
   controlling?: boolean;
   deleted?: boolean;
 }) {
+  const { ui } = useUITranslation();
+
   const icon = deleted ? (
     <Trash2Icon className="size-3.5 text-destructive" />
   ) : s.role === "worker" ? (
@@ -369,7 +375,7 @@ function SessionItem({
     s.role === "worker" &&
     !s.inherited &&
     !deleted &&
-    // pending は受け取り待ち（open）のインテント。実行中と一時停止中も一緒に削除できる。
+    // pending = unclaimed (open) intent; running/paused intents can also be deleted.
     (s.status === "running" || s.status === "paused" || s.status === "pending");
   return (
     <div
@@ -391,7 +397,8 @@ function SessionItem({
         )}
         {s.inherited && s.source_task_id && (
           <Badge variant="outline" className="shrink-0">
-            発生元 #{s.source_task_id}
+            {ui("screen.3afe69a08aa62f")}
+            {s.source_task_id}
           </Badge>
         )}
         <span
@@ -401,7 +408,7 @@ function SessionItem({
         </span>
         {deleted && (
           <Badge variant="outline" className="shrink-0 border-destructive/40 text-destructive">
-            削除済み
+            {ui("screen.077a6d37719a0e")}
           </Badge>
         )}
         {hasPending && <ShieldAlertIcon className="size-3.5 shrink-0 text-amber-500" />}
@@ -413,7 +420,7 @@ function SessionItem({
         {s.live && (
           <span className="inline-flex items-center gap-1 rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400">
             <span className="size-1 animate-pulse rounded-full bg-blue-500" />
-            リアルタイム
+            {ui("screen.c69ec2ffb0db8c")}
           </span>
         )}
       </button>
@@ -425,8 +432,8 @@ function SessionItem({
             size="icon-xs"
             onClick={onCancel}
             disabled={controlling}
-            title="このインテントを削除（理由の入力が必要。論理削除/完全削除を選択可能）"
-            aria-label="このインテントを削除（理由の入力が必要。論理削除/完全削除を選択可能）"
+            title={ui("screen.dfb1d251c6e197")}
+            aria-label={ui("screen.dfb1d251c6e197")}
             className="text-destructive hover:text-destructive"
           >
             <Trash2Icon />
@@ -444,6 +451,8 @@ function truncateWorkerAssetLabel(value: string, maxChars = 30): string {
 }
 
 function WorkerAssetBadge({ assets }: { assets: IntentAsset[] }) {
+  const { ui } = useUITranslation();
+
   const displayAssets = assets.filter(
     (asset) => asset.type === "root_domain" || asset.type === "subdomain" || asset.type === "ip",
   );
@@ -456,7 +465,10 @@ function WorkerAssetBadge({ assets }: { assets: IntentAsset[] }) {
     <Tooltip>
       <TooltipTrigger asChild>
         <Badge variant="outline" className="max-w-60 shrink-0 font-normal" title={firstRawLabel}>
-          <span className="truncate">現在の資産：{firstLabel}</span>
+          <span className="truncate">
+            {ui("screen.e6deb9ffcb73bc")}
+            {firstLabel}
+          </span>
           {displayAssets.length > 1 && <span className="shrink-0 tabular-nums">+{displayAssets.length - 1}</span>}
         </Badge>
       </TooltipTrigger>
@@ -466,8 +478,8 @@ function WorkerAssetBadge({ assets }: { assets: IntentAsset[] }) {
             <div key={`${asset.intent_id}-${asset.asset_id}`} className="min-w-0">
               <div className="break-all font-mono text-xs">{asset.label.trim() || `#${asset.asset_id}`}</div>
               <div className="mt-0.5 text-xs text-muted-foreground">
-                {taskAssetTypeLabel(asset.type)} · {taskAssetSourceLabel(asset.source)}
-                {asset.inherited ? ` · 発生元タスク #${asset.source_task_id}` : ""}
+                {taskAssetTypeLabel(asset.type, ui)} · {taskAssetSourceLabel(asset.source, ui)}
+                {asset.inherited ? ui("screen.d49374e6d050fc", { v0: asset.source_task_id }) : ""}
               </div>
               <div className="mt-0.5 [overflow-wrap:anywhere] text-xs">{asset.source_summary}</div>
             </div>
@@ -478,17 +490,52 @@ function WorkerAssetBadge({ assets }: { assets: IntentAsset[] }) {
   );
 }
 
-export function SessionsTab({ taskId }: { taskId: string }) {
+const EMPTY_PENDING_AGENTS: string[] = [];
+
+export function SessionsTab({
+  taskId,
+  requestedSession = "",
+  pendingAgentNames = EMPTY_PENDING_AGENTS,
+}: {
+  taskId: string;
+  requestedSession?: string;
+  pendingAgentNames?: string[];
+}) {
+  const { ui, liveUI } = useUITranslation();
+
   const approvalFocus = useApprovalFocus({ taskId });
   const [selectedSessionId, setActiveId] = React.useState(MAIN_ID);
+  const [linkedSession, setLinkedSession] = React.useState<Session>();
+  const hasRequestedSession = React.useRef(false);
+  hasRequestedSession.current = /^(intent:[1-9]\d*|main:\d+|plan)$/.test(requestedSession);
+  React.useEffect(() => {
+    let session: Session | undefined;
+    if (/^intent:[1-9]\d*$/.test(requestedSession)) {
+      const id = requestedSession.slice(7);
+      session = {
+        id,
+        intent_id: id,
+        role: "worker",
+        title: `Worker #${id}`,
+        status: "done",
+        live: false,
+        last_activity: "",
+      };
+    } else if (/^main:\d+$/.test(requestedSession)) {
+      const seg = Number(requestedSession.slice(5));
+      session = { ...MAIN_SESSION(liveUI), id: mainSessionId(seg), seg, title: mainSessionTitle(seg, liveUI) };
+    } else if (requestedSession === "plan") session = PLANNER_SESSION(liveUI);
+    setLinkedSession(session);
+    if (session) setActiveId(session.id);
+  }, [requestedSession, liveUI]);
   const focusSession = React.useMemo<Session | undefined>(() => {
     const source = approvalFocus.state?.source;
     if (!source) return undefined;
     if (source.session.startsWith("main:")) {
       const seg = Number(source.session.slice(5));
-      return { ...MAIN_SESSION, id: mainSessionId(seg), seg, title: mainSessionTitle(seg), live: false };
+      return { ...MAIN_SESSION(ui), id: mainSessionId(seg), seg, title: mainSessionTitle(seg, ui), live: false };
     }
-    if (source.session === "plan") return { ...PLANNER_SESSION, live: false };
+    if (source.session === "plan") return { ...PLANNER_SESSION(ui), live: false };
     if (source.session.startsWith("intent:")) {
       const id = source.session.slice(7);
       return {
@@ -502,7 +549,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       };
     }
     return undefined;
-  }, [approvalFocus.state?.source]);
+  }, [approvalFocus.state?.source, ui]);
   // Keep a located archived/older session selectable after leaving focus mode.
   const [locatedSession, setLocatedSession] = React.useState<{ taskId: string; session: Session }>();
   React.useEffect(() => {
@@ -515,9 +562,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const [currentSeg, setCurrentSeg] = React.useState(0);
   const [creatingMain, setCreatingMain] = React.useState(false);
   const [confirmNewMain, setConfirmNewMain] = React.useState(false);
-  // スマホ（<lg）ではセッション一覧を既定で畳む。画面の高さがもともと足りず、一覧が 10〜15rem を固定で取ると、
-  // 下のセッション記録はタイトルと入力欄だけになる。畳むと記録領域がほぼ全高を取り、
-  // タイトルバーを押すと展開してセッションを選べ、選び終わると自動で畳む。デスクトップは影響しない（lg 以上は常に展開）。
+  // On mobile (<lg) the session list is collapsed by default: vertical space is tight, and a
+  // fixed 10–15rem list would squeeze the transcript below down to just a title and input.
+  // Collapsed, the transcript gets nearly all the height; tap the header to expand and pick a
+  // session, and it collapses automatically after selection. Desktop is unaffected (always expanded from lg).
   const [listOpen, setListOpen] = React.useState(false);
   // Per-session lazily-loaded caches, keyed by session_key (main | plan | intent:<id>).
   const [store, setStore] = React.useState<SessionStore>({});
@@ -536,12 +584,12 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const [controllingIntent, setControllingIntent] = React.useState<string | null>(null);
   const [cancelIntent, setCancelIntent] = React.useState<Session | null>(null);
   const [cancelReason, setCancelReason] = React.useState("");
-  // 削除モード。soft は論理削除（既定。deleted にして理由を残し、データは残す）| hard は物理削除（専有する子孫を連鎖して取り除く）。
+  // Delete mode: soft = soft delete (default; marks deleted + records the reason, keeps data) | hard = hard delete (cascades to exclusive descendants).
   const [deleteMode, setDeleteMode] = React.useState<"soft" | "hard">("soft");
   const [workerMessage, setWorkerMessage] = React.useState("");
   const [workerMessageRequestId, setWorkerMessageRequestId] = React.useState("");
   const [workerMessageSending, setWorkerMessageSending] = React.useState(false);
-  // 方式1 ファイルアップロード。選んだ添付（タスク作業ディレクトリ uploads/ に置済み）は、次のメッセージと一緒に送る。
+  // Method 1 file upload: selected attachments (already saved to the task working directory's uploads/), sent with the next message.
   const [attachments, setAttachments] = React.useState<ChatAttachment[]>([]);
   const [uploading, setUploading] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
@@ -553,7 +601,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       const r = await api.chatUpload("task", taskId, Array.from(files));
       setAttachments((prev) => [...prev, ...r.attachments]);
     } catch (e) {
-      toast.error(`アップロードに失敗しました：${(e as Error).message}`);
+      toast.error(ui("screen.a6794c150f204c", { v0: (e as Error).message }));
     } finally {
       setUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
@@ -576,7 +624,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       setListOpen(false);
       setInput("");
     } catch (e) {
-      toast.error(`セッションの新規作成に失敗しました：${(e as Error).message}`);
+      toast.error(ui("screen.8ed5bb2664dbf4", { v0: (e as Error).message }));
     } finally {
       setCreatingMain(false);
       setConfirmNewMain(false);
@@ -596,7 +644,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     async (session: Session, action: "pause" | "resume" | "cancel", reason?: string, mode?: "soft" | "hard") => {
       if (!session.intent_id || session.inherited || controllingIntent) return;
       if (action === "cancel" && !reason?.trim()) {
-        toast.error("削除理由を入力してください");
+        toast.error(liveUI("screen.092125135c2490"));
         return;
       }
       setControllingIntent(session.intent_id);
@@ -604,33 +652,31 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         const res = await api.controlIntent(taskId, session.intent_id, action, reason, mode);
         if (action === "pause") {
           patchIntentState(session.intent_id, "paused");
-          toast.success(`Worker #${session.intent_id} を一時停止しました`);
+          toast.success(liveUI("screen.dd6690d21ea199", { v0: session.intent_id }));
         } else if (action === "resume") {
           patchIntentState(session.intent_id, "open");
-          toast.success(`Worker #${session.intent_id} を再開しました。再取得を待っています`);
+          toast.success(liveUI("screen.a020032fd42e00", { v0: session.intent_id }));
         } else if (mode === "hard") {
-          // 物理削除。インテントと専有する下流は物理的に取り除き、一覧からその行を外す。
+          // Hard delete: the intent and its exclusive downstream were physically removed; drop the row from the list.
           patchIntentState(session.intent_id);
           const d = res.deleted;
-          const extra = d ? `（インテント ${d.intents} / 事実 ${d.facts} / 脆弱性 ${d.findings} を含む）` : "";
-          toast.success(`Worker #${session.intent_id} とその専有の下流を完全に削除しました${extra}`);
+          const extra = d ? liveUI("screen.1b86b7da3e8f8e", { v0: d.intents, v1: d.facts, v2: d.findings }) : "";
+          toast.success(liveUI("screen.3c65505beff798", { v0: session.intent_id, v1: extra }));
           setCancelReason("");
         } else {
-          // 論理削除。インテントを deleted にし、削除理由を残し、ノードと成果は残す。
+          // Soft delete: mark the intent deleted, record the reason, keep the node and outputs.
           patchIntentState(session.intent_id, "deleted");
-          toast.success(
-            `Worker #${session.intent_id} を削除しました（理由を記録済み。プランナーがそれをもとに再計画します）`,
-          );
+          toast.success(liveUI("screen.89ed55eed69247", { v0: session.intent_id }));
           setCancelReason("");
         }
       } catch (error) {
-        toast.error(`Worker の操作に失敗しました：${(error as Error).message}`);
+        toast.error(liveUI("screen.b60cc8d1639ea6", { v0: (error as Error).message }));
       } finally {
         setControllingIntent(null);
         setCancelIntent(null);
       }
     },
-    [controllingIntent, patchIntentState, taskId],
+    [controllingIntent, patchIntentState, taskId, liveUI],
   );
 
   // SSE connection state — surfaced so a dropped realtime link is visible, never
@@ -640,8 +686,6 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const [taskTokens, setTaskTokens] = React.useState<TokenTotal | null>(null);
   const [sessionTokens, setSessionTokens] = React.useState<Record<string, SessionTokenUsage>>({});
   const [llmResolutions, setLLMResolutions] = React.useState<TaskLLMResolutions | null>(null);
-  // Pending intercept requests for this task — used to show warning icons on sessions.
-  const [pendingIntercepts, setPendingIntercepts] = React.useState<InterceptApprovalRow[]>([]);
 
   // Refs backing SSE/loading without re-render churn.
   const snapshotRef = React.useRef(0); // task-level snapshot cursor → SSE since=
@@ -712,7 +756,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
             patchStore(key, (s) => ({
               ...s,
               loading: false,
-              error: (error as Error).message || "読み込みに失敗しました",
+              error: (error as Error).message || liveUI("screen.d1d044826a45ef"),
             }));
           })
           .finally(() => loadingKeysRef.current.delete(key));
@@ -740,11 +784,15 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         })
         .catch((e) => {
           if (reqTokenRef.current[key] !== token) return;
-          patchStore(key, (s) => ({ ...s, loading: false, error: (e as Error).message || "読み込みに失敗しました" }));
+          patchStore(key, (s) => ({
+            ...s,
+            loading: false,
+            error: (e as Error).message || liveUI("screen.d1d044826a45ef"),
+          }));
         })
         .finally(() => loadingKeysRef.current.delete(key));
     },
-    [taskId, patchStore],
+    [taskId, patchStore, liveUI],
   );
 
   // Load one older page (scroll-up) for a session, preserving scroll position.
@@ -845,25 +893,6 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     };
   }, [taskId]);
 
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .interceptTask(taskId)
-        .then((rows) => {
-          if (alive) setPendingIntercepts(rows.filter((r) => r.status === "pending"));
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, [taskId]);
-
   // Re-render on a timer so "streaming" liveness recomputes as activity goes stale.
   const [, setTick] = React.useState(0);
   React.useEffect(() => {
@@ -889,7 +918,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     setSessionTokens({});
     setLLMResolutions(null);
     setSseLive(false);
-    setActiveId(MAIN_ID); // a stale worker id from the previous task must not leak in
+    if (!hasRequestedSession.current) setActiveId(MAIN_ID); // preserve an explicit session deep link
     setMainSegs([{ seq: 0, created_at: "" }]);
     setCurrentSeg(0);
     snapshotRef.current = 0;
@@ -951,7 +980,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         bootKey = mainSessionKey(ms.current);
         if (bootKey !== mainSessionKey(0)) loadingKeysRef.current.delete(mainSessionKey(0));
         loadingKeysRef.current.add(bootKey);
-        setActiveId(mainSessionId(ms.current));
+        if (!hasRequestedSession.current) setActiveId(mainSessionId(ms.current));
         patchStore(bootKey, (s) => ({ ...s, loading: true }));
         return api.activityHistory(taskId, bootKey, 0, PAGE);
       })
@@ -971,8 +1000,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
           };
         });
         // Open the single task SSE from the snapshot cursor.
-        const es = new EventSource(
-          sseUrl(`/api/exploration/activity/stream?task=${encodeURIComponent(taskId)}&since=${snapshotRef.current}`),
+        const es = openSSE(
+          `/api/exploration/activity/stream?task=${encodeURIComponent(taskId)}&since=${snapshotRef.current}`,
         );
         esRef.current = es;
         es.onopen = () => setSseLive(true);
@@ -1041,7 +1070,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         patchStore(bootKey, (s) => ({
           ...s,
           loading: false,
-          error: (err as Error).message || "読み込みに失敗しました",
+          error: (err as Error).message || liveUI("screen.d1d044826a45ef"),
         }));
       })
       .finally(() => loadingKeysRef.current.delete(bootKey));
@@ -1051,7 +1080,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       esRef.current?.close();
       esRef.current = null;
     };
-  }, [taskId, patchStore]);
+  }, [taskId, patchStore, liveUI]);
 
   React.useEffect(() => {
     let active = true;
@@ -1162,7 +1191,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     for (const node of allIntents) {
       let title = `Intent ${node.id}`;
       let parsedPayload: unknown = node.payload;
-      // 論理削除。インテントの state は 'deleted'。削除理由は独立したフィールド delete_reason にある。
+      // Soft delete: the intent's state='deleted'; the delete reason lives in a separate delete_reason field.
       const deleted = node.state === "deleted";
       const deleteReason = node.delete_reason ?? "";
       if (node.payload) {
@@ -1185,16 +1214,16 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const hasPendingForSession = React.useCallback(
     (s: Session): boolean => {
       if (s.inherited) return false;
-      if (!pendingIntercepts.length) return false;
-      if (s.role === "mainagent") return pendingIntercepts.some((r) => r.agent_name === "mainagent");
-      if (s.role === "planner") return pendingIntercepts.some((r) => r.agent_name === "planner");
+      if (!pendingAgentNames.length) return false;
+      if (s.role === "mainagent") return pendingAgentNames.includes("mainagent");
+      if (s.role === "planner") return pendingAgentNames.includes("planner");
       // Worker: extract intent ID from "work#N · #<intentID>"
-      return pendingIntercepts.some((r) => {
-        const m = r.agent_name.match(/·\s*#(\d+)$/);
+      return pendingAgentNames.some((agentName) => {
+        const m = agentName.match(/·\s*#(\d+)$/);
         return m ? m[1] === s.intent_id : false;
       });
     },
-    [pendingIntercepts],
+    [pendingAgentNames],
   );
 
   // Liveness from each session's last-seen activity time (kept fresh by the 1.5s tick).
@@ -1241,21 +1270,26 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       mainSegs.map((m) => ({
         id: mainSessionId(m.seq),
         role: "mainagent",
-        title: mainSessionTitle(m.seq),
+        title: mainSessionTitle(m.seq, ui),
         status: "running",
         live: m.seq === liveMainSeg,
         last_activity: m.created_at,
         seg: m.seq,
       })),
-    [mainSegs, liveMainSeg],
+    [mainSegs, liveMainSeg, ui],
   );
 
   const sessions = React.useMemo(() => {
-    const items = [...mainSessions, { ...PLANNER_SESSION, live: plannerLive }, ...workerSessions, SYSTEM_SESSION];
-    const located = focusSession ?? retainedSession;
+    const items = [
+      ...mainSessions,
+      { ...PLANNER_SESSION(ui), live: plannerLive },
+      ...workerSessions,
+      SYSTEM_SESSION(ui),
+    ];
+    const located = focusSession ?? retainedSession ?? linkedSession;
     if (located && !items.some((s) => s.id === located.id)) items.push(located);
     return items;
-  }, [mainSessions, workerSessions, plannerLive, focusSession, retainedSession]);
+  }, [mainSessions, workerSessions, plannerLive, focusSession, retainedSession, linkedSession, ui]);
 
   const grouped = {
     mainagent: sessions.filter((s) => s.role === "mainagent"),
@@ -1264,7 +1298,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     system: sessions.filter((s) => s.role === "system"),
   };
 
-  const active = sessions.find((s) => s.id === activeId) ?? MAIN_SESSION;
+  const active = sessions.find((s) => s.id === activeId) ?? MAIN_SESSION(ui);
   const side = useSideQuestions(
     active.role === "mainagent"
       ? `/api/tasks/${taskId}/chat`
@@ -1286,8 +1320,9 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const activeSettled =
     !!activeLast && (activeLast.kind === "result" || (activeLast.kind === "text" && activeLast.is_error));
   const mainBusy = isMain && (sending || (!activeSettled && (mainChatRunning ?? recentLive(activeKey))));
-  // 畳んだ状態（スマホ）のタイトルバーは一覧全体の代わりになる。現在のセッション名と、ほかのセッションの未読合計を出す。
-  // そうしないと、畳んだあと自分がどのセッションを見ているか分からず、ほかに新しいメッセージがあることも見えない。
+  // The collapsed (mobile) header replaces the whole list: show the active session name plus
+  // the combined unread count of other sessions, otherwise you would not know which session you
+  // are viewing or that there are new messages elsewhere.
   const activeDisplayTitle = (active.role === "worker" ? sessionMeta.get(active.id)?.title : "") || active.title;
   const hiddenUnread = React.useMemo(
     () => Object.entries(store).reduce((sum, [key, s]) => (key === activeKey ? sum : sum + s.unread), 0),
@@ -1519,7 +1554,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       .catch((e) => {
         setInput(text); // restore so the user doesn't lose their text / attachments
         setAttachments(atts);
-        toast.error(`送信に失敗しました：${(e as Error).message || "しばらくしてから再試行してください"}`);
+        toast.error(ui("screen.21e2615f9d508d", { v0: (e as Error).message || ui("screen.9ba4b48c2d1830") }));
       })
       .finally(() => setSending(false));
   }
@@ -1530,7 +1565,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     if (side.handleCommand(message, () => setWorkerMessage(""))) return;
     if (!intentId || active.inherited || active.status !== "paused" || workerMessageSending || !message) return;
     if (workerMessageCharCount(message) > MAX_WORKER_MESSAGE_CHARS) {
-      toast.error(`メッセージは ${MAX_WORKER_MESSAGE_CHARS} 文字以内で入力してください`);
+      toast.error(ui("screen.1b0aa8d7e87214", { v0: MAX_WORKER_MESSAGE_CHARS }));
       return;
     }
     const requestId = workerMessageRequestId || newWorkerMessageRequestID();
@@ -1544,16 +1579,16 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         patchIntentState(intentId, result.state);
         setWorkerMessage("");
         setWorkerMessageRequestId("");
-        toast.success(`メッセージを Worker #${intentId} に送信しました。すぐに実行を続けます`);
+        toast.success(ui("screen.a62b2de9bbd0aa", { v0: intentId }));
       })
       .catch((error) => {
-        toast.error(`送信に失敗しました：${(error as Error).message || "しばらくしてから再試行してください"}`);
+        toast.error(ui("screen.21e2615f9d508d", { v0: (error as Error).message || ui("screen.9ba4b48c2d1830") }));
       })
       .finally(() => setWorkerMessageSending(false));
   }
 
   const mainLoaded = !!store[currentMainKey]?.loaded;
-  // 送信キーはシステム設定で決まる（localStorage）。既定は Enter で送信。
+  // The send key is decided by system settings (localStorage); Enter sends by default.
   const sendMode = useChatSendMode();
   // What the transcript pane should show for the active session.
   const showLoader = !activeState || (activeState.loading && !activeState.loaded);
@@ -1569,9 +1604,9 @@ export function SessionsTab({ taskId }: { taskId: string }) {
 
   return (
     <TooltipProvider delayDuration={300}>
-      {/* 高さの予約。ページヘッダー（タイトル行 + 目標 + Tabs で約 7.5rem）と内容の内側余白。スマホは p-4、
-        デスクトップは lg:p-6 で、デスクトップはスクロールの余りも要る。だから 10rem と 13rem を分けて予約する。スマホで
-        13rem のままにすると、記録の高さを 3rem 無駄に食う。 */}
+      {/* Height reservation: page header (title row + goal + Tabs ≈ 7.5rem) + content padding. Mobile uses p-4,
+        desktop lg:p-6, and desktop also needs scroll headroom, so the two tiers reserve 10rem / 13rem respectively —
+        reusing 13rem on mobile would waste 3rem of transcript height. */}
       <div
         className={cn(
           "grid h-[calc(100svh-10rem)] min-h-0 grid-cols-1 gap-4",
@@ -1593,7 +1628,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                 <ChevronDownIcon
                   className={cn("size-3.5 shrink-0 transition-transform lg:hidden", !listOpen && "-rotate-90")}
                 />
-                <span className="shrink-0">セッション一覧</span>
+                <span className="shrink-0">{ui("screen.c980de330fcb10")}</span>
                 {!listOpen && (
                   <>
                     <span className="min-w-0 truncate text-foreground lg:hidden" title={activeDisplayTitle}>
@@ -1613,21 +1648,17 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                     "inline-flex items-center gap-1 text-[10px]",
                     sseLive ? "text-emerald-500" : "text-amber-500",
                   )}
-                  title={
-                    sseLive
-                      ? "リアルタイム接続は正常です"
-                      : "リアルタイム接続が切れました。自動で再接続中です（履歴は引き続き表示できます）"
-                  }
+                  title={sseLive ? ui("screen.fa6a37f8021e59") : ui("screen.47e5803d19ab15")}
                 >
                   {sseLive ? (
                     <>
                       <span className="size-1 animate-pulse rounded-full bg-emerald-500" />
-                      リアルタイム
+                      {ui("screen.c69ec2ffb0db8c")}
                     </>
                   ) : (
                     <>
                       <WifiOffIcon className="size-3" />
-                      再接続中
+                      {ui("screen.ab7e3afbecbdaf")}
                     </>
                   )}
                 </span>
@@ -1637,7 +1668,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
               <Tooltip>
                 <TooltipTrigger asChild>
                   <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1 text-xs text-muted-foreground">
-                    <span>タスク合計</span>
+                    <span>{ui("screen.a6304c4eebab4b")}</span>
                     <span>·</span>
                     <TokenMetrics
                       input={taskTokens.input_tokens}
@@ -1647,8 +1678,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                   </div>
                 </TooltipTrigger>
                 <TooltipContent>
-                  入力 {taskTokens.input_tokens.toLocaleString()} · 出力 {taskTokens.output_tokens.toLocaleString()} ·
-                  キャッシュ読み取り {taskTokens.cache_read_tokens.toLocaleString()} · キャッシュ書き込み{" "}
+                  {ui("screen.2087c777c06fef")}
+                  {taskTokens.input_tokens.toLocaleString()} {ui("screen.ac01baaa43d42b")}
+                  {taskTokens.output_tokens.toLocaleString()} {ui("screen.a32617219732b2")}
+                  {taskTokens.cache_read_tokens.toLocaleString()} {ui("screen.e7791e5f91bbd5")}{" "}
                   {taskTokens.cache_write_tokens.toLocaleString()}
                 </TooltipContent>
               </Tooltip>
@@ -1666,7 +1699,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
               {(["mainagent", "planner", "system", "worker"] as const).map((role) => {
                 const items = grouped[role];
                 if (!items.length) return null;
-                const Meta = roleMeta[role];
+                const Meta = roleMeta(ui)[role];
                 return (
                   <div key={role} className="flex flex-col gap-0.5">
                     <div className="flex items-center gap-1.5 px-2 py-1 text-xs font-medium text-muted-foreground">
@@ -1677,8 +1710,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                           type="button"
                           onClick={() => setConfirmNewMain(true)}
                           disabled={creatingMain}
-                          title="メイン Agent のセッションを新規作成（コンテキストをクリアし、タスクの状態は保持）"
-                          aria-label="メイン Agent のセッションを新規作成"
+                          title={ui("screen.566e1839ce34d8")}
+                          aria-label={ui("screen.64581b6cb2b857")}
                           className="ml-auto flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-accent/60 hover:text-foreground disabled:opacity-50"
                         >
                           {creatingMain ? (
@@ -1686,7 +1719,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                           ) : (
                             <PlusIcon className="size-3.5" />
                           )}
-                          新規作成
+                          {ui("screen.50ef2f4cf6a469")}
                         </button>
                       )}
                     </div>
@@ -1703,7 +1736,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                           onClick={() => {
                             approvalFocus.close();
                             setActiveId(s.id);
-                            setListOpen(false); // スマホは選び終わったら畳み、高さをセッション記録へ返す
+                            setListOpen(false); // Collapse after selection on mobile, returning height to the transcript
                             setWorkerMessage("");
                             setWorkerMessageRequestId("");
                           }}
@@ -1727,14 +1760,14 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                         ) : (
                           <RotateCwIcon className="size-3.5" />
                         )}
-                        以前の Worker を読み込む
+                        {ui("screen.279a6ac7544928")}
                       </button>
                     )}
                   </div>
                 );
               })}
               {mainLoaded && !workerSessions.length && (
-                <div className="px-2 py-1 text-xs text-muted-foreground">実行中の Worker セッションはありません。</div>
+                <div className="px-2 py-1 text-xs text-muted-foreground">{ui("screen.20785247ce9fea")}</div>
               )}
             </div>
           </ScrollArea>
@@ -1744,6 +1777,9 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         <SideQuestionWorkspace
           side={side}
           label={active.role === "worker" ? `Worker #${active.intent_id} · ${activeDisplayTitle}` : activeDisplayTitle}
+          noSnapshotHint={isMain ? ui("screen.6f366ec16cc84e") : ui("screen.10a5540c63e8c8")}
+          emptyDescription={isMain ? ui("screen.15f927bcff550e") : ui("screen.1f866dfbace864")}
+          placeholder={isMain ? ui("screen.dc0916cb804643") : ui("screen.c19d5225096ab9")}
         >
           <div className="flex min-h-0 flex-1 min-w-0 flex-col overflow-hidden rounded-lg border bg-card">
             <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 border-b px-3 py-2 sm:px-4 sm:py-2.5">
@@ -1752,7 +1788,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                 const meta = isWorker ? sessionMeta.get(active.id) : undefined;
                 // Worker: the intent moved into the transcript as a message, so the
                 // header shows a stable generic label (intent JSON stays on hover).
-                const title = isWorker ? "Worker 実行セッション" : active.title;
+                const title = isWorker ? ui("screen.f98b08db226e8c") : active.title;
                 const titleEl = <span className="min-w-0 truncate text-sm font-medium">{title}</span>;
                 return meta?.json ? (
                   <Tooltip>
@@ -1774,41 +1810,46 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                       className="max-w-28 shrink-0 font-normal"
                       aria-label={
                         activeResolution.available
-                          ? `現在の設定：${resolutionLabel(activeResolution)}`
-                          : "モデルを利用できません"
+                          ? ui("screen.0b08d8de1a1a74", { v0: resolutionLabel(activeResolution, ui) })
+                          : ui("screen.e1035ed3a5c3a2")
                       }
                     >
                       <span className="truncate">
-                        {activeResolution.available ? resolutionLabel(activeResolution) : "モデルを利用できません"}
+                        {activeResolution.available
+                          ? resolutionLabel(activeResolution, ui)
+                          : ui("screen.e1035ed3a5c3a2")}
                       </span>
                     </Badge>
                   </TooltipTrigger>
                   <TooltipContent side="bottom" className="max-w-xs [overflow-wrap:anywhere]">
                     {activeResolution.available
-                      ? [resolutionLabel(activeResolution), activeResolution.model].filter(Boolean).join(" / ")
-                      : activeResolution.reason || "利用できる LLM 設定がありません"}
+                      ? [resolutionLabel(activeResolution, ui), activeResolution.model].filter(Boolean).join(" / ")
+                      : activeResolution.reason || ui("screen.b0733bf9f39537")}
                   </TooltipContent>
                 </Tooltip>
               )}
               {activeAssets && activeAssets.length > 0 && <WorkerAssetBadge assets={activeAssets} />}
               {active.inherited && active.source_task_id && (
-                <Badge variant="outline">発生元タスク #{active.source_task_id} · 読み取り専用の履歴</Badge>
+                <Badge variant="outline">
+                  {ui("screen.88b75b1fbea969")}
+                  {active.source_task_id} {ui("screen.89beb9557f8f6a")}
+                </Badge>
               )}
               {active.live && (
                 <span className="inline-flex items-center gap-1 rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400">
                   <span className="size-1 animate-pulse rounded-full bg-blue-500" />
-                  リアルタイム
+                  {ui("screen.c69ec2ffb0db8c")}
                 </span>
               )}
               {activeState?.hasMore && (
-                <span className="text-[10px] text-muted-foreground" title="上へスクロールして以前の履歴を読み込む">
-                  ↑ 以前の履歴
+                <span className="text-[10px] text-muted-foreground" title={ui("screen.33d92fef436ad1")}>
+                  {ui("screen.571e32ca8432c4")}
                 </span>
               )}
               <div className="ml-auto flex min-w-0 max-w-full items-center justify-end gap-x-3 gap-y-1 text-xs text-muted-foreground max-sm:w-full max-sm:flex-wrap">
                 {tokenTotal.any && (
                   <Tooltip>
-                    {/* スマホは短いラベル（入/キャッシュ/出）を使う。長いラベルはこの行を2行にし、記録領域をさらに圧迫する。 */}
+                    {/* Short labels (in/cache/out) on mobile: long labels wrap this row to two lines, further squeezing the transcript. */}
                     <TooltipTrigger asChild>
                       <span className="inline-flex min-w-0 items-center">
                         <TokenMetrics
@@ -1828,20 +1869,21 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                       </span>
                     </TooltipTrigger>
                     <TooltipContent>
-                      入力 {activeTokens.input_tokens.toLocaleString()} · 出力{" "}
-                      {activeTokens.output_tokens.toLocaleString()} · キャッシュ読み取り{" "}
-                      {activeTokens.cache_read_tokens.toLocaleString()} · キャッシュ書き込み{" "}
+                      {ui("screen.2087c777c06fef")}
+                      {activeTokens.input_tokens.toLocaleString()} {ui("screen.ac01baaa43d42b")}{" "}
+                      {activeTokens.output_tokens.toLocaleString()} {ui("screen.a32617219732b2")}{" "}
+                      {activeTokens.cache_read_tokens.toLocaleString()} {ui("screen.e7791e5f91bbd5")}{" "}
                       {activeTokens.cache_write_tokens.toLocaleString()}
                     </TooltipContent>
                   </Tooltip>
                 )}
                 {runDuration != null && (
-                  <span className="inline-flex items-center gap-1" title="実行時間（最初のステップ → 最後のステップ）">
+                  <span className="inline-flex items-center gap-1" title={ui("screen.f75b4a9748df01")}>
                     <ClockIcon className="size-3" />
                     {fmtDuration(runDuration)}
                   </span>
                 )}
-                {isMain && <span>対話可能</span>}
+                {isMain && <span>{ui("screen.f2dea3d12b7806")}</span>}
               </div>
             </div>
             {(() => {
@@ -1851,13 +1893,11 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                 <div className="flex items-start gap-2 border-b border-destructive/30 bg-destructive/5 px-4 py-2.5 text-xs">
                   <Trash2Icon className="mt-0.5 size-3.5 shrink-0 text-destructive" />
                   <div className="min-w-0">
-                    <span className="font-medium text-destructive">このインテントはユーザーが削除しました</span>
-                    <span className="text-muted-foreground">
-                      （実行は停止し、プランナーに通知済みです。インテントと成果は残っており、下で履歴を確認できます）
-                    </span>
+                    <span className="font-medium text-destructive">{ui("screen.2221b675c348fe")}</span>
+                    <span className="text-muted-foreground">{ui("screen.9bbc5376c04d97")}</span>
                     {dm.deleteReason && (
                       <p className="mt-1 break-words text-foreground">
-                        <span className="text-muted-foreground">削除理由：</span>
+                        <span className="text-muted-foreground">{ui("screen.993abca68808e1")}</span>
                         {dm.deleteReason}
                       </p>
                     )}
@@ -1884,25 +1924,26 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                 {activeState?.loadingMore && (
                   <div className="flex items-center justify-center gap-2 pb-2 text-xs text-muted-foreground">
                     <Loader2Icon className="size-3.5 animate-spin" />
-                    以前の履歴を読み込み中…
+                    {ui("screen.e652b73b3b9b99")}
                   </div>
                 )}
                 {showLoader ? (
                   <div className="flex items-center gap-2 pl-9 text-xs text-muted-foreground">
                     <Loader2Icon className="size-3.5 animate-spin" />
-                    アクティビティを読み込み中…
+                    {ui("screen.d6795e0040775f")}
                   </div>
                 ) : activeState?.error ? (
                   <div className="flex items-center gap-2 pl-9 text-xs text-red-500">
                     <CircleXIcon className="size-3.5" />
-                    読み込みに失敗しました：{activeState.error}
+                    {ui("screen.01de8216e0d025")}
+                    {activeState.error}
                     <Button
                       size="sm"
                       variant="ghost"
                       className="h-6 px-2 text-xs"
                       onClick={() => loadSession(activeKey)}
                     >
-                      再試行
+                      {ui("screen.b8784c8dd5636f")}
                     </Button>
                   </div>
                 ) : activity.length ? (
@@ -1915,9 +1956,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                   />
                 ) : (
                   <div className="pl-9 text-xs text-muted-foreground">
-                    {isMain
-                      ? "まだチャットはありません。下からメイン Agent にメッセージを送り、探索の方向を示したり、流れに介入したりできます。"
-                      : "アクティビティの記録はありません。"}
+                    {isMain ? ui("screen.bea91526654ba5") : ui("screen.c9a480c629c7fe")}
                   </div>
                 )}
               </div>
@@ -1939,7 +1978,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                           type="button"
                           className="ml-0.5 text-muted-foreground hover:text-foreground"
                           onClick={() => setAttachments((p) => p.filter((x) => x.path !== a.path))}
-                          title="削除"
+                          title={ui("screen.6135d4159e8925")}
                         >
                           <XIcon className="size-3" />
                         </button>
@@ -1958,12 +1997,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                   <MentionTextarea
                     inputGroup
                     rows={1}
-                    aria-label="メイン Agent にメッセージを送る"
-                    placeholder={
-                      mainBusy
-                        ? "メイン Agent は実行中です。/btw で質問できます…"
-                        : "メイン Agent にメッセージを送る。@ で脆弱性や資産などを参照…"
-                    }
+                    aria-label={ui("screen.363d9bfd334b70")}
+                    placeholder={mainBusy ? ui("screen.d7c4d106ba40b4") : ui("screen.37bfd75d1dd86e")}
                     value={input}
                     disabled={sending}
                     onValueChange={setInput}
@@ -1980,13 +2015,13 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                       variant="ghost"
                       onClick={() => fileInputRef.current?.click()}
                       disabled={mainBusy || uploading}
-                      title="ファイルをアップロード"
-                      aria-label="ファイルをアップロード"
+                      title={ui("screen.bb5caa9c59767e")}
+                      aria-label={ui("screen.bb5caa9c59767e")}
                     >
                       {uploading ? <Loader2Icon className="animate-spin" /> : <PaperclipIcon />}
                     </InputGroupButton>
                     {mainBusy && isBtwCommand(input) && (
-                      <InputGroupButton size="icon-xs" onClick={send} aria-label="サイド質問を送信">
+                      <InputGroupButton size="icon-xs" onClick={send} aria-label={ui("screen.98687574006380")}>
                         <ArrowUpIcon />
                       </InputGroupButton>
                     )}
@@ -1997,8 +2032,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                         variant="destructive"
                         onClick={stop}
                         disabled={stopping}
-                        title="現在の実行を停止"
-                        aria-label="現在の実行を停止"
+                        title={ui("screen.a3f522cd14c376")}
+                        aria-label={ui("screen.a3f522cd14c376")}
                       >
                         {stopping ? <Loader2Icon className="animate-spin" /> : <SquareIcon />}
                       </InputGroupButton>
@@ -2009,8 +2044,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                         variant="default"
                         onClick={send}
                         disabled={(!input.trim() && attachments.length === 0) || sending}
-                        title="メッセージを送信"
-                        aria-label="メッセージを送信"
+                        title={ui("screen.008814832cf702")}
+                        aria-label={ui("screen.008814832cf702")}
                       >
                         {sending ? <Loader2Icon className="animate-spin" /> : <ArrowUpIcon />}
                       </InputGroupButton>
@@ -2026,8 +2061,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                   <MentionTextarea
                     inputGroup
                     rows={1}
-                    aria-label={`Worker #${active.intent_id} にメッセージを送る`}
-                    placeholder={`Worker #${active.intent_id} にメッセージを送る。@ で記録を参照し、実行の方向を調整…`}
+                    aria-label={ui("screen.6a582d3fc4a621", { v0: active.intent_id })}
+                    placeholder={ui("screen.b1f103882baf0b", { v0: active.intent_id })}
                     value={workerMessage}
                     onValueChange={(value) => {
                       setWorkerMessage(value);
@@ -2052,7 +2087,11 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                       {workerMessageCharCount(workerMessage)}/{MAX_WORKER_MESSAGE_CHARS}
                     </span>
                     {active.status === "running" && isBtwCommand(workerMessage) && (
-                      <InputGroupButton size="icon-xs" onClick={sendWorkerChat} aria-label="サイド質問を送信">
+                      <InputGroupButton
+                        size="icon-xs"
+                        onClick={sendWorkerChat}
+                        aria-label={ui("screen.98687574006380")}
+                      >
                         <ArrowUpIcon />
                       </InputGroupButton>
                     )}
@@ -2063,8 +2102,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                         variant="destructive"
                         onClick={() => void controlWorker(active, "pause")}
                         disabled={controllingIntent === active.intent_id}
-                        title="現在の Worker を一時停止"
-                        aria-label="現在の Worker を一時停止"
+                        title={ui("screen.6f9a3e2c61881e")}
+                        aria-label={ui("screen.6f9a3e2c61881e")}
                       >
                         {controllingIntent === active.intent_id ? (
                           <Loader2Icon className="animate-spin" />
@@ -2080,13 +2119,13 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                           variant="ghost"
                           onClick={() => void controlWorker(active, "resume")}
                           disabled={controllingIntent === active.intent_id || workerMessageSending}
-                          title="メッセージを送らずに実行を続ける"
-                          aria-label="そのまま実行を続ける"
+                          title={ui("screen.40e3bb6af665f4")}
+                          aria-label={ui("screen.e0735549b38d1c")}
                         >
                           {controllingIntent === active.intent_id ? (
                             <Loader2Icon className="animate-spin" />
                           ) : (
-                            "そのまま続行"
+                            ui("screen.0e41fb0ee01f37")
                           )}
                         </InputGroupButton>
                         <InputGroupButton
@@ -2098,8 +2137,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                             !workerMessage.trim() ||
                             workerMessageCharCount(workerMessage) > MAX_WORKER_MESSAGE_CHARS
                           }
-                          title="メッセージを送信"
-                          aria-label="メッセージを送信"
+                          title={ui("screen.008814832cf702")}
+                          aria-label={ui("screen.008814832cf702")}
                         >
                           {workerMessageSending ? <Spinner /> : <ArrowUpIcon />}
                         </InputGroupButton>
@@ -2130,21 +2169,27 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         >
           <AlertDialogContent className="max-w-[min(32rem,calc(100vw-2rem))]">
             <AlertDialogHeader>
-              <AlertDialogTitle>Worker #{cancelIntent?.intent_id} を削除しますか？</AlertDialogTitle>
+              <AlertDialogTitle>
+                {ui("screen.916bc5cd48a35b")}
+                {cancelIntent?.intent_id}
+                {ui("punctuation.d6a4e79b56")}
+              </AlertDialogTitle>
               <AlertDialogDescription className="break-words whitespace-normal">
                 {deleteMode === "hard" ? (
                   <>
-                    <strong>完全削除</strong>はこのインテントと、<strong>このインテントだけが支えている</strong>
-                    下流ノードを物理的に削除します（末端まで連鎖し、孤立データを残しません）。共有ノード、目標、タスクのルート事実は残ります。
-                    <strong>この操作は元に戻せません。</strong>
-                    プランナーは削除の通知を受け取り、それをもとに再計画します。
+                    <strong>{ui("screen.33eaccf35ad385")}</strong>
+                    {ui("screen.789f579dec3bcd")}
+                    <strong>{ui("screen.0cd766d2552a68")}</strong>
+                    {ui("screen.daac17af0bc5c4")}
+                    <strong>{ui("screen.1b76ebaf1e09d3")}</strong>
+                    {ui("screen.7fed15225c2b66")}
                   </>
                 ) : (
                   <>
-                    <strong>論理削除</strong>
-                    はこのインテントを「削除済み」にして削除理由を記録します。インテントノード、実行記録、
-                    登録済みの事実と脆弱性<strong>はすべて残ります</strong>
-                    。プランナーは「このインテントはユーザーが削除した + 理由」を受け取り、それをもとに再計画します。
+                    <strong>{ui("screen.1c447356ee43c8")}</strong>
+                    {ui("screen.8c7cd3a346a1c0")}
+                    <strong>{ui("screen.294933d8f404bb")}</strong>
+                    {ui("screen.ea6735b3077897")}
                   </>
                 )}
               </AlertDialogDescription>
@@ -2159,8 +2204,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                     deleteMode === "soft" ? "border-primary bg-primary/5" : "hover:bg-accent",
                   )}
                 >
-                  <div className="font-medium">論理削除</div>
-                  <div className="text-xs text-muted-foreground">データを保持、追跡可能</div>
+                  <div className="font-medium">{ui("screen.1c447356ee43c8")}</div>
+                  <div className="text-xs text-muted-foreground">{ui("screen.5838c0c99cb1ed")}</div>
                 </button>
                 <button
                   type="button"
@@ -2170,33 +2215,33 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                     deleteMode === "hard" ? "border-destructive bg-destructive/5" : "hover:bg-accent",
                   )}
                 >
-                  <div className="font-medium">完全削除</div>
-                  <div className="text-xs text-muted-foreground">連鎖して削除、元に戻せません</div>
+                  <div className="font-medium">{ui("screen.33eaccf35ad385")}</div>
+                  <div className="text-xs text-muted-foreground">{ui("screen.8106b6e7d372bc")}</div>
                 </button>
               </div>
               <div className="grid gap-2">
                 <label htmlFor="cancel-reason" className="text-sm font-medium">
-                  削除理由（必須）
+                  {ui("screen.3031163a44fef4")}
                 </label>
                 <Textarea
                   id="cancel-reason"
                   value={cancelReason}
                   onChange={(e) => setCancelReason(e.target.value)}
-                  placeholder="このインテントを削除する理由を説明します。例：方向の判断ミス / 目標が無効になった / 他のインテントと重複…"
+                  placeholder={ui("screen.03d1fdff4ae4ed")}
                   rows={3}
                   autoFocus
                 />
               </div>
             </div>
             <AlertDialogFooter>
-              <AlertDialogCancel>戻る</AlertDialogCancel>
+              <AlertDialogCancel>{ui("screen.572cf45ba43634")}</AlertDialogCancel>
               <AlertDialogAction
                 variant="destructive"
                 disabled={!cancelIntent || controllingIntent !== null || !cancelReason.trim()}
                 onClick={() => cancelIntent && void controlWorker(cancelIntent, "cancel", cancelReason, deleteMode)}
               >
                 {controllingIntent ? <Loader2Icon className="animate-spin" /> : <Trash2Icon />}
-                {deleteMode === "hard" ? "完全に削除" : "削除を確定"}
+                {deleteMode === "hard" ? ui("screen.7aa6d0ef5feb74") : ui("screen.a3ea3c17b401bd")}
               </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>
@@ -2205,16 +2250,15 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         <AlertDialog open={confirmNewMain} onOpenChange={(open) => !open && setConfirmNewMain(false)}>
           <AlertDialogContent className="max-w-[min(32rem,calc(100vw-2rem))]">
             <AlertDialogHeader>
-              <AlertDialogTitle>新しいセッションを開始しますか？</AlertDialogTitle>
+              <AlertDialogTitle>{ui("screen.5c04734285accd")}</AlertDialogTitle>
               <AlertDialogDescription className="break-words whitespace-normal">
-                現在のセッションはアーカイブされ（いつでも戻れます）、メイン Agent
-                はクリーンなコンテキストで続行します。タスクのグラフ、資産、目標には影響しません。
+                {ui("screen.7cd8b965bfe2a3")}
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogCancel disabled={creatingMain}>キャンセル</AlertDialogCancel>
+              <AlertDialogCancel disabled={creatingMain}>{ui("screen.2cd0f3be8738a8")}</AlertDialogCancel>
               <AlertDialogAction disabled={creatingMain} onClick={() => void createMainSession()}>
-                {creatingMain ? "開始中…" : "新しいセッションを開始"}
+                {creatingMain ? ui("screen.c4d0edd8c65ac4") : ui("screen.a0da8597ba75bb")}
               </AlertDialogAction>
             </AlertDialogFooter>
           </AlertDialogContent>

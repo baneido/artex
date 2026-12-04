@@ -21,13 +21,13 @@ type AgentTrigger struct {
 	OnTaskTimeout      bool       `json:"on_task_timeout"`
 	OnToolCall         bool       `json:"on_tool_call"`
 	OnTaskCreate       bool       `json:"on_task_create"`
-	IntervalMessage    string     `json:"interval_message"` // 各トリガー条件の独立したユーザーメッセージ
+	IntervalMessage    string     `json:"interval_message"` // separate user message for each trigger condition
 	FindingMessage     string     `json:"finding_message"`
 	GoalMessage        string     `json:"goal_message"`
 	TaskTimeoutMessage string     `json:"task_timeout_message"`
 	ToolCallMessage    string     `json:"tool_call_message"`
 	TaskCreateMessage  string     `json:"task_create_message"`
-	ToolNames          []string   `json:"tool_names"` // 選んだツール key の一覧（DB は JSON テキストで持つ）
+	ToolNames          []string   `json:"tool_names"` // list of selected tool keys (stored as JSON text in the DB)
 	LastFire           *time.Time `json:"last_fire,omitempty"`
 }
 
@@ -157,9 +157,9 @@ type TaskEvent struct {
 	VulnClass  string `json:"vulnclass"`   // finding only
 	Severity   string `json:"severity"`    // finding only
 	Tool       string `json:"tool"`        // tool-call only: tool name
-	ToolInput  string `json:"tool_input"`  // tool-call only: 入力（JSON テキスト）
-	ToolOutput string `json:"tool_output"` // tool-call only: 返った内容
-	ToolIsErr  bool   `json:"tool_is_err"` // tool-call only: ツールの戻りがエラーか
+	ToolInput  string `json:"tool_input"`  // tool-call only: input arguments (JSON text)
+	ToolOutput string `json:"tool_output"` // tool-call only: returned content
+	ToolIsErr  bool   `json:"tool_is_err"` // tool-call only: whether the tool result is an error
 }
 
 // NewFindingsSince returns findings with node id > lastID across all live tasks,

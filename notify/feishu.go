@@ -12,32 +12,38 @@ import (
 	"time"
 )
 
-// feishuChannel は Feishu（Lark を含む）のカスタムロボットを実装し、対話型カードを使います。
+// feishuChannel implements the Feishu (including Lark) custom robot, using
+// interactive cards.
 //
-// プラットフォームの特性:
-//   - 署名アルゴリズムは DingTalk と違います。書き間違いやすいので、feishuSign のコメントを参照してください。
-//   - DingTalk と同じく、業務エラーを HTTP 200 の body に入れます（code != 0）。
-//   - カードの header は色テンプレートに対応しています。深刻度を色に対応させ、メッセージ一覧で深刻度がすぐ分かるようにします。
+// Platform characteristics:
+//   - The signing algorithm is **different** from DingTalk's and extremely easy to
+//     get wrong; see the feishuSign comment.
+//   - Like DingTalk it stuffs business errors into the body of an HTTP 200
+//     (code != 0).
+//   - The card header supports color templates; severity is mapped to colors so
+//     people can tell how serious it is at a glance in the message list.
 type feishuChannel struct{}
 
 func (feishuChannel) Kind() string { return KindFeishu }
 
-// Feishu のカスタムロボットは約 5 回/秒で、1 分あたり 100 回に相当します。
+// A Feishu custom robot allows about 5 requests/second, i.e. 100 requests/minute.
 func (feishuChannel) DefaultRatePerMin() int { return 100 }
 
-// Webhook アドレスの末尾がロボットの一意な識別子で、認証情報です。
+// The last segment of the Webhook URL is the robot's unique identifier and counts
+// as a credential.
 func (feishuChannel) SecretKeys() []string { return []string{"webhook", "secret"} }
 
-// 同じ理由です。Webhook アドレスを変えるときは、新しいアドレスの署名秘密を改めて指定します。
+// Likewise: changing the Webhook URL requires restating the signing secret for the
+// new URL.
 func (feishuChannel) DestinationKeys() []string { return []string{"webhook"} }
 
 func (feishuChannel) Validate(cfg map[string]any) error {
 	hook := cfgString(cfg, "webhook")
 	if hook == "" {
-		return errors.New("Webhook アドレスがありません")
+		return errors.New("missing Webhook URL")
 	}
 	if err := validateHTTPURL(hook); err != nil {
-		return fmt.Errorf("Webhook アドレスが無効です: %w", err)
+		return fmt.Errorf("invalid Webhook URL: %w", err)
 	}
 	return nil
 }
@@ -51,7 +57,8 @@ func (c feishuChannel) Send(ctx context.Context, cfg map[string]any, m Message) 
 		"msg_type": "interactive",
 		"card":     card,
 	}
-	// 署名パラメータはメッセージと同じ階層で、secret を設定したときだけ現れます。
+	// The signing parameters sit at the same level as the message and only appear
+	// when a secret is configured.
 	if secret := cfgString(cfg, "secret"); secret != "" {
 		ts := strconv.FormatInt(time.Now().Unix(), 10)
 		payload["timestamp"] = ts
@@ -64,39 +71,42 @@ func (c feishuChannel) Send(ctx context.Context, cfg map[string]any, m Message) 
 	var res struct {
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`
-		// 一部バージョンの Feishu hook はこのフィールド名を使うので、合わせて受けます。
+		// Some versions of the Feishu hook use this set of field names; handle
+		// them as well.
 		StatusCode    int    `json:"StatusCode"`
 		StatusMessage string `json:"StatusMessage"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil {
-		return 0, fmt.Errorf("Feishu の応答を解析できませんでした: %w (%s)", err, snippet(raw))
+		return 0, fmt.Errorf("failed to parse Feishu response: %w (%s)", err, snippet(raw))
 	}
 	if res.Code != 0 {
-		return 0, Permanent(fmt.Errorf("Feishu がエラー %d を返しました: %s", res.Code, res.Msg))
+		return 0, Permanent(fmt.Errorf("Feishu returned error %d: %s", res.Code, res.Msg))
 	}
 	if res.StatusCode != 0 {
-		return 0, Permanent(fmt.Errorf("Feishu がエラー %d を返しました: %s", res.StatusCode, res.StatusMessage))
+		return 0, Permanent(fmt.Errorf("Feishu returned error %d: %s", res.StatusCode, res.StatusMessage))
 	}
 	return kept, nil
 }
 
-// feishuSign は Feishu 公式の規則で署名を計算します。
+// feishuSign computes the signature following Feishu's official rules.
 //
-// ここは特に間違えやすいです。公式サンプルは次です。
+// This is an especially easy place to trip up: the official sample is
 //
 //	hmac.new(string_to_sign.encode(), digestmod=sha256)
 //
-// つまり key = timestamp + "\n" + secret で、message は空です。「key=secret, message=stringToSign」ではありません。
-// 後者は DingTalk のアルゴリズムです。両者はちょうど逆で、
-// もう一方の実装を写すと署名検証が必ず失敗します（19021 を返します）。
+// that is, **key = timestamp + "\n" + secret, with an empty message**, rather than
+// the intuitive "key=secret, message=stringToSign" -- which is exactly DingTalk's
+// algorithm. The two algorithms are precisely reversed, so writing one by copying
+// the other vendor's implementation is guaranteed to fail signature verification
+// (error 19021).
 func feishuSign(timestamp, secret string) string {
 	stringToSign := timestamp + "\n" + secret
 	mac := hmac.New(sha256.New, []byte(stringToSign))
 	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
 }
 
-// feishuSeverityTemplate は脆弱性の深刻度をカード header の色テンプレートへ対応させます。
-// 未知の深刻度は grey です。blue は使いません。low と混ざるためです。
+// feishuSeverityTemplate maps a finding severity to a card header color template.
+// Unknown severities use grey -- not blue, to avoid confusion with low.
 func feishuSeverityTemplate(severity string) string {
 	switch severity {
 	case "critical":
@@ -112,18 +122,22 @@ func feishuSeverityTemplate(severity string) string {
 	}
 }
 
-// feishuMaxCardBytes はカード内容の保守的な上限です。Feishu はカードにサイズ制限があり、超えるとメッセージ全体が拒否されます。
-// 公式上限より明らかに低い値を取り、JSON の包みのオーバーヘッドも含めます。
+// feishuMaxCardBytes is a conservative upper bound on card content. Feishu limits
+// card size and rejects the whole message when it is exceeded; pick a value clearly
+// below the official limit so the JSON wrapping overhead is accounted for too.
 const feishuMaxCardBytes = 24000
 
-// feishuCard は対話型カードを組み立て、カードと実際に書いた件数を返します。
-// kept の用途は markdownBody と同じです。カードに本当に入った項目だけを、届いたものとして印を付けます。
+// feishuCard builds the interactive card and returns the card together with the
+// **number of items actually written**. kept serves the same purpose as in
+// markdownBody: only items that really made it into the card should be marked as
+// delivered.
 func feishuCard(m Message) (map[string]any, int) {
 	elements := []any{}
 	kept := 0
 	if m.Batch {
-		// 先に件単位で詰めてから先頭を組み立てます。先頭には「残り N 件は次のメッセージで続きます」と書くので、
-		// N は実際に入った件数から取ります。
+		// Pack whole items first and build the header afterwards: the header has to
+		// say "the remaining N will continue in the next message", and N must come
+		// from the number of items that actually fit.
 		kept = packItemCount(m.Items, feishuMaxCardBytes, markdownReservedBytes, "", byteSize, func(it Item, idx int) string {
 			return feishuBatchLine(it, idx+1)
 		})
@@ -133,14 +147,14 @@ func feishuCard(m Message) (map[string]any, int) {
 			elements = append(elements, feishuMarkdownDiv(feishuBatchLine(it, i+1)))
 		}
 		if m.HomeURL != "" {
-			elements = append(elements, feishuButton("プラットフォームですべて見る", m.HomeURL))
+			elements = append(elements, feishuButton("View all in the platform", m.HomeURL))
 		}
 	} else if len(m.Items) > 0 {
 		kept = 1
 		it := m.Items[0]
 		elements = append(elements, feishuMarkdownDiv(feishuItemLines(it)))
 		if it.DetailURL != "" {
-			elements = append(elements, feishuButton("詳細を見る", it.DetailURL))
+			elements = append(elements, feishuButton("View details", it.DetailURL))
 		}
 	}
 
@@ -171,36 +185,37 @@ func feishuButton(label, url string) map[string]any {
 	}
 }
 
-// feishuItemLines は脆弱性 1 件の lark_md 本文を描画します。
+// feishuItemLines renders the lark_md body for a single finding.
 //
-// lark_md と markdown は同族のテキスト形式で、同じくリンクと強調を解釈します。外部から来た
-// フィールドはすべて markdownText（1 行化とエスケープ）を通します。通さないと、脆弱性タイトル 1 件が
-// Feishu 上でクリックできる外部リンクになります。
+// lark_md is a text format from the same family as markdown and likewise parses
+// links and emphasis, so every field that comes from outside goes through
+// markdownText (single-lining + escaping) -- otherwise a single finding title could
+// turn into a clickable external link in Feishu.
 func feishuItemLines(it Item) string {
-	out := fmt.Sprintf("**%s %s**", SeverityLabel(it.Severity), markdownText(it.Title(), 0))
+	out := fmt.Sprintf("**%s · %s**", SeverityLabel(it.Severity), markdownText(it.Title(), 0))
 	if it.IsStatusChange() {
-		out += fmt.Sprintf("\n**状態の変更**: %s から %s",
+		out += fmt.Sprintf("\n**Status change**: %s → %s",
 			markdownText(StatusLabel(it.FromStatus), 0), markdownText(StatusLabel(it.ToStatus), 0))
 	}
 	if it.VulnClass != "" && it.VulnClass != it.Title() {
-		out += fmt.Sprintf("\n**種別**: %s", markdownText(it.VulnClass, 0))
+		out += fmt.Sprintf("\n**Type**: %s", markdownText(it.VulnClass, 0))
 	}
 	if a := assetLine(it.Assets, maxAssetsShown); a != "" {
-		out += fmt.Sprintf("\n**資産**: %s", markdownText(a, 0))
+		out += fmt.Sprintf("\n**Assets**: %s", markdownText(a, 0))
 	}
 	if it.Summary != "" {
 		if s := markdownText(it.Summary, maxSummaryRunes); s != "" {
-			out += fmt.Sprintf("\n**要約**: %s", s)
+			out += fmt.Sprintf("\n**Summary**: %s", s)
 		}
 	}
 	return out
 }
 
-// feishuBatchLine はまとめカードの 1 件を描画します。
+// feishuBatchLine renders one entry in a digest card.
 func feishuBatchLine(it Item, index int) string {
-	line := fmt.Sprintf("**%d. %s %s**", index, SeverityLabel(it.Severity), markdownText(it.Title(), 0))
+	line := fmt.Sprintf("**%d. %s · %s**", index, SeverityLabel(it.Severity), markdownText(it.Title(), 0))
 	if a := assetLine(it.Assets, maxAssetsShown); a != "" {
-		line += " / " + markdownText(a, 0)
+		line += " — " + markdownText(a, 0)
 	}
 	return line
 }

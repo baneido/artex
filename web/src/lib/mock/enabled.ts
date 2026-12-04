@@ -1,3 +1,3 @@
-// Mock のスイッチ。ビルド時に注入する公開変数（NEXT_PUBLIC_ プレフィックスだけがブラウザから読める）。
-// Vercel で NEXT_PUBLIC_MOCK=1 を設定するとサイト全体が mock になり、バックエンドは不要。
+// Mock switch. Public variables injected at build time (only NEXT_PUBLIC_-prefixed vars are readable in the browser).
+// Set NEXT_PUBLIC_MOCK=1 on Vercel to run the entire site on mocks, with no backend needed.
 export const MOCK = process.env.NEXT_PUBLIC_MOCK === "1";

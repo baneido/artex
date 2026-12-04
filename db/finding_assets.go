@@ -9,24 +9,24 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// Finding asset tree. 全体の検出事項一覧の「資産別」ビューである。
+// Finding asset tree — the "By asset" view of the global findings list.
 //
-// 階層は BuildCoverageGraph と同じ出自である（company から root_domain、ip、app、subdomain、
-// service、endpoint）。あちらは「あるタスクの範囲内の資産」の力指向図で、こちらは
-// 「ライブラリ全体で検出事項がある資産」の木である。検出事項がある資産とその祖先だけを入れ、ノードは部分木の集計を持つ。
-// 親子の優先規則は両方で一致させる。片方を変えたら task_scope.go のもう片方も合わせる。
+// The hierarchy has the same origin as BuildCoverageGraph (company → root_domain/ip/app → subdomain →
+// service → endpoint), but that one is a force-directed graph of "assets within one task's scope", while this is
+// a tree of "assets across the whole database that have findings": only assets with findings and their ancestor chains are included, and nodes carry subtree aggregate counts.
+// The parent/child precedence rules of the two must stay consistent; when changing one, check task_scope.go and change the other.
 // ---------------------------------------------------------------------------
 
-// FindingUnassignedAsset は「未関連付けの資産」のノード key で、一覧 API の絞り込みの番兵でもある。
-// asset_ids が空、または指す資産が削除済みの検出事項に当たる。
+// FindingUnassignedAsset is the node key of "unlinked assets" and also the filter sentinel of the list API:
+// it matches findings whose asset_ids is empty or whose referenced assets have been deleted.
 const FindingUnassignedAsset = "__none__"
 
-// findingAssetTreeMaxNodes は画面へ返すノードの上限である。超えたときは下から層ごと捨てる
-// （endpoint を先に、次が service）。件数はすでに親ノードへ足してある。ノードを捨てても数字は捨てない。
+// findingAssetTreeMaxNodes is the cap on nodes returned to the frontend. Beyond it whole levels are dropped bottom-up
+// (endpoint first, then service): their counts are already rolled up into the parents, so dropping nodes loses no numbers.
 const findingAssetTreeMaxNodes = 3000
 
-// FindingAssetNode は資産木のノード 1 つである。Key はカバー図と同じ形である。資産行は "a:<id>"、
-// 企業は "c:<id>"、資産行の無いルートドメインは合成した "r:<domain>"、未関連付けの桶は "__none__"。
+// FindingAssetNode is one node of the asset tree. Keys are isomorphic to the coverage graph: an asset row is "a:<id>",
+// a company is "c:<id>", a root domain without an asset row is a synthetic "r:<domain>", and the unlinked bucket is "__none__".
 type FindingAssetNode struct {
 	Key       string `json:"key"`
 	Parent    string `json:"parent,omitempty"`
@@ -34,8 +34,8 @@ type FindingAssetNode struct {
 	Label     string `json:"label"`
 	AssetID   int64  `json:"asset_id,omitempty"`
 	CompanyID int64  `json:"company_id,omitempty"`
-	// Self はその資産に直接付いた検出事項の数である。Total は子孫をすべて含み、finding で重複を除く
-	// （1 件の検出事項が複数の資産に付くとき、共通の祖先では 1 回だけ数える）。
+	// Self is the number of findings attached directly to this asset; Total includes all descendants, deduplicated by finding
+	// (a finding attached to several assets is counted only once on a common ancestor).
 	Self        int       `json:"self"`
 	Total       int       `json:"total"`
 	Critical    int       `json:"critical"`
@@ -45,17 +45,17 @@ type FindingAssetNode struct {
 	LastFoundAt time.Time `json:"last_found_at"`
 }
 
-// FindingAssetTree は木全体の一回きりのスナップショットである。Nodes は並び済みである。同じ親の下では検出事項の数の
-// 降順、ラベルの昇順。「未関連付けの資産」は常に最後である。
+// FindingAssetTree is a one-shot snapshot of the whole tree. Nodes are already sorted: under one parent by finding count
+// descending, then label ascending, with "unlinked assets" always last.
 type FindingAssetTree struct {
 	Nodes        []FindingAssetNode `json:"nodes"`
 	FindingTotal int                `json:"finding_total"`
-	// Truncated=true は、体積を抑えるために DroppedKinds の階層を捨てたことを示す。
+	// Truncated=true means the levels in DroppedKinds were dropped to limit the size.
 	Truncated    bool     `json:"truncated"`
 	DroppedKinds []string `json:"dropped_kinds,omitempty"`
 }
 
-// assetRow は木を組むのに必要な資産フィールドの部分集合である。
+// assetRow is the subset of asset fields needed to build the tree.
 type assetRow struct {
 	id          int64
 	kind        string
@@ -76,9 +76,9 @@ func (a *assetRow) coverageNode() CoverageGraphNode {
 	}
 }
 
-// label はカバー図のラベル規則を再利用する（URL、domain、ip、app_name、root_domain の順）。ただし
-// URL の無いサービス（SMB、HTTP 以外のポートなど）はポートを足す。足さないと、ラベルが宿主の IP やドメインの行と
-// 同じになり、木の親子 2 行が完全に重複して見える。
+// label reuses the coverage graph's label rules (URL > domain > ip > app_name > root_domain), but a service without
+// a URL (SMB, non-HTTP ports, etc.) gets its port appended: otherwise its label would be identical to the host IP/domain row
+// and the parent and child rows in the tree would look like exact duplicates.
 func (a *assetRow) label() string {
 	if a.kind == "service" && a.url == "" {
 		if host, port := a.hostPort(); host != "" && port > 0 {
@@ -90,7 +90,7 @@ func (a *assetRow) label() string {
 	return coverageNodeLabel(&n)
 }
 
-// hostPort はカバー図と同じである。domain を先に、次に URL の host、最後に ip。
+// hostPort matches the coverage graph: domain first, then the host in the URL, finally ip.
 func (a *assetRow) hostPort() (string, int) {
 	n := a.coverageNode()
 	return hostPortOf(&n)
@@ -120,21 +120,21 @@ func scanAssetRows(rows interface {
 	return out, rows.Err()
 }
 
-// findingAssetHit は、木を組む段階で検出事項 1 件に必要な最小の情報である。
+// findingAssetHit is the minimal information about one finding needed while building the tree.
 type findingAssetHit struct {
 	severity string
 	ts       time.Time
 	assetIDs []int64
 }
 
-// BuildFindingAssetTree は現在の絞り込みで資産木を組む。AssetScope 自身は参加しない（参加すると木が
-// 選択ノードに従って 1 本の鎖へ潰れる）。
+// BuildFindingAssetTree builds the asset tree for the current filter. AssetScope itself is not applied (otherwise the tree
+// would collapse into a single chain along the selected node).
 func (d *DB) BuildFindingAssetTree(f FindingFilter) (*FindingAssetTree, error) {
 	return d.buildFindingAssetTree(f, findingAssetTreeMaxNodes)
 }
 
-// buildFindingAssetTree はノード上限付きの内部実装である。maxNodes<=0 は切り捨てない。
-// AssetScope を解くときはこのモードが要る。捨てた endpoint があると、部分木の id 集合が欠ける。
+// buildFindingAssetTree is the internal implementation with a node cap. maxNodes<=0 means no truncation - resolving
+// AssetScope must use this mode, otherwise dropped endpoints would leave the subtree id set incomplete.
 func (d *DB) buildFindingAssetTree(f FindingFilter, maxNodes int) (*FindingAssetTree, error) {
 	f.AssetScope = ""
 	f.assetIDs, f.assetNone, f.assetMiss = nil, false, false
@@ -180,9 +180,9 @@ FROM findings f LEFT JOIN tasks t ON f.task_id = t.id`+where, args...)
 		return nil, err
 	}
 
-	// 集計。検出事項 1 件は、付いた各資産の祖先を上へたどり、重複を除いた key 集合を集めてから 1 ずつ足す。
-	// だから親ノードは、1 件の検出事項が複数の子資産に付いても重複して数えない。
-	unassigned := &FindingAssetNode{Key: FindingUnassignedAsset, Kind: "none", Label: "未関連付けの資産"}
+	// Counting: a finding walks up the ancestor chain of each of its assets, collects the deduplicated key set and adds 1 to each,
+	// so a parent is not counted twice because one finding is attached to several child assets.
+	unassigned := &FindingAssetNode{Key: FindingUnassignedAsset, Kind: "none", Label: "Unlinked assets"}
 	touched := map[string]bool{}
 	for _, h := range hits {
 		clear(touched)
@@ -223,7 +223,7 @@ FROM findings f LEFT JOIN tasks t ON f.task_id = t.id`+where, args...)
 	return tree, nil
 }
 
-// countFinding は検出事項 1 件をノードへ足す（総数、深刻度の区分、直近の検出時刻）。
+// countFinding accumulates one finding onto a node (total / severity buckets / latest finding time).
 func countFinding(n *FindingAssetNode, h findingAssetHit) {
 	if n == nil {
 		return
@@ -244,8 +244,8 @@ func countFinding(n *FindingAssetNode, h findingAssetHit) {
 	}
 }
 
-// loadFindingAssetRows は当たった資産行を読み、周回ごとに祖先を補う（service の宿主ドメインと IP、
-// サブドメインのルートドメイン）。祖先自身に検出事項が無くても、木が形になるには必要である。
+// loadFindingAssetRows reads the matched asset rows and fills in ancestors round by round (the host domain/IP of a service,
+// the root domain of a subdomain). The ancestors may have no findings themselves, but the tree needs them to take shape.
 func (d *DB) loadFindingAssetRows(ids map[int64]bool) (map[int64]*assetRow, error) {
 	byID := map[int64]*assetRow{}
 	if len(ids) == 0 {
@@ -267,8 +267,8 @@ func (d *DB) loadFindingAssetRows(ids map[int64]bool) (map[int64]*assetRow, erro
 		byID[a.id] = a
 	}
 
-	// 各周回で、まだ親ノードが無い宿主の識別子を見つけ、一括で 1 層補う。層数は固定である（endpoint から service、
-	// subdomain と ip、root_domain）。4 周回で収束する。
+	// Each round finds the host identifiers still missing a parent and fills in one level in bulk; the depth is fixed (endpoint→service→
+	// subdomain/ip→root_domain), so 4 rounds are enough to converge.
 	for range 4 {
 		want := missingParents(byID)
 		if want.empty() {
@@ -285,20 +285,20 @@ func (d *DB) loadFindingAssetRows(ids map[int64]bool) (map[int64]*assetRow, erro
 	return byID, nil
 }
 
-// missingHosts は、1 周回の補完で DB から探す宿主の識別子である。対象の資産種別ごとに分ける。
+// missingHosts holds the host identifiers to look up in the database in one fill-in round, split by target asset type.
 type missingHosts struct {
-	services []string // endpoint の宿主（service 行を探す）
-	domains  []string // service と endpoint の宿主ドメイン（subdomain 行を探す）
-	ips      []string // service と endpoint の宿主 IP（ip 行を探す）
-	roots    []string // サブドメインのルートドメイン（root_domain 行を探す）
+	services []string // hosts of endpoints (look up service rows)
+	domains  []string // host domains of services/endpoints (look up subdomain rows)
+	ips      []string // host IPs of services/endpoints (look up ip rows)
+	roots    []string // root domains of subdomains (look up root_domain rows)
 }
 
 func (m missingHosts) empty() bool {
 	return len(m.services) == 0 && len(m.domains) == 0 && len(m.ips) == 0 && len(m.roots) == 0
 }
 
-// missingParents は、まだ読んでいない宿主をまとめる。service（endpoint をぶら下げる）、サブドメインと IP（
-// service と endpoint をぶら下げる）、ルートドメイン（サブドメインをぶら下げる）。
+// missingParents gathers the hosts not loaded yet: services (for endpoints to attach to), subdomains/IPs (for
+// services and endpoints to attach to) and root domains (for subdomains to attach to).
 func missingParents(byID map[int64]*assetRow) missingHosts {
 	haveService := map[string]bool{}
 	haveDomain := map[string]bool{}
@@ -326,8 +326,8 @@ func missingParents(byID map[int64]*assetRow) missingHosts {
 		switch a.kind {
 		case "service", "endpoint":
 			host, _ := a.hostPort()
-			// endpoint は先に同じ宿主の service を探す。ポートが合わない service は Total=0 になり、
-			// 最後に除かれる。木を汚さない。
+			// An endpoint first looks for a service on the same host; a service whose port does not match ends up with Total=0
+			// and is filtered out at the end, so it does not pollute the tree.
 			if a.kind == "endpoint" && host != "" && !haveService[host] {
 				wantService[host] = true
 			}
@@ -366,7 +366,7 @@ func keysOf(m map[string]bool) []string {
 	return out
 }
 
-// isIPLiteral は、host が IP リテラルかを粗く判定する（宿主を ip と subdomain のどちらで探すかを決める）。
+// isIPLiteral roughly checks whether a host is an IP literal (used to decide whether to look for the host in the ip or subdomain table).
 func isIPLiteral(host string) bool {
 	if strings.Contains(host, ":") {
 		return true // IPv6
@@ -385,7 +385,7 @@ func isIPLiteral(host string) bool {
 	return strings.Count(host, ".") == 3
 }
 
-// loadAssetsByHost は宿主の識別子で資産行を一括で補い、この周回で増えた行数を返す。
+// loadAssetsByHost fills in asset rows in bulk by host identifier and returns the number of rows added this round.
 func (d *DB) loadAssetsByHost(want missingHosts, byID map[int64]*assetRow) (int, error) {
 	added := 0
 	load := func(q string, arg []string) error {
@@ -428,8 +428,8 @@ WHERE a.type='root_domain' AND a.domain = ANY($1::text[])`, want.roots); err != 
 	return added, nil
 }
 
-// assembleFindingAssetNodes は資産行をノードにし、親子をつなぐ。親ノードが無いとき（DB に
-// そのルートドメイン資産がそもそも無い）は "r:<domain>" のプレースホルダを合成する。カバー図と同じ扱いである。
+// assembleFindingAssetNodes turns asset rows into nodes and links parents and children. When a parent is missing (the database
+// has no such root-domain asset at all) a placeholder "r:<domain>" node is synthesized, as the coverage graph does.
 func (d *DB) assembleFindingAssetNodes(byID map[int64]*assetRow) (map[string]*FindingAssetNode, map[string]string) {
 	nodes := map[string]*FindingAssetNode{}
 	parentOf := map[string]string{}
@@ -466,7 +466,7 @@ func (d *DB) assembleFindingAssetNodes(byID map[int64]*assetRow) (map[string]*Fi
 		}
 	}
 
-	// サブドメインのルートドメインに資産行が無いとき、プレースホルダの根を合成する。サブドメインが最上位に散らない。
+	// When a subdomain's root domain has no asset row in the database, synthesize a placeholder root so subdomains do not scatter to the top level.
 	for _, a := range byID {
 		if a.kind != "subdomain" || a.rootDomain == "" {
 			continue
@@ -513,8 +513,8 @@ func (d *DB) assembleFindingAssetNodes(byID map[int64]*assetRow) (map[string]*Fi
 	return nodes, parentOf
 }
 
-// attachCompanyNodes は最上位の資産（ルートドメイン、IP、アプリ）に企業の親ノードを足す。資産が実際に
-// 企業へ属しているときだけ企業層が出る。属していない資産は、自分自身が最上位のままである。
+// attachCompanyNodes adds company parent nodes to top-level assets (root domain / IP / app) - a company level only appears when
+// the asset really belongs to a company; assets without one remain top-level themselves.
 func (d *DB) attachCompanyNodes(nodes map[string]*FindingAssetNode, parentOf map[string]string) error {
 	want := map[int64]bool{}
 	for _, n := range nodes {
@@ -556,7 +556,7 @@ func (d *DB) attachCompanyNodes(nodes map[string]*FindingAssetNode, parentOf map
 			continue
 		}
 		if name == "" {
-			name = "企業 #" + strconv.FormatInt(id, 10)
+			name = "Company #" + strconv.FormatInt(id, 10)
 		}
 		nodes[key] = &FindingAssetNode{Key: key, Kind: "company", Label: name, CompanyID: id}
 	}
@@ -577,8 +577,8 @@ func (d *DB) attachCompanyNodes(nodes map[string]*FindingAssetNode, parentOf map
 	return nil
 }
 
-// sortFindingAssetNodes は並べる。検出事項が多いものを先にし、同数ならラベル順である。「未関連付けの資産」は常に最後である。
-// 画面は配列の順で子ノードをぶら下げる。同じ親の下の相対順が正しければ足りる。
+// sortFindingAssetNodes sorts: more findings first, ties by label; "unlinked assets" always last.
+// The frontend attaches children in array order, so only the relative order under one parent needs to be right.
 func sortFindingAssetNodes(nodes []FindingAssetNode) {
 	sort.SliceStable(nodes, func(i, j int) bool {
 		a, b := nodes[i], nodes[j]
@@ -592,8 +592,8 @@ func sortFindingAssetNodes(nodes []FindingAssetNode) {
 	})
 }
 
-// truncateFindingAssetTree はノードが多すぎるとき、層ごと捨てる（先に endpoint、次に service）。件数は
-// すでに親ノードへ足してある。捨てるのは展開できる詳細の階層だけである。
+// truncateFindingAssetTree drops whole levels when there are too many nodes (endpoint first, then service). Counts are already
+// rolled up into the parents; only the expandable detail levels are dropped.
 func truncateFindingAssetTree(tree *FindingAssetTree, maxNodes int) {
 	if maxNodes <= 0 || len(tree.Nodes) <= maxNodes {
 		return
@@ -615,8 +615,8 @@ func truncateFindingAssetTree(tree *FindingAssetTree, maxNodes int) {
 	}
 }
 
-// applyAssetScope は AssetScope（ノード key）を、SQL に使える資産 id の集合へ解く。ノードを
-// 1 つ選ぶことは、その部分木全体を選ぶことである。先に木を組んでから子孫を集める。
+// applyAssetScope resolves AssetScope (a node key) into a set of asset ids usable in SQL. Selecting
+// a node means selecting its whole subtree, so the tree has to be built first and the descendants collected.
 func (d *DB) applyAssetScope(f FindingFilter) (FindingFilter, error) {
 	scope := strings.TrimSpace(f.AssetScope)
 	f.assetIDs, f.assetNone, f.assetMiss = nil, false, false
@@ -627,7 +627,7 @@ func (d *DB) applyAssetScope(f FindingFilter) (FindingFilter, error) {
 		f.assetNone = true
 		return f, nil
 	}
-	// 切り捨てない。捨てられた endpoint も id の収集に入れる。入れないと一覧の件数が減る。
+	// No truncation: dropped endpoints must take part in id collection too, otherwise the list would miss data.
 	tree, err := d.buildFindingAssetTree(f, 0)
 	if err != nil {
 		return f, err
@@ -639,7 +639,7 @@ func (d *DB) applyAssetScope(f FindingFilter) (FindingFilter, error) {
 		children[n.Parent] = append(children[n.Parent], n)
 	}
 	if _, ok := byKey[scope]; !ok {
-		// 選んだノードは現在の絞り込みではもう存在しない。結果は空であるべきで、フィルタ無しへ退化してはならない。
+		// The selected node no longer exists under the current filter; the result should be empty rather than degrade to no filtering.
 		f.assetMiss = true
 		return f, nil
 	}
@@ -665,8 +665,8 @@ func (d *DB) applyAssetScope(f FindingFilter) (FindingFilter, error) {
 	return f, nil
 }
 
-// assetIDContainments は資産 id を、jsonb の包含判定の右オペランド集合にする。
-// idx_findings_asset_ids（GIN jsonb_path_ops）と組み合わせて使う。
+// assetIDContainments turns asset ids into the set of right-hand operands for jsonb containment checks, used with
+// idx_findings_asset_ids (GIN jsonb_path_ops).
 func assetIDContainments(ids []int64) []string {
 	out := make([]string, 0, len(ids))
 	for _, id := range ids {

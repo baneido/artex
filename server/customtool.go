@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -18,16 +19,20 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/httpidentity"
+	"github.com/Autumn-27/artex/internal/toolguard"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-// このファイルはカスタムツールの実行器である（docs/カスタムツール設計.md）。system=false の tools 行を
-// kind で振り分ける。command（コマンドを描画し、Bash の下位の run を再利用する）、script（Python のみ。一時ファイルを書き、
-// stdin は引数 JSON、環境変数は TOOL_*、設定したインタプリタを使う）、http（生のリクエストと、設定できるプロキシ）。これらのツールは
-// トラフィックやオーケストレーションのツールと同じく seed しない（最初から tools テーブルにある）。hostTools で注入し、関連付けで絞り込む。
+// This file implements the custom-tool executor (see the custom-tool design doc). tools
+// rows with system=false are dispatched by kind: command (render the command → reuse
+// Bash's underlying run), script (Python only; write a temp file, stdin = params JSON +
+// env TOOL_*, run with the configured interpreter), http (native request + optional
+// proxy). Like the traffic/orchestration tools they need no seeding (they already live
+// in the tools table); they are injected via hostTools and filtered by binding.
 
-// ---------- カスタムツール CRUD ----------
+// ---------- custom tool CRUD ----------
 
 type customToolReq struct {
 	Key         string          `json:"key"`
@@ -40,7 +45,7 @@ type customToolReq struct {
 	Deferred    bool            `json:"deferred"`
 }
 
-var reToolKey = reAgentKey // agent key と同じ規則。英小文字で始め、英小文字、数字、アンダースコア
+var reToolKey = reAgentKey // same rule as agent keys: starts with a lowercase letter + lowercase letters/digits/underscores
 
 func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
@@ -54,19 +59,19 @@ func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Key = strings.TrimSpace(req.Key)
 	if !reToolKey.MatchString(req.Key) {
-		writeErr(w, 400, "key は英小文字で始め、英小文字/数字/アンダースコアだけを使ってください")
+		writeErr(w, 400, "key must start with a lowercase letter and contain only lowercase letters/digits/underscores")
 		return
 	}
 	if req.Kind != "command" && req.Kind != "script" && req.Kind != "http" && req.Kind != "shell" {
-		writeErr(w, 400, "kind は command / script / http / shell のいずれかにしてください")
+		writeErr(w, 400, "kind must be command / script / http / shell")
 		return
 	}
 	if req.Kind == "http" && !hasSchemaProps(req.Schema) {
-		writeErr(w, 400, "http ツールにはパラメータ JSON Schema が必要です(空欄にはできません)")
+		writeErr(w, 400, "http tools must provide a parameter JSON Schema (it must not be empty)")
 		return
 	}
 	if exist, _ := pg.GetTool(req.Key); exist != nil {
-		writeErr(w, 409, "この key はすでに存在します(組み込みまたはカスタムのツール)")
+		writeErr(w, 409, "key already exists (built-in or custom tool)")
 		return
 	}
 	if err := pg.CreateCustomTool(&db.Tool{
@@ -91,7 +96,7 @@ func (s *Server) pgUpdateCustomTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if existing == nil || existing.System {
-		writeErr(w, 400, "編集できるのはカスタムツールだけです")
+		writeErr(w, 400, "only custom tools can be edited")
 		return
 	}
 	var req customToolReq
@@ -100,11 +105,11 @@ func (s *Server) pgUpdateCustomTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Kind != "command" && req.Kind != "script" && req.Kind != "http" && req.Kind != "shell" {
-		writeErr(w, 400, "kind は command / script / http / shell のいずれかにしてください")
+		writeErr(w, 400, "kind must be command / script / http / shell")
 		return
 	}
 	if req.Kind == "http" && !hasSchemaProps(req.Schema) {
-		writeErr(w, 400, "http ツールにはパラメータ JSON Schema が必要です(空欄にはできません)")
+		writeErr(w, 400, "http tools must provide a parameter JSON Schema (it must not be empty)")
 		return
 	}
 	if err := pg.UpdateCustomTool(&db.Tool{
@@ -150,7 +155,7 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 	}
 	var req testToolReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "リクエストボディが無効です")
+		writeErr(w, 400, "invalid request body")
 		return
 	}
 	params := req.Params
@@ -169,16 +174,16 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 	case "http":
 		res, _ = s.runHTTPTool(ctx, req.Exec, params, tc)
 	case "shell":
-		writeErr(w, 400, "shell 種別のツールは bash 環境の宣言であり、実行内容はありません")
+		writeErr(w, 400, "shell-kind tools are bash environment declarations and have nothing to execute")
 		return
 	default:
-		writeErr(w, 400, "不明なツール種別: "+req.Kind)
+		writeErr(w, 400, "unknown tool kind: "+req.Kind)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"output": res.Flatten(), "is_error": res.IsError})
 }
 
-// ---------- Python インタプリタ（検出、保存、上書き） ----------
+// ---------- Python interpreter (detect + persist + override) ----------
 
 const settingPythonInterp = "python_interpreter"
 
@@ -209,11 +214,11 @@ func (s *Server) seedPythonInterpreter() {
 	}
 	if p := detectPython(); p != "" {
 		_ = s.m.pg.SetSetting(settingPythonInterp, p)
-		log.Printf("[custom-tool] Python インタプリタを自動検出しました: %s", p)
+		log.Printf("[custom-tool] auto-detected python interpreter: %s", p)
 	}
 }
 
-// ---------- exec の仕様 ----------
+// ---------- exec specs ----------
 
 type commandExec struct {
 	Command   string `json:"command"`
@@ -240,7 +245,7 @@ func timeoutOr(ms, def int) time.Duration {
 	return time.Duration(ms) * time.Millisecond
 }
 
-// ---------- 共通のツール組み立て ----------
+// ---------- generic tool construction ----------
 
 // customTools builds CoreTools for every user-defined (system=false) tool row.
 // shell-kind tools are environment hints only — they surface in the Bash tool
@@ -261,7 +266,7 @@ func (s *Server) customTools() ([]actool.CoreTool, error) {
 }
 
 // buildCustomTool turns one custom-tool row into a CoreTool. Empty schema → a thin
-// {args:string} (薄いラッパーのツール), so command/http templates can use {args}.
+// {args:string} (thin-shell tool), so command/http templates can use {args}.
 func (s *Server) buildCustomTool(t *db.Tool) actool.CoreTool {
 	schema := ensureSchema(t.Schema)
 	key, kind, execRaw := t.Key, t.Kind, t.Exec
@@ -281,7 +286,7 @@ func (s *Server) buildCustomTool(t *db.Tool) actool.CoreTool {
 		case "http":
 			return s.runHTTPTool(ctx, execRaw, params, tc)
 		default:
-			return actool.Errorf("不明なカスタムツール種別です: " + kind), nil
+			return actool.Errorf("unknown custom tool kind: " + kind), nil
 		}
 	}
 	return actool.Build(actool.Spec{
@@ -321,42 +326,43 @@ func ensureSchema(raw json.RawMessage) map[string]any {
 	return map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"args": map[string]any{"type": "string", "description": "コマンド/引数(自由なテキスト)"},
+			"args": map[string]any{"type": "string", "description": "command/arguments (free text)"},
 		},
 	}
 }
 
-// ---------- command: コマンドを描画し、Bash の下位の run を再利用 ----------
+// ---------- command: render the command → reuse Bash's underlying run ----------
 
 func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, params map[string]any, tc *actool.ToolContext) (actool.Result, error) {
 	var spec commandExec
 	_ = json.Unmarshal(execRaw, &spec)
 	if strings.TrimSpace(spec.Command) == "" {
-		return actool.Errorf("command が空です"), nil
+		return actool.Errorf("command is empty"), nil
 	}
 	cmd := renderTemplate(spec.Command, params, shellQuote)
-	// Bash も使っている下位の run を再利用する（Bash CoreTool.Call 経由）。安全の floor、タイムアウト、
-	// プロキシの環境変数、出力あふれを自動で引き継ぐ。ツールは Bash と並び、下位を共有する。モデルが Bash ツール経由で呼ぶ形にはしない。
-	bashIn, _ := json.Marshal(map[string]any{"command": cmd})
+	// Reuse the resource-capped underlying run that Bash uses: it inherits the safety
+	// floor / memory and timeout limits / proxy env / output overflow handling
+	// automatically. The tool sits alongside Bash and shares its internals; the model does
+	// not call it through the Bash tool.
+	payload := map[string]any{"command": cmd}
 	if spec.TimeoutMs > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeoutOr(spec.TimeoutMs, 120000))
-		defer cancel()
+		payload["timeout_ms"] = spec.TimeoutMs
 	}
-	return actool.NewBash().Call(ctx, bashIn, tc)
+	bashIn, _ := json.Marshal(payload)
+	return toolguard.NewBash().Call(ctx, bashIn, tc)
 }
 
-// ---------- script（Python のみ）: 一時ファイル、stdin の JSON、環境変数 ----------
+// ---------- script (Python only): temp file + stdin JSON + env ----------
 
 func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.RawMessage, params map[string]any, tc *actool.ToolContext) (actool.Result, error) {
 	var spec scriptExec
 	_ = json.Unmarshal(execRaw, &spec)
 	if strings.TrimSpace(spec.Code) == "" {
-		return actool.Errorf("script code が空です"), nil
+		return actool.Errorf("script code is empty"), nil
 	}
 	interp := s.pythonInterpreter()
 	if interp == "" {
-		return actool.Errorf("Python インタプリタが未設定で、検出もできませんでした（システム設定で指定してください）"), nil
+		return actool.Errorf("no python interpreter configured or detected (set one in the system settings)"), nil
 	}
 	workDir := s.m.dir
 	var sessionEnv []string
@@ -366,16 +372,20 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 		}
 		sessionEnv = tc.Env
 	}
-	body, err := execPython(ctx, interp, key, spec.Code, params, workDir, sessionEnv, timeoutOr(spec.TimeoutMs, 120000))
+	body, err := execPython(ctx, interp, key, spec.Code, params, workDir, sessionEnv, toolguard.FromEnv().ResolveTimeout(spec.TimeoutMs))
 	if err != nil {
-		return actool.Errorf(err.Error()), nil
+		out := actool.Capture(tc, body)
+		if out != "" {
+			out += "\n\n"
+		}
+		return actool.Errorf(out + maskSecrets(err.Error())), nil
 	}
 	return actool.Text(actool.Capture(tc, body)), nil
 }
 
 // execPython writes the code to a temp .py under workDir/.tools, runs it via interp
 // with the params JSON on stdin + scalar params mirrored to TOOL_<NAME> env, and
-// returns combined stdout+stderr (with a timeout/exit note). Standalone + testable.
+// returns combined stdout+stderr and any termination error.
 func execPython(ctx context.Context, interp, key, code string, params map[string]any, workDir string, sessionEnv []string, timeout time.Duration) (string, error) {
 	toolsDir := filepath.Join(workDir, ".tools")
 	if err := os.MkdirAll(toolsDir, 0o755); err != nil {
@@ -395,27 +405,34 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	c := exec.CommandContext(runCtx, interp, tmp)
+	c := exec.Command(interp, tmp)
 	c.Dir = workDir
-	c.Env = append(os.Environ(), sessionEnv...) // セッションのプロキシ環境変数
-	for k, v := range params {                  // スカラー引数を TOOL_<NAME> に写す
+	c.Env = append(os.Environ(), sessionEnv...) // session proxy env
+	for k, v := range params {                  // mirror scalar params to TOOL_<NAME>
 		if sv, ok := scalarStr(v); ok {
 			c.Env = append(c.Env, "TOOL_"+strings.ToUpper(k)+"="+sv)
 		}
 	}
 	pj, _ := json.Marshal(params)
-	c.Stdin = bytes.NewReader(pj) // パラメータ JSON は stdin に渡す
-	out, err := c.CombinedOutput()
-	body := string(out)
-	if runCtx.Err() == context.DeadlineExceeded {
-		body += "\n... [タイムアウトで終了] ..."
-	} else if err != nil {
-		body += "\n[exit: " + err.Error() + "]"
+	c.Stdin = bytes.NewReader(pj) // params JSON goes on stdin
+	res := toolguard.Run(runCtx, toolguard.FromEnv(), c)
+	body := res.Output
+	if res.OutputTruncated {
+		body += "\n\n[output truncated at capture limit]"
+	}
+	if res.MemoryKilled {
+		return body, errors.New(toolguard.FormatMemoryKilled(res.PeakMemoryBytes, res.MemoryLimitBytes, res.KilledByCgroup))
+	}
+	if res.TimedOut {
+		return body, fmt.Errorf("[command timed out (configured limit %s)]", timeout)
+	}
+	if res.Err != nil {
+		return body, fmt.Errorf("[exit: %w]", res.Err)
 	}
 	return body, nil
 }
 
-// ---------- http: 生のリクエストとプロキシ ----------
+// ---------- http: native request + proxy ----------
 
 func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, params map[string]any, tc *actool.ToolContext) (actool.Result, error) {
 	var spec httpExec
@@ -426,7 +443,7 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	}
 	rawURL := renderTemplate(spec.URL, params, identity)
 	if strings.TrimSpace(rawURL) == "" {
-		return actool.Errorf("http url が空です"), nil
+		return actool.Errorf("http url is empty"), nil
 	}
 	var bodyReader io.Reader
 	if spec.Body != "" {
@@ -436,8 +453,9 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	defer cancel()
 	req, err := http.NewRequestWithContext(runCtx, method, rawURL, bodyReader)
 	if err != nil {
-		return actool.Errorf(err.Error()), nil
+		return actool.Errorf(maskSecrets(err.Error())), nil
 	}
+	httpidentity.Apply(req)
 	for k, v := range spec.Headers {
 		req.Header.Set(k, renderTemplate(v, params, identity))
 	}
@@ -447,7 +465,10 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return actool.Errorf("リクエストに失敗しました: " + err.Error()), nil
+		if spec.UseRecordingProxy || strings.TrimSpace(spec.Proxy) == strings.TrimSpace(s.m.GlobalProxy()) {
+			s.handleProxyToolFailure(runCtx, err)
+		}
+		return actool.Errorf("request failed: " + maskSecrets(err.Error())), nil
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -462,9 +483,16 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 	proxyStr := strings.TrimSpace(spec.Proxy)
 	var caFile string
 	if spec.UseRecordingProxy {
-		if addr := s.m.ProxyAddr(); addr != "" {
-			proxyStr = "http://" + addr
-			caFile = s.m.ProxyCACert()
+		// ProxyAddr is already a complete URL while capture is enabled, and
+		// returns the configured global proxy URL when capture is off. Keep both
+		// forms intact (including socks5:// and credentials).
+		if s.m.TrafficEnabled() {
+			if addr := s.m.ProxyAddr(); addr != "" {
+				proxyStr = addr
+				caFile = s.m.ProxyCACert()
+			}
+		} else if global := strings.TrimSpace(s.m.GlobalProxy()); global != "" {
+			proxyStr = global
 		}
 	}
 	if proxyStr == "" {
@@ -474,6 +502,9 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 	if err != nil {
 		return nil
 	}
+	// Go 1.26+ supports http/https/socks5/socks5h in ProxyURL directly,
+	// including proxy userinfo. Keep one code path so existing HTTP tool
+	// behavior and proxy authentication remain unchanged.
 	tr := &http.Transport{Proxy: http.ProxyURL(pu)}
 	if caFile != "" {
 		if pem, err := os.ReadFile(caFile); err == nil {

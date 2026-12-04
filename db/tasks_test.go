@@ -8,6 +8,30 @@ import (
 	"time"
 )
 
+func TestJevProfileCannotBindTaskChain(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	id, err := d.SaveProfile(&LLMProfile{Name: fmt.Sprintf("jev-task-%d", time.Now().UnixNano()), Format: "jev", Model: "jev-latest", APIKey: "test-key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteProfile(id) })
+	if _, err := d.CreateTaskWithOptions("jev task", "must reject", TaskCreateOptions{LLMProfileIDs: []int64{id}}); !errors.Is(err, ErrJevProfileJudgeOnly) {
+		t.Fatalf("CreateTaskWithOptions Jev error=%v, want %v", err, ErrJevProfileJudgeOnly)
+	}
+	task, err := d.CreateTask("jev replace", "must reject", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	if err := d.ReplaceTaskLLMProfiles(task.ID, []int64{id}, id); !errors.Is(err, ErrJevProfileJudgeOnly) {
+		t.Fatalf("ReplaceTaskLLMProfiles Jev error=%v, want %v", err, ErrJevProfileJudgeOnly)
+	}
+}
+
 func TestTaskLifecycleAndDeleteCascade(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
@@ -15,7 +39,7 @@ func TestTaskLifecycleAndDeleteCascade(t *testing.T) {
 	}
 	defer d.Close()
 
-	tk, err := d.CreateTask("移行テスト", "目標X", nil, 0, 0)
+	tk, err := d.CreateTask("migration test", "goal X", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,11 +113,11 @@ func TestTaskDeleteCascadeAssets(t *testing.T) {
 	}
 	defer d.Close()
 
-	first, err := d.CreateTask("カスケード削除のテスト", "目標A", nil, 0, 0)
+	first, err := d.CreateTask("cascade delete test", "goal A", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := d.CreateTask("共有資産を残すテスト", "目標B", nil, 0, 0)
+	second, err := d.CreateTask("shared asset retention test", "goal B", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,7 +328,7 @@ func TestTaskRelationsAndLLMFailoverChain(t *testing.T) {
 	if _, err := d.MarkTaskLLMProfileQuotaExhausted(child.ID, profileIDs[1], "quota_exceeded"); err != nil {
 		t.Fatal(err)
 	}
-	last, err := d.MarkTaskLLMProfileQuotaExhausted(child.ID, profileIDs[2], "残高不足")
+	last, err := d.MarkTaskLLMProfileQuotaExhausted(child.ID, profileIDs[2], "余额不足")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -480,8 +504,8 @@ func TestTaskContextRejectsDuplicatesAndAllowsTerminalLLMEdits(t *testing.T) {
 		t.Fatal("duplicate source task ids should be rejected")
 	}
 
-	// 終態のタスクも LLM 設定連鎖を変えられる。タスク終了後も主 Agent の対話はこの連鎖を通る。
-	// 連鎖上のモデルが使えないときは、替えられなければならない。
+	// A terminal-state task can still change its LLM profile chain: after the task ends, main agent conversations keep going through this chain,
+	// and it must still be replaceable when a model on the chain is unavailable.
 	profileID, err := d.SaveProfile(&LLMProfile{
 		Name: fmt.Sprintf("terminal-chain-%d", time.Now().UnixNano()), Format: "openai",
 		Model: "terminal-model", APIKey: "test-key",
@@ -607,7 +631,7 @@ RETURNING id`, domainB, companyB).Scan(&companyAssetB); err != nil {
 			t.Errorf("company asset %d missing from task", assetID)
 			continue
 		}
-		if asset.TaskSource != taskCompanyAssetSource || asset.TaskSourceSummary != "タスク作成時に企業を関連付け："+companyName {
+		if asset.TaskSource != taskCompanyAssetSource || asset.TaskSourceSummary != "Company linked at task creation: "+companyName {
 			t.Errorf("asset %d provenance=%q/%q", assetID, asset.TaskSource, asset.TaskSourceSummary)
 		}
 	}

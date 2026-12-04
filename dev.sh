@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# 開発モード。バックエンド (:8787) とトラフィックプロキシ (:8788)、フロントの next dev (:5173) を同時に起動する。
-# フロントの /api はバックエンドへプロキシする。Ctrl-C でまとめて終了する。
+# Development mode: runs the backend (:8787) + traffic proxy (:8788) together with the frontend next dev (:5173).
+# The frontend proxies /api to the backend; Ctrl-C exits everything.
 #
-# 単一バイナリ（フロント埋め込み）は README の「単一バイナリ」を参照する。このスクリプトでは行わない。
+# For the single-binary (embedded frontend) approach, see the "single binary" section of the README; it does not use this script.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# 終了時に、このプロセスグループの子プロセス（バックエンドとフロント）をすべて止める。
+# On exit, terminate all child processes in this process group (backend + frontend).
 cleanup() { kill 0 2>/dev/null || true; }
 trap cleanup EXIT INT TERM
 
-# バックエンド（通常の go run。フロントは埋め込まない）。同時に動かす work agent の数は「システム設定」で決める。
+# Backend (plain go run, no embedded frontend); the number of concurrent work agents is configured in "System Settings".
 go run ./cmd/artex -addr :8787 -proxy 127.0.0.1:8788 &
 
-# フロントのホットリロード（Next の dev server。/api は :8787 へプロキシする）。
+# Frontend hot reload (Vite/Next dev server, /api proxied to :8787).
 ( cd web && npm run dev ) &
 
-echo "[dev] バックエンド :8787 / プロキシ :8788 / フロント http://localhost:5173  (Ctrl-C で終了)"
+echo "[dev] backend :8787 / proxy :8788 / frontend http://localhost:5173  (Ctrl-C to exit)"
 wait

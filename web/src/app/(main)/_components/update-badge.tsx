@@ -5,20 +5,24 @@ import * as React from "react";
 import Link from "next/link";
 
 import { ArrowUpCircleIcon } from "lucide-react";
+import { useTranslation } from "react-i18next";
 
 import { api } from "@/lib/api";
 
 /**
- * トップバーの「新しいバージョンがある」表示。ページ全体の読み込み時に1回調べ、更新があればバージョン番号の横に出す。
- * クリックするとシステム設定ページの「バージョンと更新」カードへ直行する。
+ * Top-bar "new version available" notice: checks once on full page load and shows
+ * up next to the version number when an update exists. Clicking it goes straight
+ * to the "Version & updates" card on the system settings page.
  *
- * バックエンドの GitHub 照会結果は 30 分キャッシュされる。だからここでマウントのたびに調べても安全である。
- * 未認証の GitHub API は 60 回/時/IP しかない。そのキャッシュが無いと、タブを複数開くだけで
- * 枠を使い切り、そのあと本当に更新したくても調べられなくなる。
+ * The backend caches GitHub queries for 30 minutes, so checking once per mount is safe
+ * — the unauthenticated GitHub API allows only 60 requests/hour/IP; without that cache,
+ * opening a few tabs would exhaust the quota and you couldn't check when you actually need to update.
  *
- * 照会の失敗はすべて黙る。トップバーはエラーを出す場所ではない。ユーザーが設定ページで「更新を確認」を押すと理由が見える。
+ * Query failures are always silent: the top bar isn't the place for errors; the user
+ * will see the reason after opening settings and clicking "Check for updates".
  */
 export function UpdateBadge() {
+  const { t } = useTranslation();
   const [latest, setLatest] = React.useState("");
 
   React.useEffect(() => {
@@ -26,11 +30,11 @@ export function UpdateBadge() {
     api
       .checkUpdate()
       .then((r) => {
-        // has_update はすでに「バージョン番号を比較できる」判定を含む。開発ビルドではこの表示は点かない。
+        // has_update already includes the "version numbers are comparable" check; dev builds never show this notice.
         if (alive && r.has_update && r.latest) setLatest(r.latest.replace(/^v(?=\d)/, ""));
       })
       .catch(() => {
-        // 黙る。圏外でも GitHub のレート制限でも、トップバーにエラーを出さない。
+        // Silent: neither offline nor GitHub rate limiting should surface an error in the top bar.
       });
     return () => {
       alive = false;
@@ -42,17 +46,19 @@ export function UpdateBadge() {
   return (
     <Link
       href="/system/settings"
-      title={`新しいバージョン ${latest} があります。クリックして更新へ進みます`}
+      title={t("update.hint", { version: latest })}
       className="inline-flex items-center gap-1.5 rounded-full bg-primary px-2.5 py-1 font-medium text-primary-foreground text-xs transition-opacity hover:opacity-90"
     >
-      {/* 呼吸する点。トップバーの要素は多く、文字だけだと見落としやすい。動きで一目で分かるようにする。 */}
+      {/* Breathing dot: the top bar is busy, so plain text gets overlooked; the animation makes it obvious at a glance. */}
       <span className="relative flex size-1.5">
         <span className="absolute inline-flex size-full animate-ping rounded-full bg-primary-foreground opacity-75" />
         <span className="relative inline-flex size-1.5 rounded-full bg-primary-foreground" />
       </span>
       <ArrowUpCircleIcon className="size-3.5" />
-      <span className="hidden sm:inline">新バージョン {latest}</span>
-      <span className="sm:hidden">新バージョン</span>
+      <span className="hidden sm:inline">
+        {t("update.available")} {latest}
+      </span>
+      <span className="sm:hidden">{t("update.available")}</span>
     </Link>
   );
 }

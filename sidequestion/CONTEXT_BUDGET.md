@@ -1,50 +1,60 @@
-# サイドの長い対話とコンテキスト予算
+# Side-question long conversations and context budget
 
-2026-09-11 の修正です。以前の実装はリクエスト JSON の文字数をそのまま token とみなし、主タスクの 32K 出力予約を継承していました。そのため HTML、JS、ツール結果が多いと、正常なサイド質問を早く拒否していました。
+Fixed on 2026-09-11. The original implementation treated the character count of the request JSON directly as tokens and inherited the main task's 32K output reservation, so side questions were rejected prematurely when there was a lot of HTML, JS, or tool output.
 
-## オープンソース実装の照合
+## Open-source implementation review
 
-- [Grok CLI のサイドコンテキスト](https://github.com/superagent-ai/grok-cli/blob/fb97af83f06dca873281d60168430f06c8de6324/src/agent/agent.ts#L739): 直近のユーザーとアシスタントのテキストから断片を取ります。文字予算は約 2000 で、1 件あたり最大 400 文字です。この経路では連続したサイド質問の履歴を保持しません。
-- [Grok CLI の独立リクエスト](https://github.com/superagent-ai/grok-cli/blob/fb97af83f06dca873281d60168430f06c8de6324/src/utils/side-question.ts): 独立したキャンセルシグナルです。モデルが対応するとき出力上限は 2048 tokens です。ツールは渡しません。
-- [Grok CLI の主セッション圧縮](https://github.com/superagent-ai/grok-cli/blob/fb97af83f06dca873281d60168430f06c8de6324/src/agent/compaction.ts): token を見積もり、直近の内容を残し、新しい内容を古い要約へ更新し、ターンをまたぐ切断を扱います。
-- [OpenCode のセッション圧縮](https://github.com/anomalyco/opencode/blob/b3f1a96c6dd7adeb28b36dd11add1998fc84d67b/packages/core/src/session/compaction.ts): リクエスト全体の見積もり、出力とバッファの予約、直近の内容とローリング要約、ツール無しの要約リクエストです。この実装の既定は、直近予算 8000、要約の出力上限 4096 tokens です。
-- [OpenCode のオーバーフロー回復](https://github.com/anomalyco/opencode/blob/b3f1a96c6dd7adeb28b36dd11add1998fc84d67b/packages/core/src/session/runner/llm.ts): アシスタント出力がまだ始まっていないときだけオーバーフロー回復を試し、回復後の呼び出しは同じ回復経路に入りません。
+- [Grok CLI side context](https://github.com/superagent-ai/grok-cli/blob/fb97af83f06dca873281d60168430f06c8de6324/src/agent/agent.ts#L739): extracts fragments from the most recent user and assistant text, with a character budget of about 2000 and at most 400 characters per item. It does not maintain a continuous side Q&A history on this path.
+- [Grok CLI standalone request](https://github.com/superagent-ai/grok-cli/blob/fb97af83f06dca873281d60168430f06c8de6324/src/utils/side-question.ts): independent cancellation signal; output capped at 2048 tokens when the model supports it; provides no tools.
+- [Grok CLI main-session compaction](https://github.com/superagent-ai/grok-cli/blob/fb97af83f06dca873281d60168430f06c8de6324/src/agent/compaction.ts): estimates tokens, keeps recent content, folds new content into an older summary, and handles cross-turn truncation.
+- [OpenCode session compaction](https://github.com/anomalyco/opencode/blob/b3f1a96c6dd7adeb28b36dd11add1998fc84d67b/packages/core/src/session/compaction.ts): full-request estimation, output/buffer reservation, recent content plus a rolling summary, and a tool-free summary request; that implementation defaults to a recent budget of 8000 and a summary output cap of 4096 tokens.
+- [OpenCode overflow recovery](https://github.com/anomalyco/opencode/blob/b3f1a96c6dd7adeb28b36dd11add1998fc84d67b/packages/core/src/session/runner/llm.ts): attempts overflow recovery only before assistant output has started, and the recovered call does not re-enter the same overflow-recovery path.
 
-ARTEX は、独立した出力予算、直近の内容とローリング要約、限られた回復を取り入れています。norma v0.3.6 の構造化メッセージとツールのペアは保ち、Grok のテキスト抜粋はそのまま使いません。OpenCode の主セッション圧縮イベントは、ARTEX の主 transcript には書きません。
+ARTEX borrows the independent output budget, recent content plus rolling summary, and limited recovery. It keeps norma v0.3.6's structured messages and tool pairing rather than copying Grok's text excerpting; it does not write OpenCode's main-session compaction events into the ARTEX main transcript.
 
-## リクエスト予算と実行
+## Request budget and execution
 
-- メッセージは norma の、内容ブロックごとの UTF-8 バイト見積もりと 4/3 の余裕を使います。システムプロンプト、ツール schema、メッセージの包みのオーバーヘッドも数えます。見積もりは、モデルの正確な token 数ではありません。
-- サイド出力は既定で最大 8192 tokens で、主設定にすでに置いた出力上限も超えません。サービス環境変数 `ARTEX_BTW_MAX_OUTPUT_TOKENS` で 256 から 32768 の上限を設定できます。製品の既定モデルや主タスクのパラメータは変えません。
-- 入力予算は、コンテキストウィンドウから出力上限と安全余裕を引いたものです。ウィンドウが未知のときは、プラットフォーム既定の 200K を使います。安全余裕はウィンドウの 5% で、最小 128、最大 8192 tokens です。
-- 成功した問答は、増える番号順に 1 バッチ最大 20 組を読みます。原文は最大 20 組を残し、その token 予算は入力予算の 1/4 まで、かつ 16K を超えません。
-- 超過した問答はローリング要約へ更新します。要約には履歴の出典とコンテキスト時刻を付けます。過去のアシスタント回答は新しいツール証拠と同じではありません。衝突したときは、最新の主スナップショットを優先します。
-- 主コンテキストがまだ長いときは、複製の中の古いメッセージだけを要約し、直近は最大 8K tokens を残します。切断点はツール呼び出しと結果を分けません。大きすぎる 1 組は、まとめて要約に入ります。
-- 要約の入力は、実際に残ったウィンドウに合わせて UTF-8 で安全に分割し、出力上限は 2048 tokens です。空の要約、切断、ツール呼び出し、要約予算の超過はキャッシュへ書きません。サイド質問 1 回の要約呼び出しは最大 12 回で、同じ 120 秒のタイムアウトに従います。上限に達すると明示的に失敗し、無限ループしません。
-- モデルが最初にコンテキスト超過を返し、まだテキストもツール呼び出しも出していないときは、さらに縮めて最大 1 回再試行します。見積もりサイズが下がらなければ、回復をすぐ止めます。ほかのモデルエラーと、部分的なストリーム出力は、この回復を起動しません。
-- 取得できた用量は、要約、失敗した試行、キャンセル時の用量を含め、同じサイド質問リクエストへ足します。Provider が用量を返さないときは 0 としか記録できず、見積もりを実際の用量に見せかけません。
+- Messages use norma's UTF-8 byte estimation per content block plus a 4/3 margin; system prompt, tool schemas, and message wrapping overhead are added on top. The estimate is not an exact model token count.
+- Side output defaults to at most 8192 tokens and does not exceed the output limit already set in the main configuration. The `ARTEX_BTW_MAX_OUTPUT_TOKENS` service environment variable can set a limit from 256 to 32768; it does not change the product default model or main-task parameters.
+- The input budget is the context window minus the output limit and a safety margin; unknown windows use the platform default of 200K. The safety margin is 5% of the window, at least 128 and at most 8192 tokens.
+- Successful Q&A pairs are loaded in batches of at most 20 by increasing sequence. At most 20 pairs are kept verbatim, with a token budget of at most 1/4 of the input budget and no more than 16K.
+- Q&A beyond that is folded into a rolling summary. The summary carries the history source and context time; historical assistant answers are not equivalent to new tool evidence, and the latest main snapshot takes precedence on conflict.
+- If the main context is still too long, only older messages in the copy are summarized, keeping at most the recent 8K tokens; the cut point never splits a tool call from its result. An oversized single pair goes into the summary whole.
+- Summary input is split into UTF-8-safe chunks according to the actual remaining window, with an initial output cap of 2048 tokens. On an empty summary, truncation, or an overlong summary, the same source material is retried automatically once: the output budget is raised to 8192 tokens and the body is required to stay within 600 tokens. Chunking reserves the output and prompt space the retry needs up front; a failed partial summary is never used as the next input. Tool calls and Provider errors fail directly, and no unqualified summary is written to the cache. A single side question allows at most 12 summary calls (retries included), subject to the same 120-second timeout; reaching the limit fails explicitly rather than looping indefinitely.
+- If the model first reports a context overflow and has not yet emitted text or a tool call, the context is shrunk further and retried at most once; if the estimated size does not decrease, recovery stops immediately. Other model errors and partial streaming output do not trigger this recovery.
+- All usage obtained—including summaries, failed attempts, and cancellation—accumulates into the same side request. When the Provider returns no usage, only zero can be recorded; estimates must not be disguised as actual usage.
 
-## 永続化と画面
+## Persistence and UI
 
-`side_question_sessions.memory` は、古い問答の要約、覆った ordinal、スナップショット識別でキャッシュした主コンテキスト要約を保存します。`side_question_requests.context_info` は、準備段階、実際に再生した組数、要約の使用、予算の見積もりを保存します。
+`side_question_sessions.memory` stores the old-Q&A summary, the ordinals it covers, and the main-context summary cached by snapshot identity. `side_question_requests.context_info` stores the preparation phase, the actual number of replayed pairs, summary usage, and budget estimates.
 
-要約を保存するのは、元リクエストがまだ動いていて、クリアバージョンが一致するときだけです。クリアはキャッシュも消します。遅れて来た書き込みが、すでに消したデータを戻すことはありません。新しいスナップショットは、古いスナップショットの要約を再利用しません。要約フィールドは v3 のタスクアーカイブに入ります。古い v3 にフィールドが無いときは空オブジェクトで補い、v1 と v2 は互換のままです。
+Summaries are saved only while the original request is still running and the clear version matches; Clear also purges the cache, and late writes cannot restore cleared data. A new snapshot does not reuse an old snapshot's summary. Summary fields are saved with v3 task archives; when restoring an old v3 that lacks the fields, an empty object is filled in, and v1/v2 remain compatible.
 
-POST は先に受け付けてリクエストを返します。準備と圧縮はバックグラウンドで行い、入場ロックもデータベーストランザクションも持ちません。SSE と履歴は、準備、問答の整理、複製の圧縮、回答の段階を表示します。圧縮の失敗は、そのサイド質問リクエストの失敗終態として保存します。フロントエンドはエラーを残し、今回失敗した質問の下書きを戻します。フローティング通知で入力欄を隠しません。履歴のポーリングは、送信エラーを消しません。
+POST admits and returns the request first; preparation and compaction run in the background without holding the admission lock or a database transaction. SSE/history show the preparing, organizing Q&A, compacting copy, and answering phases; a compaction failure is saved as the failure terminal state of that side request. The frontend retains the error and restores the draft of the failed question instead of covering the input box with a floating notification; history polling no longer clears submission errors.
 
-## 検証の記録
+## 2026-11-11 summary failure investigation
 
-- 19、20、21、50 組の再生、20 組をまたぐ古い結論の保持、要約キャッシュの再起動後の再利用は、自動テストが通りました。
-- 長い中国語の回答とコードのコンテキスト、分割リクエストの予算、ツールのペア、スナップショット不変、新しいスナップショットでのキャッシュ無効化は、自動テストが通りました。
-- 要約の失敗、キャンセル、切断、過長、ツール戻り、クリアの競合、呼び出し上限、オーバーフロー回復が 1 回だけであること、部分ストリームは再試行しないことは、自動テストが通りました。
-- 独立した PostgreSQL でのページング、再起動、v1、v2、v3 のアーカイブ、要約キャッシュと予算メタデータのアーカイブ復元、古い v3 に新しいフィールドが無いこと、20 個の親セッションが 4 つの同時枠を共有することは、通りました。
-- Go の候補サービスビルド、フロントエンドの TypeScript チェック、変更したコンポーネントの Biome チェック、独立ディレクトリでの Next.js 本番ビルドは、通りました。
-- 組み込みブラウザは独立した UI フィクスチャを使い、1280×720 と 390×844 で、整理段階、要約範囲の表示、失敗後の下書き復元、フローティングのエラー通知が無いこと、横オーバーフローが無いこと、コンソールにエラーが無いことを確認しました。一時フィクスチャは外しました。
-- このマシンにある Worker スナップショットの読み取り専用再生では、新しい予算チェックが通りました。たとえば Worker #3 の 293085 文字のスナップショットは、ローカルの文字数カウントで誤って拒否されなくなりました。この項目に外部モデル呼び出しはありません。
-- 今回、非公開の Worker スナップショットを Grok へ送る実対話テストは、自動承認の審査で拒否され、実行していません。通過項目には入れていません。
-- 2026-09-11 00:37 に、ユーザーの依頼どおりこのマシンのバックエンドを再起動し、元のデータベース、データディレクトリ、ログイン設定をそのまま使いました。実行ファイルと候補バイナリの SHA-256 は一致しました。バックエンドと、フロントエンドプロキシの `/api/health` は、どちらも正常を返しました。
+The original "side-question summary was not fully generated; please retry" error merged three different causes: an empty body, `max_tokens` / `length` truncation, and tool calls. A failure in any summary chunk blocked the actual answer. A first question that meets an overlong main snapshot also triggers summarization, not only a side history of more than 20 pairs. With a fixed 2048 tokens and no summary recovery, a manual retry by the user could follow the same failing path again.
 
-検証コマンド（独立したテスト用データベースだけを使う）:
+`Thinking=disabled` is a request intent and cannot guarantee that every compatible endpoint stops reasoning. For example, the Chat Completions adapter in the current norma v0.4.3 still passes through the profile's `reasoning_effort`; reasoning can consume the output budget. The larger recovery budget exists to absorb this case, and the summary body must still satisfy the original 2200-token estimate limit. The final error now distinguishes output truncation (with the budget and stop reason), no body, tool calls, and an overlong summary.
+
+The above is the failure mechanism confirmed by the code path and by simulated-Provider regression tests. The local test database has no side requests or matching model-call records, so it cannot be used to determine which category a user's actual case belongs to, nor to quantify how often it happens.
+
+Validation for this change: `go test -race ./sidequestion -count=1` and the backend build pass; new cases cover recovery from an empty body, thinking only, both truncation reasons, and an overlong summary, as well as UTF-8 multi-chunk input, 32K/200K windows, cancellation, the shared call limit, usage on failure, and cache integrity. The side-question and archive-related db/server/agent tests were run against an isolated PostgreSQL: 33 tests and subtests passed, none skipped. `TestSideTaskArchiveVersions` (with three subtests) and `TestSideTaskContextModelUnavailableIsDistinct` failed; rerunning with a Go overlay that uses the summary code and tests from the starting commit `5860bf8` produced the same failures and pass count, so they are a pre-existing baseline problem. No real model was called and no service was deployed in this change.
+
+## Validation record
+
+- 19/20/21/50-pair replay, retention of old conclusions across 20 pairs, and summary cache reuse after restart: automated pass.
+- Very long Chinese answers and code context, chunked request budget, tool pairing, unchanged snapshot, and cache invalidation on a new snapshot: automated pass.
+- Summary failure/cancellation/truncation/oversize/tool return, clear races, call limit, only one overflow recovery, and no retry on partial streams: automated pass.
+- Independent PostgreSQL: paging, restart, v1/v2/v3 archives, summary-cache and budget-metadata archive/restore, old v3 missing new fields, and 20 parent sessions sharing four concurrency slots: pass.
+- Go candidate service build, frontend TypeScript check, Biome check on modified components, and a Next.js production build in a separate directory: pass.
+- The built-in browser used an independent UI fixture at 1280×720 and 390×844 to verify the organizing phase, summary-scope hints, draft recovery after failure, no floating error notification, no horizontal overflow, and no console errors. The temporary fixture has been removed.
+- Read-only replay of existing local Worker snapshots passed the new budget check; for example, Worker #3's 293085-character snapshot is no longer misjudged and rejected by local character counting. This item made no external model calls.
+- The real-conversation test that would have sent a private Worker snapshot to Grok in this change was denied by automated approval review and was not executed; it is not counted as a pass.
+- At 00:37 on 2026-09-11 the local backend was restarted at the user's request, reusing the original database, data directory, and login configuration. The running file matched the candidate binary's SHA-256; `/api/health` returned normally for both the backend and the frontend proxy.
+
+Validation commands (independent test databases only):
 
 ```sh
 go test -race ./sidequestion ./db ./server -run 'TestSide|TestCheckpoint|TestSnapshot|TestBuildRequest|TestService|TestMainSide|TestTaskArchive' -count=1
@@ -53,4 +63,4 @@ npx tsc --noEmit
 npm run build -- --webpack
 ```
 
-フロントエンドの本番ビルドは独立した複製を使い、現在プレビューしている `.next` を上書きしません。候補サービスは `/private/tmp/artex-btw-budget-candidate` にあり、`/private/tmp/artex-btw-preview/artex` へコピーして起動しました。元バイナリのバックアップは同じディレクトリの `artex.before-context-budget` です。
+The frontend production build used a separate copy to avoid overwriting the current preview's `.next`. The candidate service was at `/private/tmp/artex-btw-budget-candidate`, copied to `/private/tmp/artex-btw-preview/artex` and started; the original binary was backed up as `artex.before-context-budget` in the same directory.

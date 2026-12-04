@@ -8,7 +8,7 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-const findingIDGuidance = "\n\n**脆弱性番号の取り決め**：finding_id は独立した脆弱性記録の ID です。finding_node_id は探索ノードの ID です。list_findings / list_task_findings / node_detail / get_task_node_detail の id は探索ノード ID のままなので、同じ戻り値の finding_id から独立した番号を読んでください。get_finding_traffic / bind_finding_traffic は独立した finding_id を使います。古い update_finding_report の finding_id パラメータには、引き続き finding_node_id を渡します。report_finding の先頭行の数字を証拠ツールに使わないでください。番号のエラーが出ても、ほかの数字を推測しないでください。"
+const findingIDGuidance = "\n\n**Finding ID conventions**: finding_id is the standalone finding record ID; finding_node_id is the exploration node ID. The id in list_findings / list_task_findings / node_detail / get_task_node_detail remains the exploration node ID; read the standalone number from the finding_id in the same result. get_finding_traffic / bind_finding_traffic use the standalone finding_id. The finding_id parameter of the legacy update_finding_report still takes finding_node_id. Do not use the number on the first line of report_finding for the evidence tools, and do not guess other numbers after hitting an ID error."
 
 // The server supplies the persisted setting. A missing setting/host is off.
 // Consulted at assembly and again on writes so an already-running session
@@ -53,9 +53,9 @@ func findingWorkflowTools(agentKey string, tools []actool.CoreTool) ([]actool.Co
 		note := ""
 		switch tool.Name() {
 		case "report_finding":
-			note = "\n既定では、レポート Agent がレポートを書く前にトラフィックを照合して関連付けます。報告者は evidence に、検証コマンド、重要な出力、すでにある実際のトラフィック ID とその用途を残し、レポート Agent が実行記録と照合できるようにしてください。関連付けのためだけに追加でパケットを調べる必要はありません。明示的な即時関連付けも互換です。traffic_refs または evidence_hint_id で、確認済みの参照を渡せます。後者はこのタスクの指定 hint の構造化参照を読みます。いずれかが無効なら、今回の報告はすべて失敗します。TCP やパケットがない場合、これらの任意パラメータは不要です。戻り値の finding_id と finding_node_id は、それぞれ独立した記録と探索ノードを表します。"
+			note = "\nBy default the report Agent checks and binds traffic before writing the report. The reporter keeps the verification commands, the key output, and any real traffic IDs it already has together with their purpose in evidence, so that the report Agent can verify them against the execution record; there is no need to look up extra captures just for binding. Explicit immediate binding remains supported: traffic_refs or evidence_hint_id can submit verified references, the latter reading the structured references of the specified hint of this task; if either is invalid, the whole report call fails. TCP / no-capture cases do not need these optional parameters. The returned finding_id and finding_node_id denote the standalone record and the exploration node respectively."
 		case "add_hint", "add_task_hint":
-			note = "\n確認済みの脆弱性を引き渡すときは、対応するヒントの traffic_refs に、確認済みトラフィックの ID、用途、説明、順序を残してください（1 件ならトップレベル、まとめて渡すなら対応する hints 要素）。text には、それが証明する具体的な脆弱性を書いてください。呼び出し側は、文章だけを引き渡して、すでにあるトラフィック参照を捨ててはいけません。未確認の候補は証拠として渡せません。"
+			note = "\nWhen handing over a confirmed vulnerability, keep the ID, purpose, note and order of the verified traffic in the traffic_refs of the corresponding hint (at the top level for a single hint, in the matching hints element for a batch), and state in text the specific vulnerability it proves. The caller must not hand over text only and discard existing traffic references. Unverified candidates must not be passed on as evidence."
 		case "get_finding_traffic", "bind_finding_traffic", "list_findings", "list_task_findings", "node_detail", "get_task_node_detail", "update_finding_report":
 			note = findingIDGuidance
 		}
@@ -65,19 +65,19 @@ func findingWorkflowTools(agentKey string, tools []actool.CoreTool) ([]actool.Co
 	}
 	guidance := ""
 	if has["report_finding"] || has["add_task_hint"] || has["add_hint"] {
-		guidance = "\n\n**トラフィック証拠の引き渡し（任意）**：自動の関連付けは、既定ではレポート Agent が、脆弱性を保存したあと、レポートを書く前に行います。報告者は evidence に、検証コマンド、重要な出力、すでにある実際のトラフィック ID とその用途を残し、タスクでは intent_id を付けて、レポート Agent がたどれるようにしてください。関連付けのためだけに追加でパケットを調べる必要はありません。Auto / Planner が代わりに報告するときは、実行者がすでに持っている参照を捨てないでください。add_hint / add_task_hint は traffic_refs で引き渡せます。明示的な即時関連付けも、report_finding の traffic_refs / evidence_hint_id と互換です。TCP、またはパケットがないときは、通常どおり登録してください。ID を推測せず、パケットを補うためだけに探索を繰り返さないでください。"
+		guidance = "\n\n**Traffic evidence handover (optional)**: by default, automatic binding is done by the report Agent after the finding is stored and before the report is written. The reporter should keep the verification commands, the key output, and any real traffic IDs it already has together with their purpose in evidence, and include intent_id within a task, so that the report Agent can trace it back; there is no need to look up extra captures just for binding. When Auto / the Planner reports on someone's behalf, do not discard the references the executor already has. add_hint / add_task_hint can hand over via traffic_refs; explicit immediate binding remains compatible with report_finding's traffic_refs / evidence_hint_id. For TCP or no-capture cases record the finding normally; do not guess IDs, and do not repeat probes merely to obtain a capture."
 		if has["add_task_hint"] && !has["add_hint"] {
-			guidance += "\nプラットフォームの対話にタスクのコンテキストがないときは、report_finding を直接呼ばないでください。add_task_hint で、対応する既存タスクへ引き渡し、タスク Agent に登録させ、list_task_findings で結果を照合してください。"
+			guidance += "\nWhen a platform conversation has no task context, do not call report_finding directly; hand over to the existing corresponding task via add_task_hint, let the task's Agent record it, and check the result with list_task_findings."
 		}
 		if has["prove_goal"] || has["goal_met"] {
-			guidance += "\n目標の完了を判定する前に、今回すでにある証拠の報告と引き渡しを終えてください。証拠の引き渡しが終わっていないのに、文章上の脆弱性が登録されたことだけを理由に、タスクを終えたり Worker を取り消したりしないでください。パケットがない場合は、待ったり、無理にパケットを取ったりする必要はありません。"
+			guidance += "\nBefore judging a goal complete, first finish reporting/handing over the evidence already in hand. Do not end the task or cancel the Worker merely because the textual finding has been recorded while the evidence handover is still incomplete; a no-capture case does not require waiting or forcing a capture."
 		}
 	}
 	if has["update_finding_report"] && has["bind_finding_traffic"] && has["get_finding_traffic"] {
-		guidance += "\n\n**レポート前のトラフィック自動関連付け（有効）**：今回起きた脆弱性について、トラフィックを照合して関連付けてからレポートを書いてください。まず report_finding の戻り JSON、または get_task_node_detail / list_task_findings から、明確な finding_id と finding_node_id を取ってください。脆弱性の詳細、対応するインテントの実行記録、すでにある証拠の一覧を読み、報告者が引き渡した実際の ID を優先してください。今回の検証が HTTP で、トラフィックツールが使えるなら、traffic_search で候補を絞り、traffic_get で 1 件ずつ、リクエスト/レスポンスがその脆弱性を本当に支えるか確認してください。ドメインと時刻は絞り込みにだけ使い、帰属の証明にはなりません。確認した証拠を再現順に bind_finding_traffic(finding_id, traffic_refs) で関連付け、baseline / proof / verification / supporting を選び、用途を書いてください。操作できるのは今回の脆弱性だけです。脆弱性を作り直したり、目標を再探索したりしないでください。関連付けに成功したら、get_finding_traffic を再度呼んで最新の version を取り、必要な本文を読み、実際に読んだ version を evidence_version として update_finding_report に渡してください（その finding_id パラメータは、引き続き finding_node_id です）。すでにある関連付けを繰り返して追加する必要はありません。TCP、未採取、ツールが使えない、正確に一致するものがない、というときは自動関連付けを飛ばし、文章やコマンドの証拠に基づいて通常どおりレポートを書き、理由を書いてください。トラフィックを揃えるために推測しないでください。関連付けに失敗したら成功したと述べないでください。すでにある証拠は残し、レポートに未関連の理由を書いてください。"
+		guidance += "\n\n**Automatic traffic association before reporting (enabled)**: you are responsible for checking and binding traffic for the finding that triggered this run, and then writing the report. First obtain the explicit finding_id and finding_node_id from the JSON returned by report_finding or from get_task_node_detail / list_task_findings. Read the finding details, the execution record of the corresponding intent and the existing evidence list, preferring the real IDs handed over by the reporter. If this verification was over HTTP and the traffic tools are available, filter candidates with traffic_search, then verify one by one with traffic_get that the request/response really supports this vulnerability; domain and time are only for filtering and do not prove ownership. Associate the confirmed evidence in reproduction order with bind_finding_traffic(finding_id, traffic_refs), choosing baseline / proof / verification / supporting and stating the purpose. Operate only on this finding; do not create the finding again or re-probe the target. After binding succeeds, call get_finding_traffic again to get the latest version, read the bodies you need, and then pass the version you actually read as evidence_version to update_finding_report (whose finding_id parameter still takes finding_node_id). Existing bindings need not be appended again. For TCP, when nothing was captured, when the tools are unavailable or when there is no exact match, skip automatic binding, write the report normally from the textual/command evidence and explain why; do not guess in order to fill in traffic. Do not claim success when binding fails; keep the existing evidence and explain in the report why nothing was bound."
 	}
 	if guidance != "" || has["get_finding_traffic"] || has["update_finding_report"] {
-		guidance += findingIDGuidance
+		guidance += "\n\n**Traffic ID convention**: the traffic ID shown/copied on the traffic page is the id returned by traffic_search, and is also the raw string used by traffic_get(id) and traffic_refs[].traffic_id. It is not a list row number and does not change with pagination, sorting or filtering. When the user hands over a full ID, prefer reading and verifying it directly with traffic_get; do not rewrite, truncate or guess the ID. When a report cites traffic evidence, keep the corresponding full ID so that it can be looked up from the traffic page." + findingIDGuidance
 	}
 	return out, guidance
 }
@@ -104,7 +104,7 @@ func stripTrafficParameters(schema map[string]any) {
 
 // HintTrafficSchema is shared by the task-local and cross-task hint tools.
 func HintTrafficSchema() map[string]any {
-	return map[string]any{"type": "array", "description": "任意：確認済みで、このヒント内の具体的な脆弱性に対応するトラフィックの参照（順序を保持）。引き継いだ後、report_finding に evidence_hint_id を渡すと、これらの参照を付けられます。", "items": obj(map[string]any{"traffic_id": str("実際のトラフィック ID"), "role": str("baseline / proof / verification / supporting"), "note": str("このトラフィックが裏付ける結論")}, "traffic_id")}
+	return map[string]any{"type": "array", "description": "Optional: verified traffic references that correspond to the specific vulnerability in this hint, in order; after the handover, report_finding can pass evidence_hint_id to carry these references.", "items": obj(map[string]any{"traffic_id": str("real traffic ID"), "role": str("baseline / proof / verification / supporting"), "note": str("what conclusion this traffic supports")}, "traffic_id")}
 }
 
 func (t *ToolSet) findingRefsFromHint(hintID int64, explicit []db.TrafficRef) ([]db.TrafficRef, error) {
@@ -116,7 +116,7 @@ func (t *ToolSet) findingRefsFromHint(hintID int64, explicit []db.TrafficRef) ([
 		return nil, err
 	}
 	if n == nil || n.Kind != db.KindHint {
-		return nil, fmt.Errorf("evidence_hint_id=%d はこのタスクのヒントノードである必要があります（継承したヒントは関連付けに直接使えません）", hintID)
+		return nil, fmt.Errorf("evidence_hint_id=%d must be a hint node of this task (inherited hints cannot be used directly for binding)", hintID)
 	}
 	var payload struct {
 		Refs []db.TrafficRef `json:"traffic_refs"`

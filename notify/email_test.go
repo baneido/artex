@@ -10,24 +10,27 @@ import (
 	"testing"
 )
 
-// このファイルは、メールチャネルのプロトコルレベルのテストを補います。これより前は email.Send のカバレッジが 0 でした。
-// SMTP の経路全体を通る用例がなく、6 つのチャネルの中でプロトコル面が最も広く、
-// 最も誤りやすいものでした（ハンドシェイク、認証、エンベロープ、DATA の各段階で、失敗の意味が違います）。
+// This file fills in protocol-level tests for the email channel. Before it the
+// coverage of email.Send was 0 -- not a single case exercised the whole SMTP path,
+// even though it is exactly the one among the six channels with the largest protocol
+// surface and the easiest to get wrong (the handshake, authentication, envelope and
+// DATA stages each have their own failure semantics).
 //
-// ここでは自前の最小 SMTP サーバーで駆動します。net/smtp を mock で置き換えません。
-// メールチャネルの危険のほとんどは、「本物の SMTP サーバーと対話する」この段階にあります。
-// この段階を mock にすると、測っていないのと同じです。
+// It is driven by a self-built minimal SMTP server instead of mocking out net/smtp:
+// the vast majority of the email channel's risk lies in the step of "talking to a
+// real SMTP server", and mocking that step away amounts to not testing it.
 
-// fakeSMTP は、ちょうど足りる SMTP サーバーです。greet/EHLO/AUTH/MAIL/RCPT/DATA/QUIT を完了し、
-// 用例の指定どおり、特定の段階で指定の応答コードを返します。
+// fakeSMTP is a just-good-enough SMTP server: it can complete
+// greet/EHLO/AUTH/MAIL/RCPT/DATA/QUIT and return a specified reply code at a
+// particular stage as a test case requires.
 type fakeSMTP struct {
 	ln net.Listener
 
-	// rcptReply は RCPT TO の応答です。既定は 250 です。
+	// rcptReply is the reply to RCPT TO; defaults to 250.
 	rcptReply string
-	// mailReply は MAIL FROM の応答です。既定は 250 です。
+	// mailReply is the reply to MAIL FROM; defaults to 250.
 	mailReply string
-	// advertiseAuth が true のとき、EHLO で AUTH PLAIN を宣言します。
+	// advertiseAuth, when true, advertises AUTH PLAIN support in EHLO.
 	advertiseAuth bool
 
 	mu       sync.Mutex
@@ -51,7 +54,7 @@ func (f *fakeSMTP) hostPort(t *testing.T) (string, int) {
 	t.Helper()
 	addr, ok := f.ln.Addr().(*net.TCPAddr)
 	if !ok {
-		t.Fatal("TCP の待受アドレスではありません")
+		t.Fatal("listener address is not TCP")
 	}
 	return "127.0.0.1", addr.Port
 }
@@ -97,14 +100,16 @@ func (f *fakeSMTP) serve() {
 		f.record(line)
 		switch {
 		case strings.HasPrefix(line, "EHLO"), strings.HasPrefix(line, "HELO"):
-			// STARTTLS は宣言しません。コードは平文の分岐へ進みます（テストの対象はエンベロープの論理で、TLS ではありません）。
+			// STARTTLS is not advertised: make the code take the plaintext branch
+			// (the test targets the envelope logic, not TLS).
 			w("250-fake.local")
 			if f.advertiseAuth {
 				w("250-AUTH PLAIN")
 			}
 			w("250 8BITMIME")
 		case strings.HasPrefix(line, "AUTH"):
-			// 処理は簡略です。PLAIN の最初の応答は複数行にまたがることがあり、そのまま受け入れます。
+			// Simplified handling: the initial response of PLAIN may span multiple
+			// lines; just accept it.
 			w("235 2.7.0 Authentication successful")
 		case strings.HasPrefix(line, "MAIL FROM"):
 			w(f.mailReply)
@@ -157,45 +162,47 @@ func TestEmailSendDeliversFullMessage(t *testing.T) {
 	cfg := emailCfg(t, f, map[string]any{"username": "artex", "password": "pw"})
 
 	if _, err := (emailChannel{}).Send(context.Background(), cfg, singleMsg()); err != nil {
-		t.Fatalf("配信に失敗しました: %v", err)
+		t.Fatalf("delivery failed: %v", err)
 	}
-	// エンベロープの段階まで進む必要があります。送信元、宛先 2 つ、DATA です。
+	// The envelope stage must be reached: the sender, both recipients, DATA.
 	for _, want := range []string{"MAIL FROM:<artex@example.com>", "RCPT TO:<a@example.com>", "RCPT TO:<b@example.com>", "DATA", "AUTH", "QUIT"} {
 		if !f.sawCommand(want) {
-			t.Errorf("SMTP セッションに %q がありません。実際のコマンド: %v", want, f.commands)
+			t.Errorf("SMTP session is missing %q, actual commands: %v", want, f.commands)
 		}
 	}
-	// 本文は base64 の HTML で、実際の脆弱性の内容を含みます（エンコード後も見分けられます）。
+	// The body is base64 HTML and must carry the real finding content (still
+	// recognizable after encoding).
 	body := f.body()
 	if body == "" {
-		t.Fatal("DATA の段階で本文を受け取っていません")
+		t.Fatal("no body was received in the DATA stage")
 	}
 	if !strings.Contains(body, "Content-Type: text/html") {
-		t.Errorf("Content-Type ヘッダーがありません:\n%s", body)
+		t.Errorf("missing Content-Type header:\n%s", body)
 	}
 	if !strings.Contains(body, "base64") {
-		t.Errorf("本文が base64 になっていません（長い HTML 行は SMTP の 1000 バイト行制限を壊します）:\n%s", body)
+		t.Errorf("body is not base64-encoded (long HTML lines would break SMTP's 1000-byte line length limit):\n%s", body)
 	}
-	// 複数の宛先は、すべて To ヘッダーに出ます。
+	// All of the recipients must appear in the To header.
 	if !strings.Contains(body, "a@example.com, b@example.com") {
-		t.Errorf("To ヘッダーに宛先が揃っていません:\n%s", body)
+		t.Errorf("To header does not contain all recipients:\n%s", body)
 	}
 }
 
 func TestEmailSendWithoutAuth(t *testing.T) {
-	// アカウントが無いときは AUTH を送ってはいけません。中継によっては、そのために受け取りを拒みます。
+	// AUTH should not be sent when no account is configured -- some relays reject
+	// the message because of it.
 	f := newFakeSMTP(t)
 	cfg := emailCfg(t, f, nil)
 	if _, err := (emailChannel{}).Send(context.Background(), cfg, singleMsg()); err != nil {
-		t.Fatalf("配信に失敗しました: %v", err)
+		t.Fatalf("delivery failed: %v", err)
 	}
 	if f.sawCommand("AUTH") {
-		t.Errorf("アカウントが無いのに AUTH を送りました: %v", f.commands)
+		t.Errorf("AUTH was sent although no account is configured: %v", f.commands)
 	}
 }
 
-// TestEmailSendClassifiesSMTPReplies は、今回の監査修正を直接検証します。
-// 5xx は永久失敗、4xx（グレーリスト）は再試行可能です。
+// TestEmailSendClassifiesSMTPReplies is the direct verification of this audit fix:
+// 5xx is classified as a permanent failure and 4xx (greylisting) as retryable.
 func TestEmailSendClassifiesSMTPReplies(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -203,11 +210,11 @@ func TestEmailSendClassifiesSMTPReplies(t *testing.T) {
 		mailReply string
 		permanent bool
 	}{
-		{"宛先が 550 で永久に拒否される", "550 5.1.1 User unknown", "250 OK", true},
-		{"宛先が 450 のグレーリストに当たる", "450 4.7.1 Greylisting in action", "250 OK", false},
-		{"宛先が 452 でメールボックス満杯", "452 4.2.2 Mailbox full", "250 OK", false},
-		{"送信元が 553 で永久に拒否される", "250 OK", "553 5.1.3 Bad address", true},
-		{"送信元が 451 の一時エラー", "250 OK", "451 4.3.0 Temporary failure", false},
+		{"recipient permanently rejected with 550", "550 5.1.1 User unknown", "250 OK", true},
+		{"recipient hits 450 greylisting", "450 4.7.1 Greylisting in action", "250 OK", false},
+		{"recipient hits 452 mailbox full", "452 4.2.2 Mailbox full", "250 OK", false},
+		{"sender permanently rejected with 553", "250 OK", "553 5.1.3 Bad address", true},
+		{"sender hits 451 temporary error", "250 OK", "451 4.3.0 Temporary failure", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -216,28 +223,31 @@ func TestEmailSendClassifiesSMTPReplies(t *testing.T) {
 			f.mailReply = tc.mailReply
 			_, err := (emailChannel{}).Send(context.Background(), emailCfg(t, f, nil), singleMsg())
 			if err == nil {
-				t.Fatal("エラーになる必要があります")
+				t.Fatal("an error should be returned")
 			}
 			if got := IsPermanent(err); got != tc.permanent {
-				t.Fatalf("permanent の判定が違います。期待は %v、実際は %v です (%v)", tc.permanent, got, err)
+				t.Fatalf("permanent classification is wrong: expected %v, got %v (%v)", tc.permanent, got, err)
 			}
-			// サーバーの原文は残します。残さないと、ユーザーはサーバー管理者に聞くべきか、アドレスを直すべきかが分かりません。
+			// The server's original text must be kept, otherwise the user cannot
+			// tell whether to contact the server administrator or change the
+			// address.
 			if !strings.Contains(err.Error(), strings.Fields(tc.rcptReply)[0]) && !strings.Contains(err.Error(), strings.Fields(tc.mailReply)[0]) {
-				t.Errorf("エラーにサーバーの応答コードを残す必要があります: %v", err)
+				t.Errorf("the error should keep the server's reply code: %v", err)
 			}
 		})
 	}
 }
 
 func TestEmailSendRefusesPlaintextCredentials(t *testing.T) {
-	// net/smtp の PlainAuth は、暗号化されていない接続では認証情報を送りません（対象が localhost のときを除きます）。
-	// これは正しい安全の挙動で、迂回してはいけません。同時に、ユーザーが直せるエラーを出します。
-	// ここでは localhost ではないホスト名で、それを起こします。
+	// net/smtp's PlainAuth refuses to send credentials over an unencrypted
+	// connection (unless the target is localhost). This is the **correct** security
+	// behavior and must not be bypassed; but the error given must be able to guide
+	// the user to fix it. A non-localhost hostname is used here to trigger it.
 	f := newFakeSMTP(t)
 	f.advertiseAuth = true
 	_, port := f.hostPort(t)
 	cfg := map[string]any{
-		"host":     "smtp.example.com", // localhost ではない
+		"host":     "smtp.example.com", // not localhost
 		"port":     float64(port),
 		"from":     "a@example.com",
 		"to":       []any{"b@example.com"},
@@ -246,91 +256,100 @@ func TestEmailSendRefusesPlaintextCredentials(t *testing.T) {
 	}
 	_, err := (emailChannel{}).Send(context.Background(), cfg, singleMsg())
 	if err == nil {
-		t.Skip("このマシンの DNS がローカルサーバーに解決しました。スキップします（ほかの用例には影響しません）")
+		t.Skip("local DNS resolved to the local server, skipping (does not affect other cases)")
 	}
-	// 繋がらない場合も、認証情報の送信を拒まれた場合も、この断言は通ります。静かにパスワードを送ってはいけません。
-	if !IsPermanent(err) && !strings.Contains(err.Error(), "接続") {
-		t.Logf("エラー: %v（localhost 以外で繋がらないのは想定どおりです）", err)
+	// Either failing to connect or being refused when sending credentials passes
+	// this assertion; the key point is that the password must **not** be sent out
+	// silently.
+	if !IsPermanent(err) && !strings.Contains(err.Error(), "connect") {
+		t.Logf("error: %v (failing to connect under a non-localhost host is expected)", err)
 	}
 }
 
 func TestEmailValidateReportsMissingFields(t *testing.T) {
-	// メールチャネルは設定フィールドが最も多く、1 つ欠けると配信時まで露出しません。ここでは 1 つずつ、
-	// 検証が先に止めることを確認します。断言が見るのは「エラー情報に、何が欠けているかが出ている」ことです。
+	// The email channel has the most configuration fields, and omitting any one of
+	// them would only surface at delivery time; here each is confirmed to be caught
+	// early by validation. The assertion checks that "the error message mentions
+	// what is missing".
 	cases := []struct {
 		name string
 		cfg  map[string]any
 	}{
-		{"host が無い", map[string]any{"port": float64(25), "from": "a@b.c", "to": []any{"d@e.f"}}},
-		{"port が無い", map[string]any{"host": "smtp.example.com"}},
-		{"port が範囲外", map[string]any{"host": "h", "port": float64(70000), "from": "a@b.c", "to": []any{"d@e.f"}}},
-		{"from が無い", map[string]any{"host": "h", "port": float64(25), "to": []any{"d@e.f"}}},
-		{"to が無い", map[string]any{"host": "h", "port": float64(25), "from": "a@b.c"}},
+		{"missing host", map[string]any{"port": float64(25), "from": "a@b.c", "to": []any{"d@e.f"}}},
+		{"missing port", map[string]any{"host": "smtp.example.com"}},
+		{"port out of range", map[string]any{"host": "h", "port": float64(70000), "from": "a@b.c", "to": []any{"d@e.f"}}},
+		{"missing from", map[string]any{"host": "h", "port": float64(25), "to": []any{"d@e.f"}}},
+		{"missing to", map[string]any{"host": "h", "port": float64(25), "from": "a@b.c"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if err := (emailChannel{}).Validate(tc.cfg); err == nil {
-				t.Fatalf("検証に失敗する必要があります: %v", tc.cfg)
+				t.Fatalf("validation should fail: %v", tc.cfg)
 			}
 		})
 	}
 }
 
-// TestEmailConfigTolerance は、設定の読み取りの寛容さを覆います。JSONB の数値は float64 ですが、
-// ユーザーは UI でポートを文字列にすることがあります。配列が 1 つの文字列であることもあります。
+// TestEmailConfigTolerance covers the fault tolerance of config reading: numbers in
+// JSONB are float64, but users may enter the port as a string in the UI; an array
+// may also be a single string.
 func TestEmailConfigTolerance(t *testing.T) {
 	cfg := map[string]any{
 		"host": "smtp.example.com",
-		"port": "587", // 文字列のポート
+		"port": "587", // port in string form
 		"from": "a@b.c",
-		"to":   "d@e.f", // 配列にはせず、1 つの文字列
-		"tls":  "true",  // 文字列の真偽値
+		"to":   "d@e.f", // a single string rather than an array
+		"tls":  "true",  // boolean in string form
 	}
 	if err := (emailChannel{}).Validate(cfg); err != nil {
-		t.Fatalf("文字列の数値を受け入れる必要があります: %v", err)
+		t.Fatalf("numbers in string form should be tolerated: %v", err)
 	}
 	if got := cfgInt(cfg, "port"); got != 587 {
-		t.Errorf("cfgInt が文字列のポートを解析していません。実際は %d です", got)
+		t.Errorf("cfgInt did not parse the string port, got %d", got)
 	}
 	if !cfgBool(cfg, "tls") {
-		t.Error("cfgBool が文字列 \"true\" を解析していません")
+		t.Error("cfgBool did not parse the string \"true\"")
 	}
 	if to := cfgStrings(cfg, "to"); len(to) != 1 || to[0] != "d@e.f" {
-		t.Errorf("cfgStrings が単一の文字列に対応していません。実際は %v です", to)
+		t.Errorf("cfgStrings did not accept a single string, got %v", to)
 	}
 }
 
-// TestFilterValidateRejectsTypo は、監査修正を直接検証します。
-// 下限の打ち間違いは書き込み時に止めます。止めないと、フィルタが静かに無効になり、すべてを送ります。
+// TestFilterValidateRejectsTypo is the direct verification of the audit fix:
+// a mistyped threshold must be caught at write time, otherwise the filter silently
+// stops working and everything gets pushed.
 func TestFilterValidateRejectsTypo(t *testing.T) {
 	good := []string{"", "low", "medium", "high", "critical"}
 	for _, s := range good {
 		if err := (Filter{MinSeverity: s}).Validate(); err != nil {
-			t.Errorf("正当な下限 %q が拒否されました: %v", s, err)
+			t.Errorf("valid threshold %q was rejected: %v", s, err)
 		}
 	}
-	// 実際に起きる打ち間違いです。すべて拒否されます。
-	for _, s := range []string{"hgih", "HIGH", "严重", "high ", "crit"} {
+	// These are typos that really happen -- all of them must be rejected.
+	for _, s := range []string{"hgih", "HIGH", "Critical", "high ", "crit"} {
 		err := (Filter{MinSeverity: s}).Validate()
 		if err == nil {
-			t.Errorf("不正な下限 %q は拒否される必要があります（拒否しないと、フィルタが静かに無効になり、すべてを送ります）", s)
+			t.Errorf("invalid threshold %q should be rejected (otherwise the filter silently stops working and everything gets pushed)", s)
 			continue
 		}
-		// エラー情報は、ユーザーが正しく直せるように案内します。
+		// The error message must be able to guide the user to the right value.
 		if !strings.Contains(err.Error(), "low") || !strings.Contains(err.Error(), "critical") {
-			t.Errorf("エラー情報は選べる値を列挙する必要があります。実際は %q です", err.Error())
+			t.Errorf("the error message should list the allowed values, got %q", err.Error())
 		}
 	}
 }
 
-// TestFilterValidateIsWriteTimeOnly は「書き込みは厳しく、読み取りは広い」分担を固定します。
-// 保存済みの悪い値で、チャネル全体が読めなくなってはいけません（そうなると、過去のチャネルが突然すべて配信を止めます）。
+// TestFilterValidateIsWriteTimeOnly pins the "strict on write, lenient on read"
+// division of labor: a bad value already in the database must not make the whole
+// channel unreadable (that would make legacy channels suddenly stop pushing
+// altogether).
 func TestFilterValidateIsWriteTimeOnly(t *testing.T) {
 	raw := []byte(`{"min_severity":"hgih"}`)
-	f := ParseFilter(raw) // エラーにはなりません
+	f := ParseFilter(raw) // does not return an error
 	if f.MinSeverity != "hgih" {
-		t.Fatalf("読み取り経路は元の値を残す必要があります。実際は %q です", f.MinSeverity)
+		t.Fatalf("the read path should keep the value as is, got %q", f.MinSeverity)
 	}
-	// そのチャネルは、イベントを判定できます（panic せず、止まりません）。
+	// And the channel can still reach a decision on the event (no panic, no
+	// blocking).
 	_ = Match(f, Snapshot{Kind: EventFindingCreated, Severity: "critical"})
 }

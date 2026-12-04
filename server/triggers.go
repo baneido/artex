@@ -6,7 +6,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-// ---------- P3 agent triggers（カスタム agent のみ） ----------
+// ---------- P3 agent triggers (custom agents only) ----------
 
 func (s *Server) pgListTriggers(w http.ResponseWriter, r *http.Request) {
 	pg, a, ok := s.agentByKey(w, r)
@@ -42,10 +42,10 @@ type triggerReq struct {
 // at least one condition, and on_tool_call requires a non-empty tool set.
 func validateTrigger(req *triggerReq) string {
 	if req.IntervalSec == 0 && !req.OnFinding && !req.OnGoalMet && !req.OnTaskTimeout && !req.OnToolCall && !req.OnTaskCreate {
-		return "トリガー条件を 1 つ以上選択してください(定期/finding 検出/目標達成/タスクタイムアウト/ツール呼び出し/タスク作成)"
+		return "select at least one trigger condition (schedule / finding reported / goal met / task timeout / tool call / task created)"
 	}
 	if req.OnToolCall && len(req.ToolNames) == 0 {
-		return "ツール呼び出しトリガーにはツールを 1 つ以上選択してください"
+		return "a tool-call trigger needs at least one tool selected"
 	}
 	return ""
 }
@@ -56,7 +56,7 @@ func (s *Server) pgCreateTrigger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.Builtin {
-		writeErr(w, 400, "トリガーはカスタム agent だけが対象です")
+		writeErr(w, 400, "triggers are only supported for custom agents")
 		return
 	}
 	var req triggerReq

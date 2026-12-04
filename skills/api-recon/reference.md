@@ -1,28 +1,28 @@
-# api-recon の参考
+# api-recon — reference manual
 
-Grep のレシピ、`config.json` のテンプレート、切り分けです。grep はすべて `js/` ディレクトリに対して実行します。bundle が 1 行のときは、先に `js-beautify` するか `sed 's/}/}\n/g'` します。通常は、文脈の窓を付けた raw grep で足ります。
+Grep recipes, `config.json` templates, and troubleshooting. All greps run against the `js/` directory. If a bundle is a single line, run `js-beautify` or `sed 's/}/}\n/g'` first; a raw grep with a context window is usually enough.
 
-## スクリプトの説明
+## Script notes
 
-`scripts/` のファイルはすべて**参考テンプレート**です。実行前に対象サイトへ合わせなければなりません。典型的な変更点です。
+Every file in `scripts/` is a **reference template** and must be adjusted for the target site before running. Typical changes:
 
-| スクリプト | よく調整する項目 |
+| Script | Common adjustments |
 |---|---|
-| `harvest_static.py` | endpoint の正規表現、webpack と Vite の manifest 解析、マイクロフロントエンドの publicPath、再試行と同時実行 |
-| `runtime_harvest.js` | neutralize のフィールド名と成功値、stub の一致規則と body の構造、routes の出所、WS の記録、`waitUntil`、`routeTimeout`、`proxy` |
-| `preload.js` | `loginPathRe`、L1 stubs、`neutralize.fields`、`apiPattern`、L3 を有効にするか、`recordDetail`、`observe.*`、`neutralizeVueRouter` |
-| `spider_mpa.py` | `--exclude` の破壊的リンク、cookie、depth と max、同一オリジンの絞り込み |
-| `extract_route_map.py` | `routeMap` と `routeLink` の正規表現、KEY の命名パターン |
-| `build_perm_tree.py` | `userRouteAuth` の解析、`ROOTS` と `PREFIX_PARENT` の階層ヒューリスティック、stub の外側フィールド名 |
-| `config.json` | 上の、サイト固有パラメータすべての統一入口 |
+| `harvest_static.py` | endpoint regex, webpack/Vite manifest parsing, micro-frontend publicPath, retry/concurrency |
+| `runtime_harvest.js` | neutralize field names and success values, stub matching rules and body shapes, route sources, WS recording, `waitUntil`/`routeTimeout`/`proxy` |
+| `preload.js` | `loginPathRe`, L1 stubs, `neutralize.fields`, `apiPattern`, whether L3 is enabled, `recordDetail`, `observe.*`, `neutralizeVueRouter` |
+| `spider_mpa.py` | `--exclude` destructive links, cookie, depth/max, same-origin filtering |
+| `extract_route_map.py` | `routeMap` / `routeLink` regex, KEY naming patterns |
+| `build_perm_tree.py` | `userRouteAuth` parsing, `ROOTS`/`PREFIX_PARENT` hierarchy heuristics, stub outer field names |
+| `config.json` | the single entry point for all the site-specific parameters above |
 
-調整したファイルはタスクの作業ディレクトリ（例: `recon/`）へ置くことを勧めます。レポートには、参考スクリプトに対する具体的な変更を書きます。
+Place adjusted files in the task working directory (e.g. `recon/`), and note the specific changes relative to the reference scripts in the report.
 
 ---
 
-## A. 逆解析する 3 つの門
+## A. Reverse the three gates
 
-### A1. 描画の門。「ログイン済みをどう判定するか」
+### A1. Render gate — "How is logged-in determined?"
 
 ```bash
 grep -rhoaE '.{0,40}(isLogin|isAuthenticated|loggedIn|hasLogin|requireAuth)\b.{0,80}' js | head
@@ -32,19 +32,19 @@ grep -rhoaE '(Cookies?|cookie)\.(get|load)\("[^"]+"\)' js | sort -u
 grep -rhoaE '\batob\(|JSON\.parse\(|jwt|decode' js | head
 ```
 
-連鎖 `isLogin = f(getUser())` から `getUser = decode(storage.read(KEY))` を探し、**保存キー**、**入れ物**（Cookie か localStorage か）、**エンコード**を決めます。
+Find the chain `isLogin = f(getUser())` → `getUser = decode(storage.read(KEY))` and determine the **storage key**, **container** (Cookie vs localStorage), and **encoding**:
 
-| エンコード | config での偽造の仕方 |
+| Encoding | How to forge it in config |
 |---|---|
-| 平文の文字列、`"1"`、token | `"value": "anything-truthy"` |
+| Plain string / `"1"` / token | `"value": "anything-truthy"` |
 | `JSON.parse(x)` | `"value": "json:{\"id\":1,\"username\":\"admin\"}"` |
 | `JSON.parse(atob(x))` | `"value": "b64json:{\"id\":1,\"username\":\"admin\"}"` |
-| JWT | 署名無し、または `alg:none` の JWT。あるいは bundle 内の鍵での署名 |
-| 暗号化（SM2、AES、RSA） | ハードコードされた鍵を探す。描画の門は、デコードできる blob があれば forge できる。そうでなければ静的なフォールバック |
+| JWT | Unsigned/`alg:none` JWT, or sign with a key found in the bundle |
+| Encryption (SM2/AES/RSA) | Find the hardcoded key; forge if the render gate only needs a decodable blob; otherwise fall back to static |
 
-→ `cookies` と `localStorage` へ書きます。
+→ Write into `cookies` / `localStorage`.
 
-### A2. インターセプタの門。「何が /login への遷移を起こすか」
+### A2. Interceptor gate — "What triggers a redirect to /login?"
 
 ```bash
 grep -rhoaE '.{0,60}(interceptors\.response|axios|request\.use).{0,120}' js | head
@@ -53,15 +53,15 @@ grep -rhoaE '.{0,40}(未登录|请重新登录|登录已过期|unauthorized|登�
 grep -rhoaE '.{0,30}(location\.href|router\.(push|replace)|navigate)\([^)]*login[^)]*\)' js | head
 ```
 
-**フィールド名**、**成功値**（通常は `0` か `200`）、**遷移を起こす失敗値**を決めます。junk session で確認します。
+Determine: **field name**, **success value** (usually `0` or `200`), and **the failure value that triggers a redirect**. Verify with a junk session:
 
 ```bash
 curl -sk -X POST -H 'Cookie: <fakekey>=junk' https://target/api/<protected> -d '{}' -H 'Content-Type: application/json'
 ```
 
-→ `neutralize.fields` と `neutralize.success` へ書きます。
+→ Write into `neutralize.fields` + `neutralize.success`.
 
-### A3. 内容の門。「メニューと権限はどこから来るか」
+### A3. Content gate — "Where do menus/permissions come from?"
 
 ```bash
 grep -rhoaE '"/api[^"]*(permission|perm|role|menu|acl|resource|nav)[^"]*"' js | sort -u
@@ -70,24 +70,24 @@ grep -rhoaE 'userRouteAuth|getResultTree|routeMap|routeLink|hasPermission|checkA
 grep -rhoaE '([A-Z_][A-Z0-9_]*):\{name:"[^"]*",link:"/[^"]+"\}' js | head
 ```
 
-**2 層のデータ**（企業の管理画面でよくある形）:
+**Two layers of data** (common in enterprise admin backends):
 
-| API | 典型的な payload | 消費側 |
+| API | Typical payload | Consumer |
 |---|---|---|
-| `.../role_permissions` | `{ permissions: string[], role_type }` | ルートガード、ボタン単位の ACL |
-| `.../permissions/all` | `tree[{ code, position, children }]` | サイドバーメニューの描画 |
-| bundle 内の `userRouteAuth` | `{ CODE: { url, name? } }` | code からフロントエンド path |
-| bundle 内の `routeMap` | `{ KEY: { name, link } }` | 別名の解決（webpack の `o.DASHBOARD`） |
+| `.../role_permissions` | `{ permissions: string[], role_type }` | Route guards, button-level ACL |
+| `.../permissions/all` | `tree[{ code, position, children }]` | Sidebar menu rendering |
+| In-bundle `userRouteAuth` | `{ CODE: { url, name? } }` | code → frontend path |
+| In-bundle `routeMap` | `{ KEY: { name, link } }` | Alias resolution (webpack `o.DASHBOARD`) |
 
-消費側のコードを読み、`getResultTree(tree, permissions)` がどう絞るか、`v-if` と `hasAuth(code)` がどのフィールドを見るかを確認します。
+Read the consumer code to confirm: how `getResultTree(tree, permissions)` filters, and which field `v-if` / `hasAuth(code)` checks.
 
-**手作業の forge**（小さいサイト）: 許可の広い payload を組み、`stubs` へ入れます。
+**Manual forging** (small sites): build a permissive payload → `stubs`.
 
-**権限ツリーの完全な復元**（大きいサイトで、サイドバーや子モジュールがまだ空白）: **I 節**を見てください。
+**Full permission-tree reconstruction** (large sites where the sidebar/submodules remain blank): see **section I**.
 
 ---
 
-## B. config.json のテンプレート
+## B. config.json template
 
 ```json
 {
@@ -150,18 +150,18 @@ grep -rhoaE '([A-Z_][A-Z0-9_]*):\{name:"[^"]*",link:"/[^"]+"\}' js | head
 }
 ```
 
-フィールドの説明です。
-- `runtimeMode`: `depth`（Puppeteer）、`coverage`（browser MCP）、`both`
-- `cookies[].value` の接頭辞: `b64json:` は base64(JSON)。`json:` は生の JSON。接頭辞が無ければリテラル
-- `forward: true` は実リクエストを転送し、コードフィールドを書き換える。`false` は完全にオフラインの stub
-- `mockTier`: coverage モードの preload が有効にする層。例は `L1+L2`、`L1+L2+L3`
-- `routes` は `routes.txt` から来る。メニューを forge したあと、harness が `<a href>` を自動で足す
-- `captureResponses` と `recordWs` は depth モードだけで有効
-- `waitUntil`: 大きい SPA は `domcontentloaded` を使い、`networkidle2` で止まらないようにする
-- `routeTimeout`: 1 ルートの `page.goto` のタイムアウト（ミリ秒）
-- `proxy`: Puppeteer の `--proxy-server`。`HTTP_PROXY` と `HTTPS_PROXY` も設定できる
+Field notes:
+- `runtimeMode`: `depth` (Puppeteer), `coverage` (browser MCP), `both`
+- `cookies[].value` prefixes: `b64json:` → base64(JSON); `json:` → raw JSON; no prefix → literal
+- `forward: true` forwards real requests and rewrites code fields; `false` is fully offline stubbing
+- `mockTier`: the preload level enabled in coverage mode, e.g. `L1+L2`, `L1+L2+L3`
+- `routes` comes from `routes.txt`; after forging menus the harness automatically appends `<a href>`
+- `captureResponses` / `recordWs` apply only in depth mode
+- `waitUntil`: use `domcontentloaded` for large SPAs to avoid hanging on `networkidle2`
+- `routeTimeout`: per-route `page.goto` timeout (milliseconds)
+- `proxy`: Puppeteer `--proxy-server`; `HTTP_PROXY` / `HTTPS_PROXY` can also be set
 
-### B1. 2 つの stub のテンプレート（role_permissions と permissions/all）
+### B1. Dual-stub template (role_permissions + permissions/all)
 
 ```json
 "stubs": [
@@ -193,13 +193,13 @@ grep -rhoaE '([A-Z_][A-Z0-9_]*):\{name:"[^"]*",link:"/[^"]+"\}' js | head
 ]
 ```
 
-外側のフィールド名（`response_code`、`code`、`data`）は A2 のインターセプタの門と一致しなければなりません。`permissions` は tree のすべての leaf code を覆わなければなりません。
+The outer field names (`response_code` / `code` / `data`) must match the A2 interceptor gate; `permissions` must cover every leaf code in the tree.
 
 ---
 
-## C. coverage モードの preload 設定
+## C. coverage mode: preload configuration
 
-`scripts/preload.js` 先頭の `CONFIG` オブジェクトを編集するか、CDP 注入の前に置き換えます。
+Edit the `CONFIG` object at the top of `scripts/preload.js`, or replace it before CDP injection:
 
 ```javascript
 const CONFIG = {
@@ -211,14 +211,14 @@ const CONFIG = {
   neutralizeVueRouter: true,
   observe: { storageReads: false, cookieReads: false, xhrHeaders: true },
   neutralize: { fields: ['response_code', 'code'], success: 0 },
-  stubs: [ /* config.json の stubs と同じ */ ],
+  stubs: [ /* same as config.json stubs */ ],
   apiPattern: /\/(api|apis|v\d+|dev|internal|graphql)\//i,
 };
 ```
 
-確認: `window.__API_RECON_PRELOAD__ === true` で、pathname が安定していること。
+Verify: `window.__API_RECON_PRELOAD__ === true` and the pathname is stable.
 
-記録結果の取り出し:
+Export the recording:
 
 ```javascript
 JSON.stringify({
@@ -231,27 +231,27 @@ JSON.stringify({
 
 ---
 
-## D. preload と runtime の Hook 能力
+## D. preload / runtime hook capabilities
 
-preload（coverage）と runtime_harvest（depth）に組み込まれたブラウザ Hook の能力と、覆う範囲です。
+Browser hook capabilities built into preload (coverage) and runtime_harvest (depth), and their coverage:
 
-| Hook の能力 | API 発見への価値 | 被覆 |
+| Hook capability | Value for API discovery | Coverage |
 |---|---|---|
-| fetch と XHR.open を Hook | リクエスト URL とメソッドを記録する | ✅ `recordDetail` と `__API_RECON_LOG__` |
-| XHR.setRequestHeader を Hook | Authorization などのヘッダを見つける | ✅ `observe.xhrHeaders` |
-| localStorage と cookie の読み取りを Hook | セッションのキー名を確認する | ⚠️ 任意の `observe.storageReads/cookieReads` |
-| Vue からルートを取る | frontendRoutes を補う | ✅ `__API_RECON_ROUTES__`（読み込み済みのルート） |
-| Vue のルートガードの無効化と、ログイン遷移の遮断 | モジュールを広げて API を起こす | ✅ `neutralizeVueRouter` と、ネイティブ遷移の無効化 |
-| React からルートを取る | ルートを補う | ⚠️ 静的とクリック。専用 Hook は無い |
-| ページ遷移の遮断（ログイン path） | ページに残って解析する | ⚠️ ログイン path だけを遮断し、業務のナビゲーションは止めない |
-| 暗号ライブラリを Hook（CryptoJS、SM など） | 暗号パラメータから平文の API body へ | ❌ 暗号関数の引数を手で Hook する必要がある。結論は config へ書く |
-| アンチデバッグの bypass | 無いと runtime は API を記録できない | ❌ 手で扱う必要がある。静的解析はまだ使える |
+| Hook fetch / XHR.open | Record request URL/method | ✅ `recordDetail` + `__API_RECON_LOG__` |
+| Hook XHR.setRequestHeader | Discover headers such as Authorization | ✅ `observe.xhrHeaders` |
+| Hook localStorage/cookie reads | Confirm session key names | ⚠️ Optional `observe.storageReads/cookieReads` |
+| Get Vue routes | Complete frontendRoutes | ✅ `__API_RECON_ROUTES__` (loaded routes) |
+| Neutralize Vue route guards / block login redirects | Hold modules open to trigger APIs | ✅ `neutralizeVueRouter` + native navigation neutralization |
+| Get React routes | Complete routes | ⚠️ Static + clicks; no dedicated hook |
+| Block page navigation (login path) | Stay on the page to analyze | ⚠️ Block login paths only, to avoid blocking business navigation |
+| Hook crypto libraries (CryptoJS/SM, etc.) | Encrypted parameters → plaintext API body | ❌ Hook encryption function inputs manually; record conclusions in config |
+| Anti-debugging bypass | Otherwise runtime records no APIs | ❌ Handle manually; static still works |
 
 ---
 
-## E. Endpoint 抽出の正規表現（静的が少なすぎるとき）
+## E. Endpoint extraction regex (when static results are too few)
 
-`harvest_static.py` の `extract_endpoints` を緩めるか、手で実行します。
+Loosen `extract_endpoints` in `harvest_static.py`, or do it manually:
 
 ```bash
 grep -rhoaE '"/[a-z][A-Za-z0-9_/\-]{3,}"' js | sort -u
@@ -260,60 +260,60 @@ grep -rhoaE '/api/[a-zA-Z0-9_./-]+' js | sort -u
 
 ---
 
-## F. 切り分け
+## F. Troubleshooting
 
-| 現象 | 原因と対処 |
+| Symptom | Cause → fix |
 |---|---|
-| 静的 API がとても少ない | endpoint の方言が合わない。正規表現を緩める（D 節） |
-| chunk 数が manifest よりはるかに少ない | CSS だけ、または未デプロイの chunk。404 は再試行済み |
-| runtime がまだログインページを出す | 描画の門が誤っている。A1 を見直す。キー名、入れ物、エンコード、domain |
-| 殻には入ったがモジュールが空白 | 内容の門。メニューを forge する（A3）。`routes` の path が違うことがある |
-| 各ルートが bootstrap か locale だけ | 権限コードが不足。I 節の権限ツリー復元。`role_permissions` と `permissions/all` の 2 stub を確認する |
-| サイドバーに項目はあるが子ページが空白 | tree に中間ノードが無い、または code が `userRouteAuth` と一致しない |
-| どの API もログインへ飛ぶ | インターセプタの門。`neutralize` を確認する。入れ子フィールドは walk を広げる必要がある |
-| WS フレームが 0 | ユーザー操作のあとで subscribe する。`perRouteMs` を延ばす |
-| レスポンス本文が空 | 実レスポンスがあるのは `forward: true` のときだけ |
-| Chromium が無い | chromium を入れるか、`config.chromium` か `CHROMIUM` を設定する |
-| Mock が多いのにログインへ戻る | Hook が遅いか、`location.href` の setter が無い。document-start と preload |
-| 一覧がすべて空 | L3 の空配列は正常。Tab、設定、詳細を続けてクリックする |
-| Redux action をルートと誤解した | get、set、change、clear、toggle、upload を含む内部 path を除く |
-| Vue がまだログインへ飛ぶ | preload が document-start ではない。注入のタイミングを変える。または `neutralizeVueRouter: false` のときはガードを手で外す |
-| レスポンスに URL があるのに log に入らない | `extractUrlsFromResponse` をオンにする。または `__API_RECON_DETAIL__` から手で取る |
-| Authorization のヘッダ名が分からない | `observe.xhrHeaders` をオンにするか、DevTools でリクエストヘッダを見る |
-| runtime が極端に遅い、またはタイムアウト | `waitUntil: domcontentloaded` に変える。`routeTimeout` を下げる。`networkidle2` は使わない |
-| プロキシ接続に失敗 | `proxy` と環境変数を確認する。Puppeteer と curl のプロキシポートを揃える |
+| Very few static APIs | Endpoint dialect mismatch → loosen the regex (section D) |
+| Chunk count ≪ manifest | CSS-only or undeployed chunks; 404s already retried |
+| Runtime still shows the login page | Render gate wrong → recheck A1: key name, container, encoding, domain |
+| Shell entered but module blank | Content gate → forge menus (A3); `routes` paths may be wrong |
+| Only bootstrap/locale per route | Permission codes incomplete → section I permission-tree reconstruction; check both `role_permissions` + `permissions/all` stubs |
+| Sidebar item present but subpage blank | Tree missing intermediate nodes, or codes inconsistent with `userRouteAuth` |
+| Every API redirects to login | Interceptor gate → confirm `neutralize`; nested fields need extended walk logic |
+| 0 WS frames | Subscriptions may require user interaction; increase `perRouteMs` |
+| Empty response body | Real responses only exist with `forward: true` |
+| Chromium missing | Install chromium or set `config.chromium` / `CHROMIUM` |
+| Many mocks but still redirected to login | Hook too late or missing `location.href` setter → document-start + preload |
+| Lists all empty | L3 empty arrays are normal; keep clicking tabs/settings/details |
+| Mistaking Redux actions for routes | Filter internal paths containing get/set/change/clear/toggle/upload |
+| Vue still redirects to login | preload not at document-start → change injection timing; or clear guards manually when `neutralizeVueRouter: false` |
+| URLs present in responses but not logged | Enable `extractUrlsFromResponse`; or extract manually from `__API_RECON_DETAIL__` |
+| Unknown Authorization header name | Enable `observe.xhrHeaders` or inspect request headers in DevTools |
+| Runtime very slow / timing out | Set `waitUntil: domcontentloaded`; lower `routeTimeout`; do not use `networkidle2` |
+| Proxy connection fails | Check `proxy` / environment variables; Puppeteer and curl must use the same proxy port |
 
 ---
 
-## G. 堅い目標
+## G. Hardened targets
 
-サーバーがセッションを段階的に検証するとき（偽造できない署名 cookie、サーバー描画で stub できないメニュー）、runtime は殻で止まります。想定する振る舞いです。
+When the server validates the session progressively (unforgeable signed cookies, server-rendered menus that cannot be stubbed), runtime stalls at the shell. Expected behavior:
 
-- **静的解析は endpoint の列挙に足ります**。モジュールの path はコードの中にあります
-- 許可が許すなら、**実セッション**で同じ harness を走らせます。`forward: true`、neutralize は不要で、実メソッド、params、responses を捕捉します
-
----
-
-## H. 1 回のタスクの一覧
-
-1. 許可の範囲を確認する
-2. `scripts/harvest_static.py` を**読み**、目標に合わせて調整し、実行し、`api_static.txt` と `routes.txt` を見る
-3. **Phase 1b**: path アンカーからの窓拡大とバインド層 → `param_candidates.json`（J 節）
-4. A1、A2、A3 を逆解析し、サイト固有の `config.json` を書く
-5. `runtime_harvest.js` と `preload.js` を**読んで調整してから**実行する
-6. `runtimeMode=depth`: `npm install` のあと、調整した harvest スクリプトを実行する
-7. `runtimeMode=coverage/both`: document-start で調整した preload を注入し、browser MCP で動的列挙と**パラメータのトリガー行列**を行う
-8. モジュールが描画されない → **I 節の権限ツリー復元** → stub を patch → 再実行
-9. パラメータの複数サンプル diff とエラーからの逆算 → `params_merged.json`
-10. マージして `site_map.json` と `api_merged.txt` にし、被覆、欠落、スクリプトの変更点を正直に書く
+- **Static is enough for endpoint enumeration** — module paths are in the code
+- If authorization permits, run the same harness with a **real session**: `forward: true`, no neutralize needed, capturing real methods/params/responses
 
 ---
 
-## I. 権限ツリーの復元（Phase 4 を深める）
+## H. Single-task checklist
 
-単純な `menus: [{ path, show: true }]` の forge が効かず、子モジュールがまだ mount しないときに使います。
+1. Confirm the authorization scope
+2. **Read** `scripts/harvest_static.py` → adjust for the target → run → review `api_static.txt`, `routes.txt`
+3. **Phase 1b**: path anchor windowing + binding layer → `param_candidates.json` (section J)
+4. Reverse A1/A2/A3 → write the site-specific `config.json`
+5. **Read and adjust** `runtime_harvest.js` / `preload.js` before running
+6. `runtimeMode=depth`: `npm install` → run the adjusted harvest script
+7. `runtimeMode=coverage/both`: inject the adjusted preload at document-start → browser MCP dynamic enumeration + **parameter trigger matrix**
+8. Module not rendering → **section I permission-tree reconstruction** → patch stubs → rerun
+9. Multi-sample parameter diff + error reverse-inference → `params_merged.json`
+10. Merge → `site_map.json` + `api_merged.txt`, honestly noting coverage, gaps, and script changes
 
-### I1. auth モジュールを見つける
+---
+
+## I. Permission-tree reconstruction (Phase 4 in depth)
+
+Use when forging simple `menus: [{ path, show: true }]` does not work and submodules still do not mount.
+
+### I1. Locate the auth module
 
 ```bash
 grep -l 'userRouteAuth' js/*.js
@@ -321,88 +321,88 @@ grep -l 'routeMap\|routeLink' js/*.js
 grep -rhoaE 'getResultTree|role_permissions|permissions/all' js | head
 ```
 
-記録するもの: **権限 API の path**、**レスポンスのフィールド名**、**消費する chunk のファイル名**。
+Record: **permission API path**, **response field names**, **consuming chunk filenames**.
 
-### I2. routeMap を取り出す
+### I2. Extract routeMap
 
 ```bash
 python3 scripts/extract_route_map.py recon/js recon/
-# 成果 recon/route_map.json
+# produces recon/route_map.json
 ```
 
-`[!] no routeMap pattern found` のときは、`extract_route_map.py` の正規表現を緩めるか、手で grep します。
+If `[!] no routeMap pattern found`: loosen the regex in `extract_route_map.py`, or grep manually:
 
 ```bash
 grep -rhoaE '([A-Z_][A-Z0-9_]*):\{name:"[^"]*",link:"/[^"]+"\}' js | head -20
 ```
 
-### I3. 権限ツリーと stub を作る
+### I3. Build the permission tree + stubs
 
 ```bash
 python3 scripts/build_perm_tree.py recon/js recon/ --config recon/config.json
 ```
 
-スクリプトの論理です。
-1. `userRouteAuth={MONITOR:{url:...},...}` を解析する（webpack 別名 `He=o.DASHBOARD` を含む）
-2. `route_map.json` で alias を実 path に解決する
-3. code の接頭辞から parent を推定する（`MONITOR_ALERT` から `MONITOR`）
-4. `permissions_tree.json`、`permissions_all_stub.json`、`role_permissions_stub.json` を出す
-5. `--config` のとき、`config.json` の `stubs` と拡張した `routes` を自動で書く
+Script logic:
+1. Parse `userRouteAuth={MONITOR:{url:...},...}` (including webpack aliases such as `He=o.DASHBOARD`)
+2. Resolve aliases through `route_map.json` → real paths
+3. Infer parents by code prefix (`MONITOR_ALERT` → `MONITOR`)
+4. Output `permissions_tree.json`, `permissions_all_stub.json`, `role_permissions_stub.json`
+5. With `--config`, automatically write into `config.json`'s `stubs` and extend `routes`
 
-**目標に合わせて調整する**（スクリプト先頭）:
-- `DEFAULT_ROOTS`: 最上位モジュールの code 一覧
-- `DEFAULT_PREFIX_PARENT`: `PREFIX_` から parent への対応
-- `DEFAULT_EXTRA_PARENT`: 接頭辞関係ではない orphan ノード
+**Adjust for the target** (at the top of the script):
+- `DEFAULT_ROOTS`: top-level module code list
+- `DEFAULT_PREFIX_PARENT`: `PREFIX_` → parent mapping
+- `DEFAULT_EXTRA_PARENT`: orphan nodes without a prefix relationship
 
-### I4. stub の一致を検証する
+### I4. Verify stub consistency
 
 ```bash
-# permissions の数は userRouteAuth の件数にほぼ等しいはず
+# The number of permissions should ≈ the number of userRouteAuth entries
 wc -l recon/perm_codes_all.txt
-# routes は route_map の link をすべて覆うはず
+# routes should cover every link in route_map
 python3 -c "import json; m=json.load(open('recon/route_map.json')); r=set(json.load(open('recon/config.json'))['routes']); print('missing', [v['link'] for v in m.values() if v['link'] not in r])"
 ```
 
-### I5. runtime を再実行して比べる
+### I5. Rerun runtime and compare
 
 ```bash
 node recon/runtime_harvest.js recon/config.json
-# forge の前後で runtime_api.json の件数を比べる。/attack や /asset などにモジュール API が出るかを見る
+# Compare runtime_api.json counts before/after forging; check whether module APIs appear for /attack, /asset, etc.
 ```
 
-| forge の前 | forge のあと（成功） |
+| Before forging | After forging (success) |
 |---|---|
-| 各ルートが同じ 3 から 5 件の bootstrap | ルートごとに違う module API が起こる |
-| `/api/locale/language` だけ | `/api/web/...` のモジュール endpoint が出る |
-| `routes.txt` のルートは一桁 | `routes` は route_map から 80 から 110 以上 |
+| The same 3–5 bootstrap entries per route | Different routes trigger different module APIs |
+| Only `/api/locale/language` | Module endpoints such as `/api/web/...` appear |
+| `routes.txt` has only a few routes | `routes` 80–110+ from route_map |
 
-### I6. まだ失敗するとき
+### I6. If still failing
 
-- **coverage モード**: サイドバーと Tab をクリックする。権限の gating は操作のあとでリクエストすることがある
-- **stub のフィールド**: 実 API（curl と実 session）と stub の入れ子を比べる
-- **追加のガード**: `hasPermission|checkRole|func.` などのボタン単位チェックを grep し、`role_permissions.permissions` を広げる
-- **静的なフォールバック**: モジュール API の path は `api_static.txt` に残る。runtime が補うのは METHOD と body だけ。パラメータは `param_candidates.json` と、記録済みサンプルを残す
+- **coverage mode**: click the sidebar + tabs; permission gating may request only after interaction
+- **Stub fields**: compare the nesting of a real API (curl + real session) with the stub
+- **Additional guards**: grep button-level checks such as `hasPermission|checkRole|func.`, and extend `role_permissions.permissions`
+- **Static fallback**: module API paths are still in `api_static.txt`; runtime only adds METHOD/body; parameters remain in `param_candidates.json` + recorded samples
 
 ---
 
-## J. パラメータの逆解析（Phase 1b、5b、5c）
+## J. Parameter reverse engineering (Phase 1b / 5b / 5c)
 
-**方法であり、汎用スクリプトではありません。** path は正規表現で探し、パラメータはアンカーからの窓拡大、UI のバインド連鎖、複数サンプルの diff、エラーからの逆算で探します。
+**Methodology, not a universal script.** Find paths with regex; find parameters with anchor windowing + UI binding chain + multi-sample diff + error reverse-inference.
 
-### J1. アンカーからの窓拡大。path から組み立てオブジェクトを探す
+### J1. Anchor windowing — find the request-assembly object from a path
 
 ```bash
-# Phase 1 で既知の path をアンカーにする
+# Use a known Phase 1 path as the anchor
 grep -n '"/api/user/list"' js/*.js
 grep -rhoaE '.{0,120}("/api[^"]+").{0,200}' js | head
 grep -rhoaE '(params|data|body|payload)\s*:\s*\{' js | head
 grep -rhoaE '(get|post|put|delete|patch)\([^,]+,\s*\{' js | head
 ```
 
-### J2. 包みの層と伝送の形
+### J2. Wrapper layers and transport forms
 
 ```bash
-# axios と統一 request
+# axios / unified request
 grep -rhoaE '(axios|request)\.(get|post|put|delete|patch)\(' js | head
 grep -rhoaE 'interceptors\.(request|response)' js | head
 
@@ -410,15 +410,15 @@ grep -rhoaE 'interceptors\.(request|response)' js | head
 grep -rhoaE '(query|mutation)\s+\w+|gql`|graphql\(' js | head
 grep -rhoaE '\$[a-zA-Z_]+\s*:\s*(Int|String|Boolean|\[)' js | head
 
-# FormData と multipart
+# FormData / multipart
 grep -rhoaE 'FormData|\.append\(' js | head
 
-# パスパラメータ
+# Path parameters
 grep -rhoaE 'path:\s*"/[^"]*:[^"]+"' js | head
 grep -rhoaE 'useParams|route\.params|\$route\.params' js | head
 ```
 
-### J3. 検証の門。必須、形式、列挙
+### J3. Validation gate — required / format / enum
 
 ```bash
 grep -rhoaE '(required|message|pattern|enum|validator)\s*:' js | head
@@ -427,74 +427,74 @@ grep -rhoaE 'rules\s*:\s*\[|name:\s*["\'][a-zA-Z_]+["\']' js | head
 grep -rhoaE 'label.*value|options\s*:\s*\[' js | head
 ```
 
-### J4. バインド層。フォームから API へ
+### J4. Binding layer — form → API
 
 ```bash
 grep -rhoaE 'onFinish|handleSubmit|getFieldsValue|validateFields' js | head
 grep -rhoaE '(pick|omit|transform|dayjs|moment)\(' js | head
 ```
 
-runtime での補完: DevTools、Network、リクエスト、**開始元**（call stack）で、`fetch` と `send` から上へ組み立て関数を追います。
+Runtime fill-in: in DevTools → Network → request → **Initiator** (call stack), follow upward from `fetch`/`send` to the request-assembly function.
 
-### J5. 暗号パラメータ
+### J5. Encrypted parameters
 
 ```bash
 grep -rhoaE 'encrypt|decrypt|sign|CryptoJS|sm2|sm3|sm4|RSA|AES' js | head
 ```
 
-**暗号文の上でフィールドを推測しないでください。** 暗号関数の**引数**を Hook し、暗号化する前に平文 payload を記録します。結論は `config.json` と `param_candidates.json` へ書きます。
+**Do not guess fields from ciphertext** — hook the encryption function's **input** and record the plaintext payload before encryption; write conclusions into `config.json` / `param_candidates.json`.
 
-### J6. パラメータのトリガー行列（Phase 3 で必須）
+### J6. Parameter trigger matrix (required in Phase 3)
 
-モジュールごとに操作ごとへ 1 回記録し、リクエストの body と query を diff します。
+Record once per operation per module, and diff request body/query:
 
-| 操作 | 見るもの |
+| Operation | Focus |
 |---|---|
-| 一覧の初回画面 | ページングの既定値 |
-| 検索 | keyword、filters |
-| 高度な絞り込み | optional フィールド |
-| 新規と編集 | 完全な entity |
-| 一括とエクスポート | `ids[]`、`exportType` |
-| 並び替えとページ移動 | `sortField`、`order` |
+| List first screen | Default pagination values |
+| Search | keyword, filters |
+| Advanced filter | optional fields |
+| Create/edit | Full entity |
+| Batch/export | `ids[]`, `exportType` |
+| Sort/page | `sortField`, `order` |
 
-成果 `param_samples.json`: `[{ "path", "method", "action": "search", "body", "query", "headers" }]`
+Output `param_samples.json`: `[{ "path", "method", "action": "search", "body", "query", "headers" }]`
 
-### J7. 確信度の規則
+### J7. Confidence rules
 
-| 確信度 | 条件 |
+| Confidence | Condition |
 |---|---|
-| **高** | 静的 callsite があり、runtime のサンプルが 2 件以上一致する |
-| **中** | 静的だけ、または runtime が 1 回だけ |
-| **低** | レスポンスやエラーからの逆算で、再検証していない |
-| **未トリガー** | 静的にはフィールドが既知だが、UI や権限がそこまで走っていない |
+| **High** | Static callsite + runtime with ≥2 consistent samples |
+| **Medium** | Static only, or runtime only once |
+| **Low** | Response/error reverse-inference, not verified a second time |
+| **Pending-trigger** | Field known statically, but the UI/permission path was not reached |
 
-### J8. 場面ごとの短い手順
+### J8. Quick scenario recipes
 
-| 場面 | 順序 |
+| Scenario | Order |
 |---|---|
-| REST の一覧ページ | J1 の組み立てオブジェクト → J6 の 4 回の diff → J3 の rules |
-| 新規と編集のフォーム | J3 の Form name → J4 の submit 連鎖 → runtime で送信し、意図的に空にして 400 を見る |
-| GraphQL | J2 の variables 宣言 → runtime で各 operation の variables を記録する |
-| 暗号 body | J5 で引数を Hook → 暗号化前のフィールドが実 params |
+| REST list page | J1 request-assembly object → J6 four diffs → J3 rules |
+| Create/edit form | J3 Form name → J4 submit chain → runtime submit + deliberately leave blank to see 400 |
+| GraphQL | J2 variables declaration → record variables per runtime operation |
+| Encrypted body | J5 hook the input → fields before encryption are the real params |
 
-### J9. api-recon の段階との対応
+### J9. Mapping to api-recon phases
 
-| api-recon | パラメータ recon |
+| api-recon | Parameter recon |
 |---|---|
-| Phase 1 静的 | J1 アンカーからの窓拡大 |
-| Phase 2 A2 インターセプタ | 全体注入フィールド（tenantId、sign） |
-| Phase 3 runtime | J6 のトリガー行列と `param_samples.json` |
-| Phase 4 権限ツリー | モジュールごとにフォームが違う。権限が足りて初めて全フィールドが起こる |
-| Phase 5 マージ | `params_merged.json` と確信度。単一サンプルで必須を決めない |
+| Phase 1 static | J1 anchor windowing |
+| Phase 2 A2 interceptor | Globally injected fields (tenantId, sign) |
+| Phase 3 runtime | J6 trigger matrix + `param_samples.json` |
+| Phase 4 permission tree | Different modules have different forms → full fields require sufficient permissions |
+| Phase 5 merge | `params_merged.json` + confidence; do not determine required from a single sample |
 
-### J10. 切り分け
+### J10. Troubleshooting
 
-| 現象 | 対処 |
+| Symptom | Fix |
 |---|---|
-| 静的にはフィールド名があるが runtime に一度も出ない | 「未トリガー」と書く。権限ツリーを補う、高度な絞り込みをクリックする、連動 select の各 option を試す |
-| 同じ path で body の形が違う | 正常。`action` ごとに分けて記録し、schema を無理にマージしない |
-| stub の応答は偽物だが params を見たい | **outbound リクエスト**の body と headers を見る。stub の応答から逆算しない |
-| 400 が nested field を言う | 外側の包み `data`、`bizData`、`variables` に注意する |
-| GraphQL で operation 名しか見えない | `variables` の JSON を広げる。静的側で `$var: Type` を探す |
+| Static has a field name that never appears at runtime | Mark "pending-trigger"; complete the permission tree / click advanced filters / exercise each select option |
+| Same path, different body shapes | Normal — record per `action`; do not force-merge schemas |
+| Stub responses are fake but you want the params | **Look at the outbound request** body/headers; do not infer from the stub response |
+| 400 reports a nested field | Mind outer wrappers `data`/`bizData`/`variables` |
+| GraphQL shows only operation names | Expand the `variables` JSON; find `$var: Type` statically |
 
 ---

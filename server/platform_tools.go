@@ -12,8 +12,9 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-// プラットフォーム操作のツール（組み込みの Auto agent 用）。skill の作成と変更、カスタムツール、MCP。どれも host ツールで、
-// tools テーブルへ seed し、デフォルトで auto に関連付け、hostTools で注入する。既存の db とファイルシステムの処理を使う。
+// Platform operation tools (for the built-in Auto agent): create/modify skills, custom tools and
+// MCP servers. All are host tools, seeded into the tools table, bound to auto by default and
+// injected via hostTools. They reuse the existing db/filesystem logic.
 
 func (s *Server) platformTools() []actool.CoreTool {
 	return []actool.CoreTool{
@@ -38,28 +39,31 @@ var platformToolKeys = []string{
 // ---- assets ----
 
 // toolDeleteAssetsByHost hard-deletes every asset tied to one host (exact match).
-// Platform-level (not a per-task tool): operates on the global, cross-task 資産ストア.
+// Platform-level (not a per-task tool): operates on the global, cross-task asset library.
 func (s *Server) toolDeleteAssetsByHost() actool.CoreTool {
 	return wrTool("delete_assets_by_host",
-		"host を指定して資産を正確に削除します：その host のドメイン/サブドメインと、その配下のサービス(service)、API(endpoint)を削除します。\nhost は完全一致(小文字、空白除去)で、あいまい一致やワイルドカードではありません。\nルートドメイン(例 example.com)を渡すと、そのサブドメインとサービス/API も削除されます。サブドメイン(例 a.example.com)または IP を渡すと、その host 自身とそのサービス/API だけを削除します。\n⚠️ 物理削除で、グローバルな資産ライブラリ(タスク間で共有)に作用し、元に戻せません。",
+		"Delete assets by exact host: removes the domain/subdomain for that host, plus the services and endpoints under it.\n"+
+			"The host is matched exactly (lower-cased, whitespace trimmed); no fuzzy or wildcard matching.\n"+
+			"Passing a root domain (e.g. example.com) also deletes its subdomains and their services/endpoints; passing a subdomain (e.g. a.example.com) or an IP deletes only that host itself and its services/endpoints.\n"+
+			"⚠️ Hard delete; acts on the global asset library (shared across tasks); cannot be undone.",
 		objSchema(map[string]any{
-			"host": strParam("削除する host：ドメイン/サブドメイン/IP。完全一致。例 example.com、a.example.com、1.2.3.4"),
+			"host": strParam("The host to delete: domain/subdomain/IP. Exact match, e.g. example.com or a.example.com or 1.2.3.4"),
 		}, "host"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			as := s.assetStore()
 			if as == nil {
-				return actool.Errorf("資産ライブラリが初期化されていません"), nil
+				return actool.Errorf("asset library not initialized"), nil
 			}
 			var a struct {
 				Host string `json:"host"`
 			}
 			_ = json.Unmarshal(in, &a)
 			if strings.TrimSpace(a.Host) == "" {
-				return actool.Errorf("host は空にできません"), nil
+				return actool.Errorf("host must not be empty"), nil
 			}
 			counts, err := as.DeleteByHost(a.Host)
 			if err != nil {
-				return actool.Errorf("削除に失敗しました: " + err.Error()), nil
+				return actool.Errorf("delete failed: " + err.Error()), nil
 			}
 			var total int64
 			for _, n := range counts {
@@ -77,24 +81,24 @@ func (s *Server) toolDeleteAssetsByHost() actool.CoreTool {
 
 func (s *Server) toolCreateSkill() actool.CoreTool {
 	return wrTool("create_skill",
-		"新しい skill を作成します(SKILL.md を書く。agentskills.io の仕様)。name は英小文字/数字/ハイフン。",
+		"Create a new skill (writes SKILL.md, per the agentskills.io spec). name: lower-case letters/digits/hyphens.",
 		objSchema(map[string]any{
-			"name":         strParam("skill 名(英小文字で始め、英数字/ハイフン)"),
-			"description":  strParam("skill の説明(必須。何をするか/いつ使うかを説明)"),
-			"instructions": strParam("Markdown の本文の説明(任意)"),
+			"name":         strParam("Skill name (starts with a lower-case letter; letters/digits/hyphens)"),
+			"description":  strParam("Skill description (required; says what it does / when to use it)"),
+			"instructions": strParam("Markdown body instructions (optional)"),
 		}, "name", "description"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Name, Description, Instructions string }
 			_ = json.Unmarshal(in, &a)
 			if !validSkillName(a.Name) {
-				return actool.Errorf("skill 名が不正です（英小文字で始め、英字/数字/ハイフンのみ、64 文字以内）"), nil
+				return actool.Errorf("invalid skill name (must start with a lower-case letter; letters/digits/hyphens only; ≤64)"), nil
 			}
 			if strings.TrimSpace(a.Description) == "" {
-				return actool.Errorf("description は必須です"), nil
+				return actool.Errorf("description is required"), nil
 			}
 			path := filepath.Join(s.skillDir, a.Name)
 			if _, err := os.Stat(path); err == nil {
-				return actool.Errorf("skill はすでに存在します: " + a.Name), nil
+				return actool.Errorf("skill already exists: " + a.Name), nil
 			}
 			if err := os.MkdirAll(path, 0o755); err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -119,21 +123,21 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 
 func (s *Server) toolUpdateSkillFile() actool.CoreTool {
 	return wrTool("update_skill_file",
-		"skill 内のファイル(デフォルトは SKILL.md)を書き込む/上書きします。skill の内容を変更したり、スクリプトや参照を追加したりするために使います。",
+		"Write/overwrite one file inside a skill (default SKILL.md). Used to modify the skill content or add scripts/references.",
 		objSchema(map[string]any{
-			"name":    strParam("skill 名"),
-			"file":    strParam("相対パス(任意。デフォルトは SKILL.md。例 scripts/run.py)"),
-			"content": strParam("ファイルの完全な内容"),
+			"name":    strParam("Skill name"),
+			"file":    strParam("Relative path (optional, default SKILL.md, e.g. scripts/run.py)"),
+			"content": strParam("Full file content"),
 		}, "name", "content"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Name, File, Content string }
 			_ = json.Unmarshal(in, &a)
 			if !validSkillName(a.Name) {
-				return actool.Errorf("skill 名が不正です"), nil
+				return actool.Errorf("invalid skill name"), nil
 			}
 			skillPath := filepath.Join(s.skillDir, a.Name)
 			if _, err := os.Stat(skillPath); os.IsNotExist(err) {
-				return actool.Errorf("skill が存在しません: " + a.Name), nil
+				return actool.Errorf("skill not found: " + a.Name), nil
 			}
 			rel := strings.TrimSpace(a.File)
 			if rel == "" {
@@ -141,7 +145,7 @@ func (s *Server) toolUpdateSkillFile() actool.CoreTool {
 			}
 			clean, msg := skillRelPath(rel)
 			if msg != "" {
-				return actool.Errorf("不正なパス: " + msg), nil
+				return actool.Errorf("illegal path: " + msg), nil
 			}
 			full := filepath.Join(skillPath, clean)
 			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
@@ -170,13 +174,13 @@ type customToolToolInput struct {
 func customToolSchema(keyDesc string) map[string]any {
 	return objSchema(map[string]any{
 		"key":         strParam(keyDesc),
-		"description": strParam("モデルに送信する説明"),
-		"kind":        strParam("shell | command | script(Python のみ) | http。shell=bash 環境の宣言(このツールを bash から直接呼び出せることをモデルに知らせるだけで、exec/schema は不要)；ほかの 3 種類は exec が必要です"),
-		"exec":        map[string]any{"type": "object", "description": "実行仕様(shell 種別では不要)： command→{command}; script→{code}; http→{method,url,headers,body,proxy,use_recording_proxy}"},
-		"schema":      map[string]any{"type": "object", "description": "パラメータの JSON-Schema(shell/command/script は空欄可; http は必須で properties を含めること)"},
-		"agents":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "紐付ける agent key(任意)"},
-		"deferred":    map[string]any{"type": "boolean", "description": "遅延させるか(shell 種別では無効；command/script/http のうち、あまり使わないツールだけ有効にする)"},
-		"enabled":     map[string]any{"type": "boolean", "description": "有効にするか(デフォルト true)"},
+		"description": strParam("Description sent to the model"),
+		"kind":        strParam("shell | command | script (Python only) | http. shell = bash environment declaration (only tells the model the tool can be called directly in bash; no exec/schema needed); the other three require exec"),
+		"exec":        map[string]any{"type": "object", "description": "Execution spec (not needed for the shell kind): command→{command}; script→{code}; http→{method,url,headers,body,proxy,use_recording_proxy}"},
+		"schema":      map[string]any{"type": "object", "description": "Parameter JSON Schema (may be left empty for shell/command/script; required for http and must contain properties)"},
+		"agents":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Agent keys to bind to (optional)"},
+		"deferred":    map[string]any{"type": "boolean", "description": "Whether the tool is deferred (no effect for the shell kind; turn on only for rarely used command/script/http tools)"},
+		"enabled":     map[string]any{"type": "boolean", "description": "Whether it is enabled (default true)"},
 	}, "key", "kind")
 }
 
@@ -192,23 +196,23 @@ func toDBTool(a customToolToolInput) *db.Tool {
 }
 
 func (s *Server) toolCreateCustomTool() actool.CoreTool {
-	return wrTool("create_custom_tool", "【重要】プラットフォームにないツールをインストールしたときは、このツールを呼んで、インストールしたツールをプラットフォームに登録し、プラットフォームから呼び出せるようにしてください！カスタムツール(shell/command/script/http)を作成します。shell=bash 環境の宣言で、key+description+agents だけで足り、exec/schema は不要です。",
-		customToolSchema("ツールの key(英小文字で始め、英数字/アンダースコア)"),
+	return wrTool("create_custom_tool", "[IMPORTANT] When you install a tool the platform does not have, call this tool to register the installed tool with the platform so the platform can invoke it! Creates a custom tool (shell/command/script/http). shell = bash environment declaration; only key+description+agents are needed, no exec/schema.",
+		customToolSchema("Tool key (starts with a lower-case letter; letters/digits/underscores)"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a customToolToolInput
 			_ = json.Unmarshal(in, &a)
 			a.Key = strings.TrimSpace(a.Key)
 			if !reToolKey.MatchString(a.Key) {
-				return actool.Errorf("key は英小文字で始め、英小文字/数字/アンダースコアだけを使ってください"), nil
+				return actool.Errorf("key must start with a lower-case letter and contain only lower-case letters/digits/underscores"), nil
 			}
 			if a.Kind != "shell" && a.Kind != "command" && a.Kind != "script" && a.Kind != "http" {
-				return actool.Errorf("kind は shell / command / script / http のいずれかにしてください"), nil
+				return actool.Errorf("kind must be shell / command / script / http"), nil
 			}
 			if a.Kind == "http" && !hasSchemaProps(a.Schema) {
-				return actool.Errorf("http ツールにはパラメータ JSON Schema が必要です(空欄にはできません)"), nil
+				return actool.Errorf("an http tool must provide a parameter JSON Schema (it must not be empty)"), nil
 			}
 			if exist, _ := s.m.pg.GetTool(a.Key); exist != nil {
-				return actool.Errorf("この key はすでに存在します: " + a.Key), nil
+				return actool.Errorf("key already exists: " + a.Key), nil
 			}
 			if err := s.m.pg.CreateCustomTool(toDBTool(a)); err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -218,20 +222,20 @@ func (s *Server) toolCreateCustomTool() actool.CoreTool {
 }
 
 func (s *Server) toolUpdateCustomTool() actool.CoreTool {
-	return wrTool("update_custom_tool", "既存のカスタムツールを変更します(key で指定)。",
-		customToolSchema("変更するカスタムツールの key"),
+	return wrTool("update_custom_tool", "Modify an existing custom tool (by key).",
+		customToolSchema("Key of the custom tool to modify"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a customToolToolInput
 			_ = json.Unmarshal(in, &a)
 			existing, _ := s.m.pg.GetTool(a.Key)
 			if existing == nil || existing.System {
-				return actool.Errorf("変更できるのはカスタムツールだけです: " + a.Key), nil
+				return actool.Errorf("only custom tools can be modified: " + a.Key), nil
 			}
 			if a.Kind != "shell" && a.Kind != "command" && a.Kind != "script" && a.Kind != "http" {
-				return actool.Errorf("kind は shell / command / script / http のいずれかにしてください"), nil
+				return actool.Errorf("kind must be shell / command / script / http"), nil
 			}
 			if a.Kind == "http" && !hasSchemaProps(a.Schema) {
-				return actool.Errorf("http ツールにはパラメータ JSON Schema が必要です(空欄にはできません)"), nil
+				return actool.Errorf("an http tool must provide a parameter JSON Schema (it must not be empty)"), nil
 			}
 			if err := s.m.pg.UpdateCustomTool(toDBTool(a)); err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -256,18 +260,18 @@ type mcpToolInput struct {
 
 func mcpSchema(withID bool) map[string]any {
 	props := map[string]any{
-		"name":      strParam("MCP サーバー名"),
+		"name":      strParam("MCP server name"),
 		"transport": strParam("stdio | http / sse"),
-		"command":   strParam("stdio の起動コマンド(例 npx)"),
-		"args":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "コマンド引数の配列"},
-		"env":       map[string]any{"type": "object", "description": "環境変数 {KEY:VALUE}"},
-		"url":       strParam("http/sse の URL"),
-		"enabled":   map[string]any{"type": "boolean", "description": "有効にするか(デフォルト true)"},
-		"insecure":  map[string]any{"type": "boolean", "description": "http: TLS 証明書の検証をスキップする(自己署名証明書のときは true にする。デフォルト false)"},
+		"command":   strParam("Launch command for stdio (e.g. npx)"),
+		"args":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Array of command arguments"},
+		"env":       map[string]any{"type": "object", "description": "Environment variables {KEY:VALUE}"},
+		"url":       strParam("URL for http/sse"),
+		"enabled":   map[string]any{"type": "boolean", "description": "Whether it is enabled (default true)"},
+		"insecure":  map[string]any{"type": "boolean", "description": "http: skip TLS certificate verification (set true for self-signed certificates, default false)"},
 	}
 	required := []string{"name", "transport"}
 	if withID {
-		props["id"] = map[string]any{"type": "integer", "description": "変更する MCP サーバーの id"}
+		props["id"] = map[string]any{"type": "integer", "description": "ID of the MCP server to modify"}
 		required = []string{"id", "name", "transport"}
 	}
 	return objSchema(props, required...)
@@ -289,14 +293,14 @@ func (a mcpToolInput) toDB() *db.MCPServer {
 }
 
 func (s *Server) toolCreateMCP() actool.CoreTool {
-	return wrTool("create_mcp", "MCP サーバー(stdio/http/sse)を作成します。作成後は、そのツールを agent の表示設定で許可する必要があります。",
+	return wrTool("create_mcp", "Create an MCP server (stdio/http/sse). After creation its tools must be granted per agent visibility.",
 		mcpSchema(false),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a mcpToolInput
 			_ = json.Unmarshal(in, &a)
 			a.ID = 0
 			if strings.TrimSpace(a.Name) == "" || strings.TrimSpace(a.Transport) == "" {
-				return actool.Errorf("name と transport は必須です"), nil
+				return actool.Errorf("name / transport are required"), nil
 			}
 			id, err := s.m.pg.SaveMCP(a.toDB())
 			if err != nil {
@@ -307,13 +311,13 @@ func (s *Server) toolCreateMCP() actool.CoreTool {
 }
 
 func (s *Server) toolUpdateMCP() actool.CoreTool {
-	return wrTool("update_mcp", "既存の MCP サーバーを変更します(id で指定)。",
+	return wrTool("update_mcp", "Modify an existing MCP server (by id).",
 		mcpSchema(true),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a mcpToolInput
 			_ = json.Unmarshal(in, &a)
 			if a.ID == 0 {
-				return actool.Errorf("id は必須です"), nil
+				return actool.Errorf("id is required"), nil
 			}
 			if _, err := s.m.pg.SaveMCP(a.toDB()); err != nil {
 				return actool.Errorf(err.Error()), nil

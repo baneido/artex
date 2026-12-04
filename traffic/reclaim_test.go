@@ -23,14 +23,14 @@ func bulkRecord(tr *Traffic, host string, n, size int) {
 func TestNewIndexEnablesIncrementalVacuum(t *testing.T) {
 	tr, _ := openTraffic(t)
 	if !tr.incrementalVacuum {
-		t.Fatal("新しいインデックスデータベースで増分回収が有効になっていない")
+		t.Fatal("a newly created index database does not have incremental reclamation enabled")
 	}
 	var mode int
 	if err := tr.DB().QueryRow(`PRAGMA auto_vacuum`).Scan(&mode); err != nil {
 		t.Fatal(err)
 	}
 	if mode != autoVacuumIncremental {
-		t.Fatalf("auto_vacuum=%d。%d である必要がある", mode, autoVacuumIncremental)
+		t.Fatalf("auto_vacuum=%d, want %d", mode, autoVacuumIncremental)
 	}
 }
 
@@ -45,17 +45,17 @@ func TestDeleteReclaimsIndexSpace(t *testing.T) {
 	bulkRecord(tr, host, 30, 200*1024)
 	grown := tr.indexBytes()
 	if grown < 5<<20 {
-		t.Fatalf("インデックスは %d バイトしかなく、回収を検証するサンプルとして足りない", grown)
+		t.Fatalf("index is only %d bytes; sample too small to verify reclamation", grown)
 	}
 
 	if n, err := tr.DeleteHostsExact([]string{host}); err != nil || n != 30 {
-		t.Fatalf("DeleteHostsExact=(%d,%v)。(30,nil) である必要がある", n, err)
+		t.Fatalf("DeleteHostsExact=(%d,%v), want (30,nil)", n, err)
 	}
-	tr.reaping.Wait() // 回収はバックグラウンドで分割して進む
+	tr.reaping.Wait() // reclamation runs in the background in chunks
 
 	after := tr.indexBytes()
 	if after > grown/4 {
-		t.Fatalf("削除後もインデックスが %d バイトを占めている（削除前 %d）。空きがファイルシステムへ戻っていない", after, grown)
+		t.Fatalf("index still occupies %d bytes after deletion (%d before); space was not returned to the filesystem", after, grown)
 	}
 	// A handful of pages incremental_vacuum could not move to the end of the file
 	// is a normal residual; the ~1500 that the deletion freed must be gone.
@@ -64,7 +64,7 @@ func TestDeleteReclaimsIndexSpace(t *testing.T) {
 		t.Fatal(err)
 	}
 	if free > 64 {
-		t.Fatalf("未回収の空きページが %d 個残っている", free)
+		t.Fatalf("%d free pages are still not reclaimed", free)
 	}
 }
 
@@ -74,7 +74,7 @@ func TestDeleteReclaimsIndexSpace(t *testing.T) {
 func TestReclaimMergesFTSTombstones(t *testing.T) {
 	tr, _ := openTraffic(t)
 	if !tr.fts {
-		t.Skip("ドライバが FTS5 を有効にしていない")
+		t.Skip("driver built without FTS5")
 	}
 	// Deleted in batches, which is what leaves tombstones spread over many
 	// segments rather than emptying the index in one shot.
@@ -98,11 +98,11 @@ func TestReclaimMergesFTSTombstones(t *testing.T) {
 		t.Fatal(err)
 	}
 	if exchanges != 0 {
-		t.Fatalf("トラフィックが %d 件残っている", exchanges)
+		t.Fatalf("%d exchanges still remain", exchanges)
 	}
 	// A fully merged, empty contentless index keeps only its structure rows.
 	if segments > 8 {
-		t.Fatalf("全文インデックスにセグメントデータが %d 行残っている。tombstone がマージで回収されていない", segments)
+		t.Fatalf("full-text index still holds %d rows of segment data; tombstones were not merged away", segments)
 	}
 }
 
@@ -134,15 +134,15 @@ func TestReclaimOnLegacyIndexIsHarmless(t *testing.T) {
 	}
 	t.Cleanup(func() { tr.Close() })
 	if tr.incrementalVacuum {
-		t.Fatal("旧データベースが増分回収を有効だと報告してはいけない")
+		t.Fatal("a legacy database must not report incremental reclamation as enabled")
 	}
 
 	const host = "legacy.example.com"
 	bulkRecord(tr, host, 8, 200*1024)
 	if n, err := tr.DeleteHostsExact([]string{host}); err != nil || n != 8 {
-		t.Fatalf("DeleteHostsExact=(%d,%v)。(8,nil) である必要がある", n, err)
+		t.Fatalf("DeleteHostsExact=(%d,%v), want (8,nil)", n, err)
 	}
-	tr.reaping.Wait() // 収束する必要がある。予算の中で止まってはいけない
+	tr.reaping.Wait() // must converge, not hang inside the budget
 
 	// The freelist stays populated: that is the whole reason a compaction entry
 	// point is needed for pre-existing databases.
@@ -151,7 +151,7 @@ func TestReclaimOnLegacyIndexIsHarmless(t *testing.T) {
 		t.Fatal(err)
 	}
 	if free == 0 {
-		t.Fatal("旧データベースが空きページを回収した。テストが旧データベースを本当には作っていない")
+		t.Fatal("the legacy database reclaimed free pages, so the test did not really build a legacy database")
 	}
 }
 
@@ -176,7 +176,7 @@ func TestDeleteAllPurgesAndCompacts(t *testing.T) {
 	}
 	grown := tr.indexBytes()
 	if grown < 5<<20 {
-		t.Fatalf("インデックスは %d バイトしかなく、サンプルが足りない", grown)
+		t.Fatalf("index is only %d bytes; sample too small", grown)
 	}
 
 	deleted, reclaimed, err := tr.DeleteAll()
@@ -184,15 +184,15 @@ func TestDeleteAllPurgesAndCompacts(t *testing.T) {
 		t.Fatalf("DeleteAll: %v", err)
 	}
 	if deleted != 22 {
-		t.Fatalf("deleted=%d。22 である必要がある", deleted)
+		t.Fatalf("deleted=%d, want 22", deleted)
 	}
 	tr.reaping.Wait()
 
 	if reclaimed < grown/2 {
-		t.Fatalf("回収したのは %d バイトだけである（削除前のインデックス %d）", reclaimed, grown)
+		t.Fatalf("only %d bytes reclaimed (index was %d before deletion)", reclaimed, grown)
 	}
 	if after := tr.indexBytes(); after > grown/8 {
-		t.Fatalf("空にしたあともインデックスが %d バイトを占めている（削除前 %d）", after, grown)
+		t.Fatalf("index still occupies %d bytes after clearing (%d before deletion)", after, grown)
 	}
 	for _, q := range []string{
 		`SELECT COUNT(*) FROM exchanges`,
@@ -204,16 +204,16 @@ func TestDeleteAllPurgesAndCompacts(t *testing.T) {
 			t.Fatal(err)
 		}
 		if c != 0 {
-			t.Fatalf("%s = %d。0 である必要がある", q, c)
+			t.Fatalf("%s = %d, want 0", q, c)
 		}
 	}
 	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
-		t.Fatalf("孤立した過去の host ディレクトリが掃除されていない: %v", err)
+		t.Fatalf("orphaned legacy host directory was not cleaned up: %v", err)
 	}
 	// Recording must keep working against the freshly rewritten file.
-	tr.record(newFlow("d.example.com", "GET", "/after", nil, []byte("空にしたあとも記録できる")))
+	tr.record(newFlow("d.example.com", "GET", "/after", nil, []byte("still recordable after clearing")))
 	if n, err := tr.Count(); err != nil || n != 1 {
-		t.Fatalf("空にしたあとの Count=(%d,%v)。(1,nil) である必要がある", n, err)
+		t.Fatalf("Count after clearing=(%d,%v), want (1,nil)", n, err)
 	}
 }
 
@@ -233,7 +233,7 @@ func TestDeleteAllConvertsLegacyIndex(t *testing.T) {
 	}
 	t.Cleanup(func() { tr.Close() })
 	if tr.incrementalVacuum {
-		t.Fatal("旧データベースが増分回収を有効だと報告してはいけない")
+		t.Fatal("a legacy database must not report incremental reclamation as enabled")
 	}
 
 	bulkRecord(tr, "legacy.example.com", 10, 200*1024)
@@ -241,7 +241,7 @@ func TestDeleteAllConvertsLegacyIndex(t *testing.T) {
 		t.Fatalf("DeleteAll: %v", err)
 	}
 	if !tr.incrementalVacuum {
-		t.Fatal("空にしたあとも旧データベースが増分回収モードへ変換されていない")
+		t.Fatal("the legacy database was not converted to incremental reclamation mode after clearing")
 	}
 
 	// The converted database now reclaims on an ordinary host deletion.
@@ -252,6 +252,6 @@ func TestDeleteAllConvertsLegacyIndex(t *testing.T) {
 	}
 	tr.reaping.Wait()
 	if after := tr.indexBytes(); after > grown/4 {
-		t.Fatalf("変換後の通常削除でも回収されていない。%d バイト（削除前 %d）", after, grown)
+		t.Fatalf("an ordinary deletion still did not reclaim after conversion: %d bytes (%d before deletion)", after, grown)
 	}
 }

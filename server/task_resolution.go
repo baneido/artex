@@ -19,7 +19,7 @@ type taskLLMResolution struct {
 
 func (s *Server) resolutionFromProfile(p *db.LLMProfile, source string) taskLLMResolution {
 	if p == nil {
-		return taskLLMResolution{Source: source, Reason: "LLM 設定が存在しません"}
+		return taskLLMResolution{Source: source, Reason: "LLM profile not found"}
 	}
 	id := p.ID
 	result := taskLLMResolution{
@@ -30,11 +30,11 @@ func (s *Server) resolutionFromProfile(p *db.LLMProfile, source string) taskLLMR
 		Source:    source,
 	}
 	if p.APIKey == "" {
-		result.Reason = "LLM 設定に API Key が設定されていません"
+		result.Reason = "LLM profile has no API key set"
 		return result
 	}
 	if _, _, ok := s.providerForProfile(p.ID); !ok {
-		result.Reason = "LLM 設定の形式またはパラメータが無効です"
+		result.Reason = "LLM profile format or parameters are invalid"
 		return result
 	}
 	result.Available = true
@@ -67,7 +67,7 @@ func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution
 	state := t.llmStateSnapshot()
 	if len(state.ProfileIDs) > 0 {
 		if state.ActiveID == nil {
-			return taskLLMResolution{Source: "task_chain", Reason: "タスクの LLM 設定チェーンのクォータを使い切りました"}, nil
+			return taskLLMResolution{Source: "task_chain", Reason: "the task's LLM profile chain has exhausted its quota"}, nil
 		}
 		p, err := s.m.pg.ProfileByID(*state.ActiveID)
 		if err != nil {
@@ -90,14 +90,14 @@ func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution
 	s.cfgMu.Unlock()
 	if on {
 		if name == "" {
-			name = "グローバル設定"
+			name = "Global configuration"
 		}
 		return taskLLMResolution{
 			Name: name, Format: cfg.Provider(), Model: cfg.Model,
 			Source: "environment", Available: true,
 		}, nil
 	}
-	return taskLLMResolution{Source: "global", Reason: "利用できる LLM 設定がありません"}, nil
+	return taskLLMResolution{Source: "global", Reason: "no usable LLM profile"}, nil
 }
 
 func (s *Server) taskLLMResolutionHandler(w http.ResponseWriter, r *http.Request) {

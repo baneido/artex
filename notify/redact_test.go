@@ -12,23 +12,26 @@ import (
 	"testing"
 )
 
-// このファイルは不変条件のテストです。チャネル実装から出るエラーテキストは、認証情報を含んではいけません。
+// This file is an invariant test: **no** error text surfacing from a channel implementation
+// may carry credentials.
 //
-// ファイルを分けた理由です。最初のチャネル用例は成功経路とプラットフォームの業務エラーだけで、
-// 転送層の失敗を見ていませんでした。危険なのは転送層のエラー（接続拒否、DNS 失敗、タイムアウト）です。
-// http.Client.Do が返す *url.Error は、完全な URL をエラーテキストに入れます。この機能の
-// これらのサービスの認証情報は URL の中にあります。認証情報はこの流れで 4 つの出口へ出ます。
+// Why it gets its own file: the original channel cases only covered the success path and
+// platform business errors and never looked at transport-layer failures. Yet transport-layer
+// errors (connection refused / DNS failure / timeout) are exactly the most dangerous ones -
+// the *url.Error returned by http.Client.Do puts the **full URL** into the error text, and
+// for these providers the credentials are right in the URL. Along this string the
+// credential flowed to four exits:
 //
-//	notification_deliveries.last_error  → 平文で保存される
-//	GET /api/notify/deliveries の応答    → チャネル設定のマスクを迂回し、ブラウザへ表示される
-//	サーバーのログ                       → 外へ残されることが多い
-//	テスト送信 API の 502 応答           → フロントに直接出る
+//	notification_deliveries.last_error    → stored in plaintext
+//	GET /api/notify/deliveries response   → bypasses the channel config masking, echoed to the browser
+//	server logs                           → often shipped out and retained
+//	the test-send API's 502 response      → shown directly in the frontend
 //
-// そのため、ここでは関数 1 つを測るのではありません。チャネルごとに、必ず失敗するリクエストを 1 回送り、
-// エラーテキストにその認証情報が無いことを断言します。
+// So this does not test just one function: for every channel it really sends a request
+// that is bound to fail, and asserts that the credential cannot be found in the error text.
 
-// credentialCases は、「認証情報が URL の中にある」チャネルの形をすべて覆います。
-// DingTalk と企業 WeChat は query、Feishu はパスの末尾、Telegram はパスの途中です。
+// credentialCases covers every channel shape where "the credential is in the URL":
+// DingTalk/WeCom in the query, Feishu in the last path segment, Telegram in a middle path segment.
 var credentialCases = []struct {
 	name   string
 	ch     Channel
@@ -36,76 +39,77 @@ var credentialCases = []struct {
 	secret string
 }{
 	{
-		name:   "DingTalk の access_token が query にある",
+		name:   "DingTalk access_token in the query",
 		ch:     dingTalkChannel{},
 		cfg:    map[string]any{"webhook": "http://127.0.0.1:1/robot/send?access_token=" + leakProbeToken},
 		secret: leakProbeToken,
 	},
 	{
-		name:   "企業 WeChat の key が query にある",
+		name:   "WeCom key in the query",
 		ch:     weComChannel{},
 		cfg:    map[string]any{"webhook": "http://127.0.0.1:1/cgi-bin/webhook/send?key=" + leakProbeToken},
 		secret: leakProbeToken,
 	},
 	{
-		name:   "Feishu の hook id がパスの末尾にある",
+		name:   "Feishu hook id in the last path segment",
 		ch:     feishuChannel{},
 		cfg:    map[string]any{"webhook": "http://127.0.0.1:1/open-apis/bot/v2/hook/" + leakProbeToken},
 		secret: leakProbeToken,
 	},
 	{
-		name:   "Telegram の bot token がパスの途中にある",
+		name:   "Telegram bot token in a middle path segment",
 		ch:     telegramChannel{},
 		cfg:    map[string]any{"bot_token": leakProbeToken, "chat_id": "1", "base_url": "http://127.0.0.1:1"},
 		secret: leakProbeToken,
 	},
 	{
-		name:   "DingTalk の署名用シークレット",
+		name:   "DingTalk signing secret",
 		ch:     dingTalkChannel{},
 		cfg:    map[string]any{"webhook": "http://127.0.0.1:1/robot/send", "secret": leakProbeToken},
 		secret: leakProbeToken,
 	},
 }
 
-// leakProbeToken は、本物の認証情報ではありえない番兵です。エラーテキストの中を検索します。
+// leakProbeToken is a sentinel value that can never be a real credential, used to search for it in error text.
 const leakProbeToken = "LEAKPROBE0123456789abcdef"
 
-// TestChannelErrorsNeverLeakCredentials は中心の不変条件です。
+// TestChannelErrorsNeverLeakCredentials is the core invariant.
 func TestChannelErrorsNeverLeakCredentials(t *testing.T) {
 	for _, tc := range credentialCases {
 		t.Run(tc.name, func(t *testing.T) {
-			// 必ず失敗する相手です。127.0.0.1:1 は誰も待っておらず、接続拒否の経路を通ります。
+			// A peer that is bound to fail: nobody listens on 127.0.0.1:1, so this takes the connection-refused path.
 			_, err := tc.ch.Send(context.Background(), tc.cfg, Message{
-				Items: []Item{{FindingID: 1, Severity: "high", Name: "漏えいプローブ"}},
+				Items: []Item{{FindingID: 1, Severity: "high", Name: "leak probe"}},
 			})
 			if err == nil {
-				t.Fatal("到達できないアドレスはエラーになる必要があります")
+				t.Fatal("an unreachable address should produce an error")
 			}
 			assertNoSecret(t, err.Error(), tc.secret)
 		})
 	}
 }
 
-// TestChannelErrorsNeverLeakCredentialsInPermanentPath は永久失敗の分岐を覆います。
-// URL 検証の失敗やプラットフォームの業務エラーもエラーテキストを外へ出し、同じように認証情報を含んではいけません。
+// TestChannelErrorsNeverLeakCredentialsInPermanentPath covers the permanent-failure
+// branches: URL validation failures, platform business errors and the like also pass error
+// text outward, and must not carry credentials either.
 func TestChannelErrorsNeverLeakCredentialsInPermanentPath(t *testing.T) {
 	cases := []struct {
 		name string
 		ch   Channel
 		cfg  map[string]any
 	}{
-		// アドレスに認証情報があり、形式が不正です。validateHTTPURL と url.Parse の分岐を起こします。
-		{"DingTalk のアドレスが不正", dingTalkChannel{}, map[string]any{"webhook": "file:///" + leakProbeToken}},
-		{"企業 WeChat のアドレスが不正", weComChannel{}, map[string]any{"webhook": "gopher://" + leakProbeToken}},
-		{"Feishu のアドレスが不正", feishuChannel{}, map[string]any{"webhook": "ftp://" + leakProbeToken + "/hook"}},
-		{"Telegram API のアドレスが不正", telegramChannel{}, map[string]any{"bot_token": "tok", "chat_id": "1", "base_url": "file://" + leakProbeToken}},
-		{"汎用 Webhook のアドレスが不正", webhookChannel{}, map[string]any{"url": "javascript:" + leakProbeToken}},
+		// The address carries a credential but its format is invalid → triggers the validateHTTPURL / url.Parse branch.
+		{"invalid DingTalk address", dingTalkChannel{}, map[string]any{"webhook": "file:///" + leakProbeToken}},
+		{"invalid WeCom address", weComChannel{}, map[string]any{"webhook": "gopher://" + leakProbeToken}},
+		{"invalid Feishu address", feishuChannel{}, map[string]any{"webhook": "ftp://" + leakProbeToken + "/hook"}},
+		{"invalid Telegram API address", telegramChannel{}, map[string]any{"bot_token": "tok", "chat_id": "1", "base_url": "file://" + leakProbeToken}},
+		{"invalid generic webhook address", webhookChannel{}, map[string]any{"url": "javascript:" + leakProbeToken}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := tc.ch.Send(context.Background(), tc.cfg, Message{Items: []Item{{Severity: "high"}}})
 			if err == nil {
-				t.Fatal("不正な設定はエラーになる必要があります")
+				t.Fatal("an invalid config should produce an error")
 			}
 			assertNoSecret(t, err.Error(), leakProbeToken)
 		})
@@ -115,7 +119,7 @@ func TestChannelErrorsNeverLeakCredentialsInPermanentPath(t *testing.T) {
 func assertNoSecret(t *testing.T, text, secret string) {
 	t.Helper()
 	if strings.Contains(text, secret) {
-		t.Fatalf("エラーテキストが認証情報 %q を漏らしています:\n    %s", secret, text)
+		t.Fatalf("error text leaked the credential %q:\n    %s", secret, text)
 	}
 }
 
@@ -130,27 +134,27 @@ func TestRedactRequestTargetKeepsOnlySchemeAndHost(t *testing.T) {
 	for in, want := range cases {
 		got := redactRequestTarget(in)
 		if got != want {
-			t.Errorf("redactRequestTarget(%q) = %q、期待は %q です", in, got, want)
+			t.Errorf("redactRequestTarget(%q) = %q, want %q", in, got, want)
 		}
-		// 伏せた結果自体に、元のアドレスのパスや query の断片が残ってはいけません。
+		// The redacted result itself must no longer contain any path/query fragment of the original address.
 		if parts := strings.SplitN(in, "://", 2); len(parts) == 2 {
 			if hostAndRest := strings.SplitN(parts[1], "/", 2); len(hostAndRest) == 2 && hostAndRest[1] != "" {
 				if strings.Contains(got, hostAndRest[1]) {
-					t.Errorf("伏せたあともパスや query の断片 %q が残っています: %q", hostAndRest[1], got)
+					t.Errorf("still contains path/query fragment %q after redaction: %q", hostAndRest[1], got)
 				}
 			}
 		}
 	}
-	// 解析できない入力は、元の文字列を決して返しません。
+	// Unparseable input must never be echoed back.
 	for _, bad := range []string{"", "://", "not a url", "http://"} {
 		if got := redactRequestTarget(bad); strings.Contains(got, bad) && bad != "" {
-			t.Errorf("解析できない入力 %q が %q として返っています", bad, got)
+			t.Errorf("unparseable input %q was echoed as %q", bad, got)
 		}
 	}
 }
 
-// TestRedactTransportErrorStripsURL は、*url.Error という具体的な型を見ます。
-// これは http.Client.Do の戻り値の型であり、漏えいの最初の現場です。
+// TestRedactTransportErrorStripsURL targets the concrete *url.Error type directly:
+// it is the return type of http.Client.Do, and also where the leak first happens.
 func TestRedactTransportErrorStripsURL(t *testing.T) {
 	inner := errors.New("dial tcp 127.0.0.1:1: connect: connection refused")
 	uerr := &url.Error{
@@ -161,35 +165,36 @@ func TestRedactTransportErrorStripsURL(t *testing.T) {
 	got := redactTransportError(uerr)
 	assertNoSecret(t, got, leakProbeToken)
 	if !strings.Contains(got, "api.telegram.org") {
-		t.Errorf("調査のため host は残す必要があります。実際は %q です", got)
+		t.Errorf("the host should be kept for troubleshooting, got %q", got)
 	}
 	if !strings.Contains(got, "connection refused") {
-		t.Errorf("調査のため下位の原因は残す必要があります。実際は %q です", got)
+		t.Errorf("the underlying cause should be kept for troubleshooting, got %q", got)
 	}
-	// Op も残します（POST か GET かは調査に意味があります）。
+	// Op must be kept too (whether it is POST or GET matters for troubleshooting).
 	if !strings.Contains(got, "Post") {
-		t.Errorf("操作名は残す必要があります。実際は %q です", got)
+		t.Errorf("the operation name should be kept, got %q", got)
 	}
 }
 
-// TestRedactURLsInTextHandlesFallback は受け皿の経路です。*url.Error ではない独自エラー
-// （リダイレクト方針が返すエラーなど）の中のアドレスも、同じように取り除きます。
+// TestRedactURLsInTextHandlesFallback is the fallback path: addresses in custom errors that
+// are not *url.Error (e.g. the one returned by the redirect policy) must be removed as well.
 func TestRedactURLsInTextHandlesFallback(t *testing.T) {
-	in := fmt.Sprintf("別のホストへのリダイレクトは拒否します（a.example → http://b.example/bot%s/send）", leakProbeToken)
+	in := fmt.Sprintf("refusing cross-host redirect (a.example → http://b.example/bot%s/send)", leakProbeToken)
 	got := redactURLsInText(in)
 	assertNoSecret(t, got, leakProbeToken)
 	if !strings.Contains(got, "http://b.example/…") {
-		t.Errorf("アドレスは伏せた形に置き換える必要があります。実際は %q です", got)
+		t.Errorf("the address should be replaced with its redacted form, got %q", got)
 	}
-	// アドレスを含まないテキストはそのまま残します。
+	// Text without an address is kept as-is.
 	if plain := "dial tcp: connection refused"; redactURLsInText(plain) != plain {
-		t.Error("アドレスを含まないテキストを変えてはいけません")
+		t.Error("text without an address should not be altered")
 	}
 }
 
-// TestCrossHostRedirectRefused は「認証情報が URL にあり、別ホストへのリダイレクトに従うと、認証情報を渡す」を覆います。
-// httptest の 2 つのサービスは 127.0.0.1 の別ポートで待ちます。ポートが違えば Host が違い、
-// ちょうど別ホストへのリダイレクトになります。
+// TestCrossHostRedirectRefused covers "credential in the URL + following a cross-host
+// redirect = handing over the credential". The two httptest servers listen on different
+// ports of 127.0.0.1; a different port means a different Host, which is exactly a
+// cross-host redirect.
 func TestCrossHostRedirectRefused(t *testing.T) {
 	var hit bool
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -207,20 +212,20 @@ func TestCrossHostRedirectRefused(t *testing.T) {
 		map[string]any{"webhook": redirector.URL + "/robot/send?access_token=" + leakProbeToken},
 		Message{Items: []Item{{Severity: "high"}}})
 	if err == nil {
-		t.Fatal("別ホストへのリダイレクトは拒否される必要があります")
+		t.Fatal("a cross-host redirect should be refused")
 	}
 	if hit {
-		t.Fatal("リダイレクト先にアクセスしました。認証情報がリダイレクトとともに外へ出ています")
+		t.Fatal("the redirect target was hit - the credential has leaked along with the redirect")
 	}
 	assertNoSecret(t, err.Error(), leakProbeToken)
 }
 
-// TestSameHostRedirectAllowed は逆の用例です。同じホストへのリダイレクト（末尾のスラッシュを足すなど）は、引き続き使えます。
-// 使えないと、正常な作業の流れまで止まります。
+// TestSameHostRedirectAllowed is the reverse case: same-host redirects (e.g. adding a
+// trailing slash) must keep working, otherwise normal workflows get blocked along with it.
 func TestSameHostRedirectAllowed(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/robot/send" {
-			// 同じホスト、同じポートへのリダイレクトです。
+			// A redirect on the same host and port.
 			http.Redirect(w, r, "/robot/send/", http.StatusTemporaryRedirect)
 			return
 		}
@@ -231,6 +236,6 @@ func TestSameHostRedirectAllowed(t *testing.T) {
 	if _, err := (dingTalkChannel{}).Send(context.Background(),
 		map[string]any{"webhook": srv.URL + "/robot/send"},
 		Message{Items: []Item{{Severity: "high"}}}); err != nil {
-		t.Fatalf("同じホストへのリダイレクトを拒否してはいけません: %v", err)
+		t.Fatalf("a same-host redirect should not be refused: %v", err)
 	}
 }

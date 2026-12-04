@@ -1,27 +1,29 @@
 @echo off
-rem コンソールを UTF-8 にする。そうしないと、このファイルの日本語が GBK 端末では文字化けする。
+rem Switch the console to UTF-8; otherwise this file displays as garbage in a GBK terminal.
 chcp 65001 >nul 2>&1
-rem ARTEX 常駐起動スクリプト（Windows）
+rem ARTEX supervisor startup script (Windows)
 rem
-rem 使い方:
-rem   start.bat                  フォアグラウンドで実行する（Ctrl-C で停止）
-rem   start.bat -addr :9000      追加の引数はそのまま artex に渡す
+rem Usage:
+rem   start.bat                  Run in the foreground (Ctrl-C to stop)
+rem   start.bat -addr :9000      Extra arguments are passed through to artex
 rem
-rem やることは一つだけである。artex.exe を起動し、終了コードで再起動するかどうかを決める。
+rem It does one thing only: run artex.exe, then decide from the exit code whether
+rem to start it again.
 rem
-rem   0      ユーザーが正常に停止した -> ループを抜ける
-rem   75     プログラムが再起動を要求した -> すぐに再実行する（画面で「ワンクリックアップデート」または「ロールバック」を押した）
-rem   その他 クラッシュした            -> 待ってから再実行する（1->2->4…最大 60 秒）
+rem   0      User stopped normally  -> exit the loop
+rem   75     Program requested restart -> rerun immediately (page clicked "Update" or "Rollback")
+rem   other  Crash                 -> back off and rerun (1->2->4… up to 60 seconds)
 rem
-rem ダウンロード、SHA256 の検証、入れ替えはここでは行わない。すべて artex 自身が起動時に完了する
-rem （selfupdate パッケージ）。スクリプトは単純なままにする。詳しくは start.sh 先頭の説明を参照する。
+rem Downloading, SHA256 verification, and swapping are not done here; artex does
+rem it all itself at startup (the selfupdate package). The script stays simple;
+rem see the top of start.sh for details.
 
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
 
 set "BIN=artex.exe"
 if not exist "%BIN%" (
-	echo [artex] 実行ファイル %BIN% が見つかりません 1>&2
+	echo [artex] executable not found: %BIN% 1>&2
 	exit /b 1
 )
 
@@ -34,19 +36,19 @@ set /a delay=1
 set "code=!ERRORLEVEL!"
 
 if "!code!"=="0" (
-	echo [artex] 正常に終了しました
+	echo [artex] exited normally
 	exit /b 0
 )
 
 if "!code!"=="%RESTART_CODE%" (
-	rem アップデートまたはロールバックの準備ができている。再実行後、artex は起動時に入れ替えを完了する。
-	echo [artex] 再起動を要求しました（新しいバージョンを適用します）…
+	rem Update/rollback is ready: after rerunning, artex completes the swap at startup.
+	echo [artex] restart requested (applying new version)…
 	set /a delay=1
 	goto loop
 )
 
-echo [artex] 異常終了しました ^(code=!code!^)。!delay! 秒後に再起動します 1>&2
-rem リダイレクトされたコンソールでは timeout が失敗する。ping で代替する（N 秒待つには N+1 回必要である）。
+echo [artex] exited abnormally ^(code=!code!^), restarting in !delay!s 1>&2
+rem timeout fails in a redirected console; use ping as a fallback (N seconds of delay needs N+1 pings).
 set /a pings=!delay!+1
 ping -n !pings! 127.0.0.1 >nul 2>&1
 set /a delay=!delay!*2

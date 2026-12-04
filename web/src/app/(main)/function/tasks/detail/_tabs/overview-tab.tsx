@@ -1,5 +1,4 @@
 "use client";
-
 import * as React from "react";
 
 import {
@@ -27,6 +26,7 @@ import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
+import { type UITranslate, useUITranslation } from "@/i18n/use-ui-translation";
 import { api } from "@/lib/api";
 import type {
   AssetInterceptKind,
@@ -41,43 +41,44 @@ import type {
   TaskScopeRow,
 } from "@/lib/types";
 
-// 紧凑格式化 token 数（12345 → 12.3k，2000000 → 2M）。
+// Compact token formatting (12345 → 12.3k, 2000000 → 2M).
 function fmtTokens(n: number): string {
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1) + "M";
   if (n >= 1000) return (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k";
   return String(n);
 }
 
-// キャッシュヒット率 = キャッシュ読み取り / 入力（InputTokens はすでに cache_read の部分集合を含む。だから比率は 0–100%）。
+// Cache hit rate = cache reads / input (InputTokens already includes the cache_read subset, so the ratio is 0–100%).
 function cacheHitRate(cacheRead: number, input: number): string {
   if (input <= 0) return "—";
   return Math.round((cacheRead / input) * 100) + "%";
 }
 
-// テスト範囲1件の表示値。ドメイン、網、企業。
-function scopeValue(row: TaskScopeRow): string {
+// Display value for a test-scope row: domain / network / company.
+function scopeValue(row: TaskScopeRow, ui: UITranslate): string {
   if (row.value) return row.value;
   if (row.domain) return row.domain;
   if (row.net) return row.net;
-  if (row.company_id) return row.company_name?.trim() ? row.company_name : `企業 #${row.company_id}`;
+  if (row.company_id)
+    return row.company_name?.trim() ? row.company_name : ui("screen.ef6e5841efc6ef", { v0: row.company_id });
   return "—";
 }
 
-const SCOPE_KIND_LABELS: Record<TaskScopeRow["kind"], string> = {
-  company: "企業",
-  root_domain: "ルートドメイン",
-  subdomain: "サブドメイン",
+const SCOPE_KIND_LABELS = (ui: UITranslate): Record<TaskScopeRow["kind"], string> => ({
+  company: ui("screen.e06ff957ed48e8"),
+  root_domain: ui("screen.bc208f697acff9"),
+  subdomain: ui("screen.4b4788120c34db"),
   ip: "IP",
-  cidr: "ネットワーク帯",
+  cidr: ui("screen.097e79b99ea5ca"),
   icp: "ICP",
-  keyword: "キーワード",
-};
+  keyword: ui("screen.1f7f0db90f932d"),
+});
 
-const SCOPE_SOURCE_LABELS: Record<TaskScopeRow["source"], string> = {
-  auto: "自動",
+const SCOPE_SOURCE_LABELS = (ui: UITranslate): Record<TaskScopeRow["source"], string> => ({
+  auto: ui("screen.7eb336e42cb507"),
   agent: "Agent",
-  manual: "手動",
-};
+  manual: ui("screen.962f41ef825b72"),
+});
 
 function StatCard({
   label,
@@ -104,6 +105,8 @@ function StatCard({
 }
 
 export function OverviewTab({ taskId }: { taskId: string }) {
+  const { ui } = useUITranslation();
+
   const [task, setTask] = React.useState<Task | null>(null);
   const [stats, setStats] = React.useState<Stats | null>(null);
   const [intents, setIntents] = React.useState<TaskNode[]>([]);
@@ -116,17 +119,17 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     pct: number | null;
     by_type: { type: string; total: number; tested: number }[];
   } | null>(null);
-  // 再実行中のインテント id（"__all__" は一括）。ボタンを無効にして回転させる。
+  // Intent ids being rerun ("__all__" means batch), used to disable buttons and show a spinner.
   const [rerunning, setRerunning] = React.useState<Set<string>>(new Set());
-  // テスト範囲の一覧と、追加フォームの状態。
+  // Test-scope list + add-form state.
   const [scope, setScope] = React.useState<TaskScopeRow[]>([]);
   const [scopeKind, setScopeKind] = React.useState<TaskScopeRow["kind"]>("root_domain");
   const [scopeValueInput, setScopeValueInput] = React.useState("");
   const [scopeBusy, setScopeBusy] = React.useState(false);
   const [scopeErr, setScopeErr] = React.useState("");
-  // モデル別の token 使用量（常時オンの llm_usage 台帳から。呼び出しごとに正確）。
+  // Token usage by model (from the always-on llm_usage ledger, exact per call).
   const [modelTokens, setModelTokens] = React.useState<ModelTokenStat[]>([]);
-  // 目標管理。目標一覧、追加フォーム、行内編集の状態。
+  // Goal management: goal list + add form + inline edit state.
   const [goals, setGoals] = React.useState<TaskGoal[]>([]);
   const [goalText, setGoalText] = React.useState("");
   const [goalVuln, setGoalVuln] = React.useState("");
@@ -135,7 +138,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const [editingGoalId, setEditingGoalId] = React.useState<string | null>(null);
   const [editText, setEditText] = React.useState("");
   const [editVuln, setEditVuln] = React.useState("");
-  // 制約管理。制約一覧、追加フォーム、行内編集の状態。
+  // Constraint management: constraint list + add form + inline edit state.
   const [constraints, setConstraints] = React.useState<TaskConstraint[]>([]);
   const [conText, setConText] = React.useState("");
   const [conKind, setConKind] = React.useState<TaskConstraint["kind"]>("deny");
@@ -150,7 +153,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       const resp = await api.tokensByModel(taskId);
       setModelTokens(resp.models);
     } catch {
-      // 無視する。PG が無いと API はエラーになり、カードは自然に空になる
+      // Ignore: the endpoint errors without PG, and the card simply stays empty
     }
   }, [taskId]);
 
@@ -159,7 +162,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       const resp = await api.taskScope(taskId);
       setScope(resp.scope);
     } catch {
-      // 無視する。asset store が無いと API は 503 になり、範囲カードは自然に空になる
+      // Ignore: the endpoint returns 503 without an asset store, and the scope card simply stays empty
     }
   }, [taskId]);
 
@@ -168,7 +171,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       const resp = await api.taskGoals(taskId);
       setGoals(resp.goals);
     } catch {
-      // 無視する。一時的なエラーで、次のポーリングで再試行する
+      // Ignore: transient error; retried on the next poll
     }
   }, [taskId]);
 
@@ -183,7 +186,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       setGoalVuln("");
       await loadGoals();
     } catch (e) {
-      setGoalErr(e instanceof Error ? e.message : "追加に失敗しました");
+      setGoalErr(e instanceof Error ? e.message : ui("screen.2ca15f1e2bb7d9"));
     } finally {
       setGoalBusy(false);
     }
@@ -211,7 +214,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       cancelEditGoal();
       await loadGoals();
     } catch (e) {
-      setGoalErr(e instanceof Error ? e.message : "保存に失敗しました");
+      setGoalErr(e instanceof Error ? e.message : ui("screen.6309a3bb5ba4c7"));
     } finally {
       setGoalBusy(false);
     }
@@ -222,7 +225,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     try {
       await api.deleteGoal(taskId, g.id);
     } catch {
-      await loadGoals(); // 削除に失敗したら、取り直して戻す
+      await loadGoals(); // Delete failed: refetch to restore
     }
   };
 
@@ -231,7 +234,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       const resp = await api.taskConstraints(taskId);
       setConstraints(resp.constraints);
     } catch {
-      // 無視する。一時的なエラーで、次のポーリングで再試行する
+      // Ignore: transient error; retried on the next poll
     }
   }, [taskId]);
 
@@ -245,7 +248,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       setConText("");
       await loadConstraints();
     } catch (e) {
-      setConErr(e instanceof Error ? e.message : "追加に失敗しました");
+      setConErr(e instanceof Error ? e.message : ui("screen.2ca15f1e2bb7d9"));
     } finally {
       setConBusy(false);
     }
@@ -273,7 +276,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       cancelEditConstraint();
       await loadConstraints();
     } catch (e) {
-      setConErr(e instanceof Error ? e.message : "保存に失敗しました");
+      setConErr(e instanceof Error ? e.message : ui("screen.6309a3bb5ba4c7"));
     } finally {
       setConBusy(false);
     }
@@ -284,7 +287,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     try {
       await api.deleteConstraint(taskId, c.id);
     } catch {
-      await loadConstraints(); // 削除に失敗したら、取り直して戻す
+      await loadConstraints(); // Delete failed: refetch to restore
     }
   };
 
@@ -298,7 +301,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       setScopeValueInput("");
       await loadScope();
     } catch (e) {
-      setScopeErr(e instanceof Error ? e.message : "追加に失敗しました");
+      setScopeErr(e instanceof Error ? e.message : ui("screen.2ca15f1e2bb7d9"));
     } finally {
       setScopeBusy(false);
     }
@@ -309,7 +312,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     try {
       await api.deleteTaskScope(taskId, row.id);
     } catch {
-      await loadScope(); // 削除に失敗したら、取り直して戻す
+      await loadScope(); // Delete failed: refetch to restore
     }
   };
 
@@ -321,20 +324,21 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       return next;
     });
 
-  // 1件を再実行する。open に戻す（ローカル state を楽観更新し、3秒ポーリングが兜底する）。worker が取り直して最初から走る。
+  // Rerun a single intent: set back to open (optimistic local update, with a 3s poll fallback);
+  // the worker will claim it again and rerun from the start.
   const rerunOne = async (id: string) => {
     markRerun(id, true);
     try {
       await api.rerunIntent(taskId, id);
       setIntents((prev) => prev.map((i) => (i.id === id ? { ...i, state: "open" } : i)));
     } catch {
-      // 失敗は無視する。次のポーリングでも blocked のままで、ユーザーはもう一度押せる
+      // Ignore failures: the next poll still shows blocked, and the user can click again
     } finally {
       markRerun(id, false);
     }
   };
 
-  // このタスクの blocked を一括で再実行する。
+  // Rerun all blocked intents in this task.
   const rerunAll = async () => {
     markRerun("__all__", true);
     try {
@@ -417,7 +421,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const blocked = intents.filter((i) => i.state === "blocked");
   const taskFindings = findings.filter((f) => f.task_id === taskId);
   const goalsPct = task?.goals_total ? Math.round(((task.goals_met ?? 0) / task.goals_total) * 100) : 0;
-  // token の合計（全モデル）。カード上部の概要に使う。
+  // Token totals (across all models), used for the card header overview.
   const tokenTotals = modelTokens.reduce(
     (acc, m) => {
       acc.input += m.input_tokens;
@@ -432,41 +436,43 @@ export function OverviewTab({ taskId }: { taskId: string }) {
 
   return (
     <div className="flex flex-col gap-4">
-      {/* 元のタスク説明と目標（作成時に入れたもの）。上に置き、いつでも見返せるようにする。 */}
+      {/* Original task description and goal (entered at creation), pinned to the top for easy reference. */}
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <TargetIcon className="size-4 text-primary" /> タスクの説明と目標
+            <TargetIcon className="size-4 text-primary" /> {ui("screen.dcd70cbdff463d")}
           </CardTitle>
         </CardHeader>
         <CardContent className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div className="flex flex-col gap-1.5">
-            <div className="text-xs font-medium text-muted-foreground">説明</div>
+            <div className="text-xs font-medium text-muted-foreground">{ui("screen.dc2ba467fc7ac9")}</div>
             <p className="text-sm whitespace-pre-wrap break-words">{task?.description?.trim() || "—"}</p>
           </div>
           <div className="flex flex-col gap-1.5">
-            <div className="text-xs font-medium text-muted-foreground">目標</div>
+            <div className="text-xs font-medium text-muted-foreground">{ui("screen.57060c88a36bf3")}</div>
             <p className="text-sm whitespace-pre-wrap break-words">{task?.goal?.trim() || "—"}</p>
           </div>
         </CardContent>
       </Card>
-      {/* 目標管理。このタスクの探索目標を見る、追加する、変更する、削除する。追加と変更はプランナーに通知してタスクを再開する。
-          削除はプランナーに通知するだけ（再開しない）。目標は最終的に引き渡せて検証できる結果であり、攻撃手順や偵察動作ではない。 */}
+      {/* Goal management: view/add/edit/delete this task's exploration goals. Adding and editing notify
+          the planner and revive the task; deleting only notifies the planner (no revival). A goal = a
+          final deliverable/verifiable result, not an attack step or reconnaissance action. */}
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <ListChecksIcon className="size-4 text-primary" /> 目標管理
+            <ListChecksIcon className="size-4 text-primary" /> {ui("screen.5cb4a135cb1231")}
             <span className="text-muted-foreground text-xs font-normal">
-              （最終的に検証可能な目標、計 {goals.length} 件。追加や変更はプランナーに通知され、タスクが再開されます）
+              {ui("screen.414cc950518ecd")}
+              {goals.length} {ui("screen.d968fad4df505c")}
             </span>
           </CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
-          {/* 新增表单 */}
+          {/* Add form */}
           <div className="flex flex-wrap items-center gap-2">
             <Input
               className="h-7 min-w-56 flex-1 text-sm"
-              placeholder="目標を追加。例『管理者アカウントへの権限外アクセスを得る』"
+              placeholder={ui("screen.27c7741caebcad")}
               value={goalText}
               onChange={(e) => setGoalText(e.target.value)}
               onKeyDown={(e) => {
@@ -476,7 +482,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             />
             <Input
               className="h-7 w-32 text-sm"
-              placeholder="脆弱性クラス(任意)"
+              placeholder={ui("screen.bded0a7d463a70")}
               value={goalVuln}
               onChange={(e) => setGoalVuln(e.target.value)}
               onKeyDown={(e) => {
@@ -485,11 +491,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               disabled={goalBusy}
             />
             <Button size="sm" variant="outline" disabled={goalBusy || !goalText.trim()} onClick={() => void addGoal()}>
-              <PlusIcon className="size-3.5" /> 追加
+              <PlusIcon className="size-3.5" /> {ui("screen.7a8a11ead50742")}
             </Button>
             {goalErr && <span className="text-xs text-red-500">{goalErr}</span>}
           </div>
-          {/* 目標一覧 */}
+          {/* Goal list */}
           {goals.length > 0 ? (
             <div className="flex flex-col gap-1.5">
               {goals.map((g) =>
@@ -508,7 +514,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                     />
                     <Input
                       className="h-7 w-32 text-sm"
-                      placeholder="脆弱性クラス(任意)"
+                      placeholder={ui("screen.bded0a7d463a70")}
                       value={editVuln}
                       onChange={(e) => setEditVuln(e.target.value)}
                       onKeyDown={(e) => {
@@ -568,38 +574,37 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               )}
             </div>
           ) : (
-            <p className="text-muted-foreground text-sm">
-              目標はありません。追加すると、プランナーがそれをもとに探索インテントを発行し、達成を判定します。
-            </p>
+            <p className="text-muted-foreground text-sm">{ui("screen.6ca1f2eb099b5e")}</p>
           )}
         </CardContent>
       </Card>
-      {/* 操作制約の管理。allow は許可、deny は禁止。制約は次の計画のときに planner と worker のシステム
-          プロンプトへ入り、探索の境界を決める（注入範囲はシステム設定で planner と worker を切り替えられる）。変更はその場で実行を止めず、
-          下一轮规划自然读到。 */}
+      {/* Operation constraint management: allow / deny. Constraints are injected into the planner/worker
+          system prompt on the next planning round to bound exploration (toggles for planner/worker live
+          in System settings). Changes do not interrupt immediately; the next planning round reads them. */}
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <ShieldAlertIcon className="size-4 text-amber-500" /> 操作制約
+            <ShieldAlertIcon className="size-4 text-amber-500" /> {ui("screen.a8e4b260e16c59")}
             <span className="text-muted-foreground text-xs font-normal">
-              （planner/worker の探索範囲を定めます。計 {constraints.length} 件。変更は次回の計画から有効）
+              {ui("screen.691f172a77731d")}
+              {constraints.length} {ui("screen.e8bc17b1cbc7c0")}
             </span>
           </CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
-          {/* 新增表单 */}
+          {/* Add form */}
           <div className="flex flex-wrap items-center gap-2">
             <NativeSelect
               size="sm"
               value={conKind}
               onChange={(e) => setConKind(e.target.value as TaskConstraint["kind"])}
             >
-              <NativeSelectOption value="deny">禁止</NativeSelectOption>
-              <NativeSelectOption value="allow">許可</NativeSelectOption>
+              <NativeSelectOption value="deny">{ui("screen.b645c326ce3ecb")}</NativeSelectOption>
+              <NativeSelectOption value="allow">{ui("screen.ce7ef28b670ade")}</NativeSelectOption>
             </NativeSelect>
             <Input
               className="h-7 min-w-56 flex-1 text-sm"
-              placeholder="操作制約を 1 件。例『現在のポートだけをテストし、他のポートはスキャンしない』"
+              placeholder={ui("screen.8a26794f3e2cef")}
               value={conText}
               onChange={(e) => setConText(e.target.value)}
               onKeyDown={(e) => {
@@ -613,11 +618,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               disabled={conBusy || !conText.trim()}
               onClick={() => void addConstraint()}
             >
-              <PlusIcon className="size-3.5" /> 追加
+              <PlusIcon className="size-3.5" /> {ui("screen.7a8a11ead50742")}
             </Button>
             {conErr && <span className="text-xs text-red-500">{conErr}</span>}
           </div>
-          {/* 约束列表 */}
+          {/* Constraint list */}
           {constraints.length > 0 ? (
             <div className="flex flex-col gap-1.5">
               {constraints.map((c) =>
@@ -628,8 +633,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       value={editConKind}
                       onChange={(e) => setEditConKind(e.target.value as TaskConstraint["kind"])}
                     >
-                      <NativeSelectOption value="deny">禁止</NativeSelectOption>
-                      <NativeSelectOption value="allow">許可</NativeSelectOption>
+                      <NativeSelectOption value="deny">{ui("screen.b645c326ce3ecb")}</NativeSelectOption>
+                      <NativeSelectOption value="allow">{ui("screen.ce7ef28b670ade")}</NativeSelectOption>
                     </NativeSelect>
                     <Input
                       className="h-7 min-w-56 flex-1 text-sm"
@@ -670,7 +675,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                           : "bg-red-500/15 text-red-600 dark:text-red-400"
                       }`}
                     >
-                      {c.kind === "allow" ? "許可" : "禁止"}
+                      {c.kind === "allow" ? ui("screen.ce7ef28b670ade") : ui("screen.b645c326ce3ecb")}
                     </span>
                     <span className="min-w-0 flex-1 break-words">{c.text}</span>
                     <Button
@@ -696,9 +701,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               )}
             </div>
           ) : (
-            <p className="text-muted-foreground text-sm">
-              操作制約はありません。タスク作成時に説明/目標から自動抽出されます。ここで手動で追加、削除、変更して「どの操作を許可/禁止するか」を定めることもできます。
-            </p>
+            <p className="text-muted-foreground text-sm">{ui("screen.fbc65e7a177185")}</p>
           )}
         </CardContent>
       </Card>
@@ -707,8 +710,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
-              <TargetIcon className="size-4 text-emerald-500" /> 資産のテストカバレッジ
-              <span className="text-muted-foreground text-xs font-normal">（概算、参考値）</span>
+              <TargetIcon className="size-4 text-emerald-500" /> {ui("screen.1f3fea8ba99368")}
+              <span className="text-muted-foreground text-xs font-normal">{ui("screen.3bbf3619429b58")}</span>
             </CardTitle>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
@@ -717,7 +720,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 {coverage.pct != null ? Math.round(coverage.pct * 100) + "%" : "—"}
               </span>
               <span className="text-muted-foreground text-sm">
-                テスト済み {coverage.tested} / 範囲内 {coverage.denominator}
+                {ui("screen.a5b4e9d5e4e0f1")}
+                {coverage.tested} {ui("screen.aac19d278a1d06")}
+                {coverage.denominator}
               </span>
             </div>
             {coverage.pct != null && <Progress value={Math.round(coverage.pct * 100)} />}
@@ -736,51 +741,53 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </CardContent>
         </Card>
       )}
-      {/* LLM Token 使用量。モデル別に分ける。データは llm_records から（LLM 記録をオンにする必要がある）。 */}
+      {/* LLM token usage: grouped by model, data from llm_records (LLM recording must be enabled). */}
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <CoinsIcon className="size-4 text-amber-500" /> LLM Token 使用量
+            <CoinsIcon className="size-4 text-amber-500" /> {ui("screen.a9f27504fc5dfa")}
             <span className="text-muted-foreground text-xs font-normal">
-              （モデル別{tokenTotals.calls > 0 ? `、計 ${tokenTotals.calls} 回の呼び出し` : ""}）
+              {ui("screen.518ff9cbbd34ee")}
+              {tokenTotals.calls > 0 ? ui("screen.8ae5affe549abb", { v0: tokenTotals.calls }) : ""}
+              {ui("punctuation.f2e44c6c95")}
             </span>
           </CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
           {modelTokens.length > 0 ? (
             <>
-              {/* 合计总览 */}
+              {/* Totals overview */}
               <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 text-sm">
                 <span className="tabular-nums">
-                  <span className="text-muted-foreground">入力 </span>
+                  <span className="text-muted-foreground">{ui("screen.2087c777c06fef")}</span>
                   <span className="font-semibold">{fmtTokens(tokenTotals.input)}</span>
                 </span>
                 <span className="tabular-nums">
-                  <span className="text-muted-foreground">出力 </span>
+                  <span className="text-muted-foreground">{ui("screen.fb04addb4c2654")}</span>
                   <span className="font-semibold">{fmtTokens(tokenTotals.output)}</span>
                 </span>
                 <span className="tabular-nums">
-                  <span className="text-muted-foreground">キャッシュ読み取り </span>
+                  <span className="text-muted-foreground">{ui("screen.ae5090199fb03c")}</span>
                   <span className="font-semibold">{fmtTokens(tokenTotals.cacheRead)}</span>
                 </span>
                 <span className="tabular-nums">
-                  <span className="text-muted-foreground">キャッシュヒット率 </span>
+                  <span className="text-muted-foreground">{ui("screen.13b61c5f697b67")}</span>
                   <span className="font-semibold text-emerald-500">
                     {cacheHitRate(tokenTotals.cacheRead, tokenTotals.input)}
                   </span>
                 </span>
               </div>
-              {/* 按模型明细表 */}
+              {/* Per-model breakdown */}
               <div className="overflow-x-auto">
                 <table className="w-full text-sm">
                   <thead>
                     <tr className="text-muted-foreground border-b text-left text-xs">
-                      <th className="py-1.5 pr-3 font-medium">モデル</th>
-                      <th className="py-1.5 pr-3 text-right font-medium">呼び出し</th>
-                      <th className="py-1.5 pr-3 text-right font-medium">入力</th>
-                      <th className="py-1.5 pr-3 text-right font-medium">出力</th>
-                      <th className="py-1.5 pr-3 text-right font-medium">キャッシュ読み取り</th>
-                      <th className="py-1.5 text-right font-medium">ヒット率</th>
+                      <th className="py-1.5 pr-3 font-medium">{ui("screen.c98e118e0a43f0")}</th>
+                      <th className="py-1.5 pr-3 text-right font-medium">{ui("screen.653b123c956d3b")}</th>
+                      <th className="py-1.5 pr-3 text-right font-medium">{ui("screen.2087c777c06fef")}</th>
+                      <th className="py-1.5 pr-3 text-right font-medium">{ui("screen.fb04addb4c2654")}</th>
+                      <th className="py-1.5 pr-3 text-right font-medium">{ui("screen.ae5090199fb03c")}</th>
+                      <th className="py-1.5 text-right font-medium">{ui("screen.da9e37af918721")}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -803,50 +810,49 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               </div>
             </>
           ) : (
-            <p className="text-muted-foreground text-sm">
-              LLM の使用量はありません（タスクがまだ呼び出しを行っていないか、記録を書き込み中です）。
-            </p>
+            <p className="text-muted-foreground text-sm">{ui("screen.2cba33889bbb40")}</p>
           )}
         </CardContent>
       </Card>
-      {/* テスト範囲。カバレッジの分母と認可境界。手動で追加と削除ができる。 */}
+      {/* Test scope: coverage denominator + authorization boundary; can be added and removed manually. */}
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <ShieldCheckIcon className="size-4 text-emerald-500" /> テスト範囲
+            <ShieldCheckIcon className="size-4 text-emerald-500" /> {ui("screen.018520e616738b")}
             <span className="text-muted-foreground text-xs font-normal">
-              （カバレッジの分母 + 許可された境界、計 {scope.length} 件）
+              {ui("screen.74ca645474f495")}
+              {scope.length} {ui("screen.34265e57698b1a")}
             </span>
           </CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
-          {/* 新增表单 */}
+          {/* Add form */}
           <div className="flex flex-wrap items-center gap-2">
             <NativeSelect
               size="sm"
               value={scopeKind}
               onChange={(e) => setScopeKind(e.target.value as TaskScopeRow["kind"])}
             >
-              <NativeSelectOption value="root_domain">ルートドメイン</NativeSelectOption>
-              <NativeSelectOption value="subdomain">サブドメイン</NativeSelectOption>
+              <NativeSelectOption value="root_domain">{ui("screen.bc208f697acff9")}</NativeSelectOption>
+              <NativeSelectOption value="subdomain">{ui("screen.4b4788120c34db")}</NativeSelectOption>
               <NativeSelectOption value="ip">IP</NativeSelectOption>
-              <NativeSelectOption value="cidr">ネットワーク帯</NativeSelectOption>
+              <NativeSelectOption value="cidr">{ui("screen.097e79b99ea5ca")}</NativeSelectOption>
               <NativeSelectOption value="icp">ICP</NativeSelectOption>
-              <NativeSelectOption value="keyword">キーワード</NativeSelectOption>
-              <NativeSelectOption value="company">企業</NativeSelectOption>
+              <NativeSelectOption value="keyword">{ui("screen.1f7f0db90f932d")}</NativeSelectOption>
+              <NativeSelectOption value="company">{ui("screen.e06ff957ed48e8")}</NativeSelectOption>
             </NativeSelect>
             <Input
               className="h-7 w-56 text-sm"
               placeholder={
                 scopeKind === "company"
-                  ? "企業名または id"
+                  ? ui("screen.8df2fce4fbb7e2")
                   : scopeKind === "ip" || scopeKind === "cidr"
-                    ? "例 10.0.0.1 または 10.0.0.0/24"
+                    ? ui("screen.af924e597043e2")
                     : scopeKind === "icp"
-                      ? "例 京ICP备12345678号-1"
+                      ? ui("screen.e1be8d821d9d6a")
                       : scopeKind === "keyword"
-                        ? "例 企業名キーワード"
-                        : "例 example.com"
+                        ? ui("screen.ecb61a559391db")
+                        : ui("screen.f51539de19d5cf")
               }
               value={scopeValueInput}
               onChange={(e) => setScopeValueInput(e.target.value)}
@@ -861,20 +867,20 @@ export function OverviewTab({ taskId }: { taskId: string }) {
               disabled={scopeBusy || !scopeValueInput.trim()}
               onClick={() => void addScope()}
             >
-              <PlusIcon className="size-3.5" /> 追加
+              <PlusIcon className="size-3.5" /> {ui("screen.7a8a11ead50742")}
             </Button>
             {scopeErr && <span className="text-xs text-red-500">{scopeErr}</span>}
           </div>
-          {/* 范围列表 */}
+          {/* Scope list */}
           {scope.length > 0 ? (
             <div className="flex flex-col gap-1.5">
               {scope.map((row) => (
                 <div key={row.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
                   <span className="bg-muted text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-xs">
-                    {SCOPE_KIND_LABELS[row.kind]}
+                    {SCOPE_KIND_LABELS(ui)[row.kind]}
                   </span>
-                  <span className="min-w-0 flex-1 truncate font-mono text-xs">{scopeValue(row)}</span>
-                  <span className="text-muted-foreground shrink-0 text-xs">{SCOPE_SOURCE_LABELS[row.source]}</span>
+                  <span className="min-w-0 flex-1 truncate font-mono text-xs">{scopeValue(row, ui)}</span>
+                  <span className="text-muted-foreground shrink-0 text-xs">{SCOPE_SOURCE_LABELS(ui)[row.source]}</span>
                   {row.task_id.toString() === taskId ? (
                     <Button
                       size="sm"
@@ -885,15 +891,13 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       <Trash2Icon className="size-3.5 text-red-500" />
                     </Button>
                   ) : (
-                    <span className="text-muted-foreground shrink-0 text-xs">継承</span>
+                    <span className="text-muted-foreground shrink-0 text-xs">{ui("screen.49f1e2b9d18b55")}</span>
                   )}
                 </div>
               ))}
             </div>
           ) : (
-            <p className="text-muted-foreground text-sm">
-              テスト範囲はありません。追加すると資産カバレッジの分母として使われます。
-            </p>
+            <p className="text-muted-foreground text-sm">{ui("screen.1a08b3ad372db3")}</p>
           )}
         </CardContent>
       </Card>
@@ -901,12 +905,12 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base">
-            <ActivityIcon className="size-4 text-blue-500" /> ハートビート
+            <ActivityIcon className="size-4 text-blue-500" /> {ui("screen.07b960cac23749")}
           </CardTitle>
         </CardHeader>
         <CardContent className="grid grid-cols-2 gap-4 sm:grid-cols-4">
           <div>
-            <div className="text-xs text-muted-foreground">エンジン状態</div>
+            <div className="text-xs text-muted-foreground">{ui("screen.98085443a99345")}</div>
             <StatusBadge
               domain="engine"
               value={stats?.engine_mode ?? task?.engine_mode ?? "idle"}
@@ -915,28 +919,29 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             />
           </div>
           <div>
-            <div className="text-xs text-muted-foreground">実行中の Worker</div>
+            <div className="text-xs text-muted-foreground">{ui("screen.9c99a71f148510")}</div>
             <div className="mt-1 text-lg font-semibold tabular-nums">{running.length}</div>
           </div>
           <div>
-            <div className="text-xs text-muted-foreground">最近のアクティビティ</div>
+            <div className="text-xs text-muted-foreground">{ui("screen.41f5cada11edbc")}</div>
             <div className="mt-1 inline-flex items-center gap-1 text-sm">
               <ClockIcon className="size-3.5" />
-              {task?.last_activity ? new Date(task.last_activity).toLocaleTimeString("zh-CN") : "—"}
+              {task?.last_activity ? new Date(task.last_activity).toLocaleTimeString(ui("screen.91610255157661")) : "—"}
             </div>
           </div>
           <div>
             <div className="text-xs text-muted-foreground">
-              目標 {task?.goals_met ?? 0}/{task?.goals_total ?? 0}
+              {ui("screen.57060c88a36bf3")}
+              {task?.goals_met ?? 0}/{task?.goals_total ?? 0}
             </div>
             <Progress value={goalsPct} className="mt-2" />
           </div>
           {task?.completed_unix && task.completed_unix > 0 ? (
             <div>
-              <div className="text-xs text-muted-foreground">完了時刻</div>
+              <div className="text-xs text-muted-foreground">{ui("screen.9a62e0a4ea3a9a")}</div>
               <div className="mt-1 inline-flex items-center gap-1 text-sm">
                 <ClockIcon className="size-3.5" />
-                {new Date(task.completed_unix * 1000).toLocaleString("zh-CN")}
+                {new Date(task.completed_unix * 1000).toLocaleString(ui("screen.91610255157661"))}
               </div>
             </div>
           ) : null}
@@ -948,7 +953,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-sm">
-              <TargetIcon className="size-4" /> 進行中のインテント
+              <TargetIcon className="size-4" /> {ui("screen.842c9e7e8d7ab6")}
             </CardTitle>
           </CardHeader>
           <CardContent className="flex flex-col gap-2">
@@ -958,32 +963,32 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 <span className="min-w-0 flex-1 truncate">{i.payload}</span>
               </div>
             ))}
-            {running.length === 0 && <p className="text-sm text-muted-foreground">進行中のインテントはありません</p>}
+            {running.length === 0 && <p className="text-sm text-muted-foreground">{ui("screen.4dfaa77fa8af91")}</p>}
           </CardContent>
         </Card>
 
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-sm">
-              <AlertTriangleIcon className="size-4 text-amber-500" /> 要注意
+              <AlertTriangleIcon className="size-4 text-amber-500" /> {ui("screen.f121ab742cefcb")}
             </CardTitle>
           </CardHeader>
           <CardContent className="grid grid-cols-2 gap-3 text-sm">
             <div>
               <div className="text-2xl font-semibold tabular-nums text-red-600">{taskFindings.length}</div>
-              <div className="text-xs text-muted-foreground">確認済みの脆弱性</div>
+              <div className="text-xs text-muted-foreground">{ui("screen.a940e35ffc6283")}</div>
             </div>
             <div>
               <div className="text-2xl font-semibold tabular-nums text-blue-600">{running.length}</div>
-              <div className="text-xs text-muted-foreground">実行中</div>
+              <div className="text-xs text-muted-foreground">{ui("screen.5026a63b58cdf0")}</div>
             </div>
             <div>
               <div className="text-2xl font-semibold tabular-nums">{open.length}</div>
-              <div className="text-xs text-muted-foreground">frontier 未着手</div>
+              <div className="text-xs text-muted-foreground">{ui("screen.0ac94398d88ecd")}</div>
             </div>
             <div>
               <div className="text-2xl font-semibold tabular-nums text-red-600">{blocked.length}</div>
-              <div className="text-xs text-muted-foreground">ブロックされたインテント</div>
+              <div className="text-xs text-muted-foreground">{ui("screen.25ec4d893a00a9")}</div>
             </div>
           </CardContent>
         </Card>
@@ -991,7 +996,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-sm">
-              <BugIcon className="size-4 text-red-500" /> 最近の検出事項
+              <BugIcon className="size-4 text-red-500" /> {ui("screen.d4aa8ba1b15d71")}
             </CardTitle>
           </CardHeader>
           <CardContent className="flex flex-col gap-2">
@@ -1001,23 +1006,29 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 <span className="min-w-0 flex-1 truncate">{f.summary}</span>
               </div>
             ))}
-            {taskFindings.length === 0 && <p className="text-sm text-muted-foreground">検出事項はありません</p>}
+            {taskFindings.length === 0 && (
+              <p className="text-sm text-muted-foreground">{ui("screen.138d19c2925d1d")}</p>
+            )}
           </CardContent>
         </Card>
       </div>
 
-      {/* Blocked intents。エラーや遮断（LLM のネットワーク問題など）のインテント。一度に再実行できる。open に戻し、
-          worker が取り直して最初から走る（グラフへ書き戻したデータは残る）。タスクが終了状態か一時停止なら自動で再開する。 */}
+      {/* Blocked intents — intents that errored/were blocked (e.g. LLM network issues); can be rerun in
+          bulk: set back to open, and the worker claims and reruns from the start (data already written
+          back to the graph is kept); a finished/paused task is revived automatically. */}
       {blocked.length > 0 && (
         <Card className="border-red-500/30">
           <CardHeader className="flex-row items-center justify-between gap-2 space-y-0">
             <CardTitle className="flex items-center gap-2 text-sm">
-              <AlertTriangleIcon className="size-4 text-red-500" /> ブロック/エラーのインテント
-              <span className="text-xs font-normal text-muted-foreground">（計 {blocked.length} 件、再実行可能）</span>
+              <AlertTriangleIcon className="size-4 text-red-500" /> {ui("screen.2dc354cfa59d7b")}
+              <span className="text-xs font-normal text-muted-foreground">
+                {ui("screen.b0257eb240e922")}
+                {blocked.length} {ui("screen.bd8a7397256a08")}
+              </span>
             </CardTitle>
             <Button size="sm" variant="outline" disabled={rerunning.has("__all__")} onClick={() => void rerunAll()}>
               <RefreshCwIcon className={`size-3.5 ${rerunning.has("__all__") ? "animate-spin" : ""}`} />
-              すべて再実行
+              {ui("screen.70efdf3891038f")}
             </Button>
           </CardHeader>
           <CardContent className="flex flex-col gap-2">
@@ -1033,13 +1044,14 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                   onClick={() => void rerunOne(i.id)}
                 >
                   <RefreshCwIcon className={`size-3 ${rerunning.has(i.id) ? "animate-spin" : ""}`} />
-                  再実行
+                  {ui("screen.70defdcf7512ed")}
                 </Button>
               </div>
             ))}
             {blocked.length > 20 && (
               <p className="text-xs text-muted-foreground">
-                先頭 20 件のみ表示しています。「すべて再実行」で残り {blocked.length - 20} 件を処理します。
+                {ui("screen.be83f016e96dd9")}
+                {blocked.length - 20} {ui("screen.a2e6dacd32869b")}
               </p>
             )}
           </CardContent>
@@ -1048,36 +1060,50 @@ export function OverviewTab({ taskId }: { taskId: string }) {
 
       {/* Stat cards */}
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">
-        <StatCard label="未着手のインテント" value={open.length} icon={ShieldCheckIcon} sub="frontier オープン" />
-        <StatCard label="確認済みの検出事項" value={taskFindings.length} icon={BugIcon} sub="このタスク" />
         <StatCard
-          label="インテント総数"
+          label={ui("screen.9f88c35d452d19")}
+          value={open.length}
+          icon={ShieldCheckIcon}
+          sub={ui("screen.9bc3090f533434")}
+        />
+        <StatCard
+          label={ui("screen.00fc7aa53d600f")}
+          value={taskFindings.length}
+          icon={BugIcon}
+          sub={ui("screen.1a6c2ec67a79f0")}
+        />
+        <StatCard
+          label={ui("screen.00e0be2055794e")}
           value={intents.length}
           icon={AlertTriangleIcon}
-          sub="このタスクのすべてのインテント"
+          sub={ui("screen.9751ecad2cdb7d")}
         />
       </div>
     </div>
   );
 }
 
-const TASK_RULE_KIND_OPTIONS: { value: AssetInterceptKind; label: string; placeholder: string }[] = [
-  { value: "exact_domain", label: "ドメイン(完全一致)", placeholder: "example.gov.cn" },
-  { value: "exact_ip", label: "IP(完全一致)", placeholder: "203.0.113.10" },
-  { value: "exact_url", label: "URL(完全一致)", placeholder: "https://example.com/login" },
-  { value: "fuzzy_domain", label: "ドメイン(あいまい一致)", placeholder: ".gov.cn" },
-  { value: "fuzzy_ip", label: "IP(あいまい一致)", placeholder: "203.0.113." },
-  { value: "fuzzy_url", label: "URL(あいまい一致)", placeholder: "/admin" },
-  { value: "cidr", label: "CIDR ブロック", placeholder: "192.168.0.0/16" },
+const TASK_RULE_KIND_OPTIONS = (
+  ui: UITranslate,
+): { value: AssetInterceptKind; label: string; placeholder: string }[] => [
+  { value: "exact_domain", label: ui("screen.0197fed8c2149d"), placeholder: "example.gov.cn" },
+  { value: "exact_ip", label: ui("screen.bece7fde434202"), placeholder: "203.0.113.10" },
+  { value: "exact_url", label: ui("screen.bc6e5cd63310d1"), placeholder: "https://example.com/login" },
+  { value: "fuzzy_domain", label: ui("screen.0958b6ce71b44e"), placeholder: ".gov.cn" },
+  { value: "fuzzy_ip", label: ui("screen.2f565eee814bb7"), placeholder: "203.0.113." },
+  { value: "fuzzy_url", label: ui("screen.2100659ebbb4df"), placeholder: "/admin" },
+  { value: "cidr", label: ui("screen.cc8f71b98fccc4"), placeholder: "192.168.0.0/16" },
 ];
 
-const TASK_RULE_KIND_LABEL: Record<AssetInterceptKind, string> = Object.fromEntries(
-  TASK_RULE_KIND_OPTIONS.map((o) => [o.value, o.label]),
-) as Record<AssetInterceptKind, string>;
+const TASK_RULE_KIND_LABEL = (ui: UITranslate): Record<AssetInterceptKind, string> =>
+  Object.fromEntries(TASK_RULE_KIND_OPTIONS(ui).map((o) => [o.value, o.label])) as Record<AssetInterceptKind, string>;
 
-// TaskInterceptRulesCard はタスク詳細の概要で「タスク単位の資産インターセプト / 許可ルール」を管理する。
-// 一覧、追加、行内編集、削除、有効化スイッチ。ルールはこのタスクだけに効き、グローバル表には入らない。
+// TaskInterceptRulesCard manages "task-level asset block / allow rules" in the task overview:
+// list + add + inline edit + delete + enable switch. Rules apply only to this task and are not
+// added to the global table.
 function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
+  const { ui } = useUITranslation();
+
   const [rules, setRules] = React.useState<AssetInterceptRule[]>([]);
   const [busy, setBusy] = React.useState(false);
   const [err, setErr] = React.useState("");
@@ -1095,7 +1121,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
     try {
       setRules(await api.taskInterceptRules(taskId));
     } catch {
-      // 一時的なエラーは無視する
+      // Ignore transient errors
     }
   }, [taskId]);
 
@@ -1173,27 +1199,28 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
     }
   }
 
-  const placeholder = TASK_RULE_KIND_OPTIONS.find((o) => o.value === newKind)?.placeholder ?? "";
+  const placeholder = TASK_RULE_KIND_OPTIONS(ui).find((o) => o.value === newKind)?.placeholder ?? "";
 
   return (
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-base">
-          <ShieldCheckIcon className="size-4 text-sky-500" /> タスク単位の資産ブロック / 許可
+          <ShieldCheckIcon className="size-4 text-sky-500" /> {ui("screen.3b84e275738c44")}
           <span className="text-muted-foreground text-xs font-normal">
-            （このタスクにのみ有効で、グローバルには入りません。先にブロック、次に許可。計 {rules.length} 件）
+            {ui("screen.8e67b6bf7df911")}
+            {rules.length} {ui("screen.34265e57698b1a")}
           </span>
         </CardTitle>
       </CardHeader>
       <CardContent className="flex flex-col gap-3">
-        {/* 新增表单 */}
+        {/* Add form */}
         <div className="flex flex-wrap items-center gap-2">
           <NativeSelect size="sm" value={newAction} onChange={(e) => setNewAction(e.target.value as "block" | "allow")}>
-            <NativeSelectOption value="block">ブロック</NativeSelectOption>
-            <NativeSelectOption value="allow">許可</NativeSelectOption>
+            <NativeSelectOption value="block">{ui("screen.bf33347e3c8572")}</NativeSelectOption>
+            <NativeSelectOption value="allow">{ui("screen.ce7ef28b670ade")}</NativeSelectOption>
           </NativeSelect>
           <NativeSelect size="sm" value={newKind} onChange={(e) => setNewKind(e.target.value as AssetInterceptKind)}>
-            {TASK_RULE_KIND_OPTIONS.map((o) => (
+            {TASK_RULE_KIND_OPTIONS(ui).map((o) => (
               <NativeSelectOption key={o.value} value={o.value}>
                 {o.label}
               </NativeSelectOption>
@@ -1211,17 +1238,17 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
           />
           <Input
             className="h-7 w-36 text-sm"
-            placeholder="メモ(任意)"
+            placeholder={ui("screen.60f5d305b71a06")}
             value={newNote}
             onChange={(e) => setNewNote(e.target.value)}
             disabled={busy}
           />
           <Button size="sm" variant="outline" disabled={busy || !newPattern.trim()} onClick={() => void add()}>
-            <PlusIcon className="size-3.5" /> 追加
+            <PlusIcon className="size-3.5" /> {ui("screen.7a8a11ead50742")}
           </Button>
           {err && <span className="text-xs text-red-500">{err}</span>}
         </div>
-        {/* 规则列表 */}
+        {/* Rule list */}
         {rules.length > 0 ? (
           <div className="flex flex-col gap-1.5">
             {rules.map((r) =>
@@ -1232,15 +1259,15 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
                     value={editAction}
                     onChange={(e) => setEditAction(e.target.value as "block" | "allow")}
                   >
-                    <NativeSelectOption value="block">ブロック</NativeSelectOption>
-                    <NativeSelectOption value="allow">許可</NativeSelectOption>
+                    <NativeSelectOption value="block">{ui("screen.bf33347e3c8572")}</NativeSelectOption>
+                    <NativeSelectOption value="allow">{ui("screen.ce7ef28b670ade")}</NativeSelectOption>
                   </NativeSelect>
                   <NativeSelect
                     size="sm"
                     value={editKind}
                     onChange={(e) => setEditKind(e.target.value as AssetInterceptKind)}
                   >
-                    {TASK_RULE_KIND_OPTIONS.map((o) => (
+                    {TASK_RULE_KIND_OPTIONS(ui).map((o) => (
                       <NativeSelectOption key={o.value} value={o.value}>
                         {o.label}
                       </NativeSelectOption>
@@ -1259,7 +1286,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
                   />
                   <Input
                     className="h-7 w-36 text-sm"
-                    placeholder="メモ(任意)"
+                    placeholder={ui("screen.60f5d305b71a06")}
                     value={editNote}
                     onChange={(e) => setEditNote(e.target.value)}
                     disabled={busy}
@@ -1292,9 +1319,9 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
                         : "bg-red-500/15 text-red-600 dark:text-red-400"
                     }`}
                   >
-                    {r.action === "allow" ? "許可" : "ブロック"}
+                    {r.action === "allow" ? ui("screen.ce7ef28b670ade") : ui("screen.bf33347e3c8572")}
                   </span>
-                  <span className="text-muted-foreground shrink-0 text-xs">{TASK_RULE_KIND_LABEL[r.kind]}</span>
+                  <span className="text-muted-foreground shrink-0 text-xs">{TASK_RULE_KIND_LABEL(ui)[r.kind]}</span>
                   <code className="bg-muted min-w-0 flex-1 truncate rounded px-1.5 py-0.5 text-xs">{r.pattern}</code>
                   {r.note && (
                     <span className="text-muted-foreground max-w-[120px] shrink-0 truncate text-xs">{r.note}</span>
@@ -1323,9 +1350,7 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
             )}
           </div>
         ) : (
-          <p className="text-muted-foreground text-sm">
-            タスク単位のルールはありません。「ブロック」は一致するとテストを禁止します。「許可」はホワイトリストで、設定するとこのタスクでは許可ルールに一致した資産だけがテストできます（未設定ならホワイトリストは無効です）。
-          </p>
+          <p className="text-muted-foreground text-sm">{ui("screen.fc8a845b142807")}</p>
         )}
       </CardContent>
     </Card>

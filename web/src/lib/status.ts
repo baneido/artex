@@ -1,5 +1,5 @@
 // Centralised status → color/label semantics, reused across the whole app.
-// Spec §8.3: インテント / カバレッジ / タスク / 深刻度 each have a consistent color set.
+// Spec §8.3: intent / coverage / task / severity each have a consistent color set.
 
 export type Tone = "neutral" | "blue" | "green" | "amber" | "red" | "rose" | "violet" | "slate";
 
@@ -9,7 +9,7 @@ export const toneClasses: Record<Tone, string> = {
   green: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/20",
   amber: "bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/20",
   red: "bg-red-500/15 text-red-600 dark:text-red-400 border-red-500/20",
-  // rose は「重大」に使う。塗りつぶしの強い強調で、視覚的に「高」の薄い赤枠より目立つ。
+  // rose is used for "critical" — solid high emphasis, visually stronger than "high"'s soft red outline.
   rose: "bg-rose-600 text-white border-rose-600 dark:bg-rose-600 dark:text-white",
   violet: "bg-violet-500/15 text-violet-600 dark:text-violet-400 border-violet-500/20",
   slate: "bg-slate-500/15 text-slate-600 dark:text-slate-400 border-slate-500/20",
@@ -32,84 +32,100 @@ interface StatusMeta {
 }
 
 const intent: Record<string, StatusMeta> = {
-  open: { label: "未着手", tone: "slate" },
-  running: { label: "実行中", tone: "blue" },
-  paused: { label: "一時停止中", tone: "amber" },
-  done: { label: "完了", tone: "green" },
-  // blocked = モデル、API、ネットワーク障害の再試行を使い切った。このインテントはほぼ実際には探索できていない（目標のインターセプトではない）。
-  blocked: { label: "実行エラー", tone: "red" },
-  // exhausted = ステップ数か時間の予算に達して途中で打ち切られ、一部の結果だけを書き戻した（方向を探り尽くしたわけではない）。
-  exhausted: { label: "予算切れ", tone: "violet" },
-  // stopped = 過去の論理削除状態（残す。過去データ）。
-  stopped: { label: "停止済み", tone: "slate" },
-  // deleted = ユーザーがこのインテントを論理削除した（ノードと血縁は残す。削除理由は delete_reason）。
-  deleted: { label: "削除済み", tone: "slate" },
+  open: { label: "Pending", tone: "slate" },
+  running: { label: "Running", tone: "blue" },
+  paused: { label: "Paused", tone: "amber" },
+  done: { label: "Done", tone: "green" },
+  // blocked = model/API/network failures exhausted retries; this intent was largely never actually explored (not a goal intercept).
+  blocked: { label: "Errored", tone: "red" },
+  // exhausted = cut off midway after hitting the step/time budget, with only partial results written back (not an exhausted direction).
+  exhausted: { label: "Budget exhausted", tone: "violet" },
+  // stopped = legacy soft-delete state (retained for historical data).
+  stopped: { label: "Stopped", tone: "slate" },
+  // deleted = the user soft-deleted this intent (nodes and lineage retained; see the delete_reason field).
+  deleted: { label: "Deleted", tone: "slate" },
 };
 
 const task: Record<string, StatusMeta> = {
-  created: { label: "作成済み", tone: "slate" },
-  queued: { label: "キュー待ち", tone: "amber" },
-  running: { label: "実行中", tone: "blue" },
-  paused: { label: "一時停止中", tone: "amber" },
-  done: { label: "完了", tone: "green" },
-  failed: { label: "失敗", tone: "red" },
-  timeout: { label: "タイムアウト", tone: "amber" },
+  created: { label: "Created", tone: "slate" },
+  queued: { label: "Queued", tone: "amber" },
+  running: { label: "Running", tone: "blue" },
+  paused: { label: "Paused", tone: "amber" },
+  done: { label: "Done", tone: "green" },
+  failed: { label: "Failed", tone: "red" },
+  timeout: { label: "Timed out", tone: "amber" },
 };
 
 const severity: Record<string, StatusMeta> = {
-  critical: { label: "重大", tone: "rose" },
-  high: { label: "高", tone: "red" },
-  medium: { label: "中", tone: "amber" },
-  low: { label: "低", tone: "slate" },
+  critical: { label: "Critical", tone: "rose" },
+  high: { label: "High", tone: "red" },
+  medium: { label: "Medium", tone: "amber" },
+  low: { label: "Low", tone: "slate" },
 };
 
+export const SEVERITY_FILTER_OPTIONS = [
+  ["all", "All"],
+  ["critical", severity.critical.label],
+  ["high", severity.high.label],
+  ["medium", severity.medium.label],
+  ["low", severity.low.label],
+] as const;
+
 const finding: Record<string, StatusMeta> = {
-  pending: { label: "未対応", tone: "amber" },
-  in_progress: { label: "対応中", tone: "blue" },
-  confirmed: { label: "確認済み", tone: "red" },
-  resolved: { label: "対応済み", tone: "green" },
-  fixed: { label: "修正済み", tone: "green" },
-  false_positive: { label: "誤検知", tone: "slate" },
-  ignored: { label: "無視", tone: "neutral" },
-  duplicate: { label: "重複", tone: "neutral" },
-  risk_accepted: { label: "リスク受容", tone: "violet" },
+  pending: { label: "Pending", tone: "amber" },
+  in_progress: { label: "In progress", tone: "blue" },
+  confirmed: { label: "Confirmed", tone: "red" },
+  resolved: { label: "Resolved", tone: "green" },
+  fixed: { label: "Fixed", tone: "green" },
+  false_positive: { label: "False positive", tone: "slate" },
+  ignored: { label: "Ignored", tone: "neutral" },
+  duplicate: { label: "Duplicate", tone: "neutral" },
+  risk_accepted: { label: "Risk accepted", tone: "violet" },
 };
 
 const engine: Record<string, StatusMeta> = {
-  exploring: { label: "探索中", tone: "blue" },
-  paused: { label: "一時停止中", tone: "amber" },
-  stalled: { label: "停滞", tone: "red" },
-  idle: { label: "アイドル", tone: "neutral" },
+  exploring: { label: "Exploring", tone: "blue" },
+  paused: { label: "Paused", tone: "amber" },
+  stalled: { label: "Stalled", tone: "red" },
+  idle: { label: "Idle", tone: "neutral" },
 };
 
 const goal: Record<string, StatusMeta> = {
-  open: { label: "進行中", tone: "blue" },
-  met: { label: "達成", tone: "green" },
-  abandoned: { label: "断念", tone: "slate" },
+  open: { label: "In progress", tone: "blue" },
+  met: { label: "Met", tone: "green" },
+  abandoned: { label: "Abandoned", tone: "slate" },
 };
 
 const audit: Record<string, StatusMeta> = {
-  allow: { label: "許可", tone: "green" },
-  block: { label: "ブロック", tone: "red" },
+  allow: { label: "Allow", tone: "green" },
+  block: { label: "Block", tone: "red" },
 };
 
 const node: Record<string, StatusMeta> = {
-  observed: { label: "監視", tone: "slate" },
-  confirmed: { label: "確認", tone: "green" },
-  tombstoned: { label: "破棄", tone: "neutral" },
+  observed: { label: "Observed", tone: "slate" },
+  confirmed: { label: "Confirmed", tone: "green" },
+  tombstoned: { label: "Tombstoned", tone: "neutral" },
 };
 
-// 通知の配信状態。sending は amber ではなく blue を使う。これは「問題がある」ではない。
-// 「受け取られて送信中」であり、pending の待ちの意味と区別できるようにする。
+// Delivery status. sending uses blue rather than amber: it doesn't mean "something is wrong",
+// but "claimed and being sent", which must be distinguishable from pending's waiting semantics.
 const delivery: Record<string, StatusMeta> = {
-  pending: { label: "送信待ち", tone: "amber" },
-  sending: { label: "送信中", tone: "blue" },
-  sent: { label: "配信済み", tone: "green" },
-  failed: { label: "失敗", tone: "red" },
-  skipped: { label: "スキップ", tone: "neutral" },
+  pending: { label: "Pending", tone: "amber" },
+  sending: { label: "Sending", tone: "blue" },
+  sent: { label: "Delivered", tone: "green" },
+  failed: { label: "Failed", tone: "red" },
+  skipped: { label: "Skipped", tone: "neutral" },
+};
+
+// Intelligence category colors are shared by task, asset and detail views.
+const intelligence: Record<string, StatusMeta> = {
+  credential: { label: "Credential", tone: "violet" },
+  lead: { label: "Lead", tone: "blue" },
+  sensitive_data: { label: "Sensitive data", tone: "amber" },
 };
 
 const maps = {
+  intelligence,
   intent,
   task,
   severity,
@@ -123,6 +139,8 @@ const maps = {
 
 export type StatusDomain = keyof typeof maps;
 
-export function statusMeta(domain: StatusDomain, key: string): StatusMeta {
-  return maps[domain][key] ?? { label: key, tone: "neutral" };
+export function statusMeta(domain: StatusDomain, key: string, translate?: (key: string) => string): StatusMeta {
+  const meta = maps[domain][key];
+  if (!meta) return { label: key, tone: "neutral" };
+  return { ...meta, label: translate ? translate(`status.${domain}.${key}`) : meta.label };
 }

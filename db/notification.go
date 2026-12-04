@@ -13,43 +13,43 @@ import (
 	"github.com/Autumn-27/artex/notify"
 )
 
-// このファイルは IM 通知のチャネル設定とイベント層である。配信タスクの取得と状態遷移は
-// db/notification_delivery.go を参照。
+// This file is the channel-configuration and event layer for IM push notifications. Claiming delivery jobs and
+// their state transitions live in db/notification_delivery.go.
 //
-// 変えるときに守る不変条件は 2 つ。
+// Two invariants that must be preserved whenever this file is changed:
 //
-//  1. 脆弱性を書くトランザクション（RecordFindingTx）は InsertNotificationEventTx を 1 回の盲 INSERT で呼ぶだけにし、
-//     通知関連の表は読まず、フィルタ照合もしない。ここで読み取りを足すと、
-//     ユーザーが誤って入れたフィルタが脆弱性の書き込みトランザクションを汚染し、中止することさえある。
-//  2. フィルタ照合は決してエラーにしない。壊れた設定は一律「当たった」と扱う（notify.Match を参照）。多く送る方を取り、
-//     漏らさない。
+//  1. The finding-write transaction (RecordFindingTx) only calls InsertNotificationEventTx for one blind insert;
+//     it reads no notification-related table and does no filter matching. Any read introduced here could, because
+//     of a misconfigured user filter, pollute or even abort the finding-write transaction.
+//  2. Filter matching never errors: malformed configuration is always treated as a "match" (see notify.Match).
+//     Better to push too much than to miss a push.
 
-// ErrNotificationChannelNotFound は、チャネルが存在しない。
-var ErrNotificationChannelNotFound = errors.New("通知チャネルが存在しません")
+// ErrNotificationChannelNotFound means the channel does not exist.
+var ErrNotificationChannelNotFound = errors.New("notification channel not found")
 
-// 配信状態。
+// Delivery states.
 const (
-	NotifyStatePending = "pending" // 未配信
-	NotifyStateSending = "sending" // いずれかの dispatcher が取得済みで、リース期限内
-	NotifyStateSent    = "sent"    // 配信済み
-	NotifyStateFailed  = "failed"  // 再試行を使い切ったか恒久失敗。手動再送できる
-	NotifyStateSkipped = "skipped" // チャネルは無効で、もう送らない
+	NotifyStatePending = "pending" // waiting to be sent
+	NotifyStateSending = "sending" // claimed by a dispatcher, lease not yet expired
+	NotifyStateSent    = "sent"    // delivered
+	NotifyStateFailed  = "failed"  // retries exhausted or permanent failure; can be resent manually
+	NotifyStateSkipped = "skipped" // channel disabled, will not be sent
 )
 
-// 通知モード。
+// Push modes.
 const (
 	NotifyModeRealtime = "realtime"
 	NotifyModeDigest   = "digest"
 )
 
-// ValidNotifyMode は通知モードを許可リストで検証する（findings.status と同じ。DB CHECK は使わず、
-// 後から広げやすくする）。
+// ValidNotifyMode validates the push mode against a whitelist (same reasoning as findings.status: no DB CHECK,
+// so it is easy to extend later).
 func ValidNotifyMode(m string) bool {
 	return m == NotifyModeRealtime || m == NotifyModeDigest
 }
 
-// NotificationChannel はチャネルインスタンスの設定である。Config と Filter は生の JSON のままにし、
-// 解釈は notify パッケージへ渡す。db 層はフィールドの意味を知らない。
+// NotificationChannel is the configuration of one channel instance. Config and Filter stay as raw JSON;
+// parsing is left to the notify package - the db layer does not understand their fields.
 type NotificationChannel struct {
 	ID     int64           `json:"id"`
 	Name   string          `json:"name"`
@@ -57,18 +57,18 @@ type NotificationChannel struct {
 	Mode   string          `json:"mode"`
 	Config json.RawMessage `json:"config"`
 	Filter json.RawMessage `json:"filter"`
-	// Enabled をポインタにするのは「このフィールドを送っていない」と「明示的に false」を分けるためである。
-	// 画面のスイッチは、変わったフィールドだけを送る。
+	// Enabled is a pointer to tell "field not sent" apart from "explicitly false" -
+	// the frontend toggle only submits the fields that were changed.
 	Enabled    *bool     `json:"enabled,omitempty"`
 	RatePerMin int       `json:"rate_per_min"`
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
 }
 
-// IsEnabled はチャネルが有効かを返す。Enabled が nil（未ロード）のときは有効として扱う。
+// IsEnabled reports whether the channel is enabled; a nil Enabled (not loaded) is treated as enabled.
 func (c *NotificationChannel) IsEnabled() bool { return c.Enabled == nil || *c.Enabled }
 
-// NotificationEvent はイベントの事実 1 件である。
+// NotificationEvent is one event fact.
 type NotificationEvent struct {
 	ID        int64           `json:"id"`
 	Kind      string          `json:"kind"`
@@ -89,8 +89,8 @@ func scanNotificationChannel(sc interface{ Scan(...any) error }) (*NotificationC
 	return &c, nil
 }
 
-// ListNotificationChannels はチャネルインスタンスをすべて返す。有効なものを先にし、同じ段は id 順である。
-// 並びを SQL に置くのは、UI と dispatcher が同じ安定した順を見るためである。
+// ListNotificationChannels returns all channel instances, enabled ones first, then by id.
+// The ordering lives in SQL so the UI and the dispatcher see the same stable order.
 func (d *DB) ListNotificationChannels(ctx context.Context) ([]*NotificationChannel, error) {
 	rows, err := d.QueryContext(ctx, `SELECT `+notificationChannelCols+` FROM notification_channels
 ORDER BY enabled DESC, id`)
@@ -109,7 +109,7 @@ ORDER BY enabled DESC, id`)
 	return out, rows.Err()
 }
 
-// NotificationChannelByID はチャネルを 1 件取る。
+// NotificationChannelByID fetches a single channel.
 func (d *DB) NotificationChannelByID(ctx context.Context, id int64) (*NotificationChannel, error) {
 	row := d.QueryRowContext(ctx, `SELECT `+notificationChannelCols+` FROM notification_channels WHERE id=$1`, id)
 	c, err := scanNotificationChannel(row)
@@ -119,26 +119,26 @@ func (d *DB) NotificationChannelByID(ctx context.Context, id int64) (*Notificati
 	return c, err
 }
 
-// SaveNotificationChannel はチャネルを新規作成または更新する。
+// SaveNotificationChannel creates or updates a channel.
 //
-// 更新時は、呼び出し側が明示したフィールド（nil でない、空でない）だけを上書きする。画面は部分的に
-// 変えたドロワーのフォームを送れて、表示していない config のフィールドを送り返さなくて済む。送り返すと
-// 「マスク値が本物の秘密を上書きする」事故になる。
+// An update only overwrites the fields the caller gave explicitly (non-nil / non-empty), so the frontend can
+// submit a partially edited drawer form without sending back the config fields it never displayed - sending
+// them back would cause the "masked value overwrites the real secret" incident.
 func (d *DB) SaveNotificationChannel(ctx context.Context, c *NotificationChannel) (int64, error) {
 	if c.Mode == "" {
 		c.Mode = NotifyModeRealtime
 	}
-	// ここでは意図的に 0 を**加工しない**。0 は正当な設定で、意味は「レート制限なし」である。
+	// 0 is deliberately **not** rewritten here: 0 is a valid setting meaning "no rate limit".
 	//
-	// 以前は `if c.RatePerMin <= 0 { c.RatePerMin = 既定値 }` と書いていた。意図は「未指定のときは
-	// 安全な既定を入れる」だったが、「明示的な 0」まで一緒に飲み込んでいた。文書、UI の説明、
-	// takeTokens はいずれも 0 をレート制限なしと解釈するのに、ここだけが黙って 20（DingTalk、企業 WeChat、Telegram）
-	// または 100（Feishu）へ変えていた。操作者は制限を外したつもりでも、実際は毎分 20 で止まっており、その表示も無かった。
+	// This used to be `if c.RatePerMin <= 0 { c.RatePerMin = default }`, meant as "a safe default when
+	// unspecified", but it also swallowed "explicitly set to 0" - the docs, the UI hint and
+	// takeTokens all read 0 as unlimited, yet this spot silently changed it to 20 (DingTalk/WeCom/Telegram)
+	// or 100 (Feishu); the operator believed the limit was lifted while actually capped at 20/min with no hint.
 	//
-	// 「未指定」と「明示的な 0」の違いは呼び出し側だけが知っている（リクエスト本体でフィールドが欠けるか、明示的に 0 か）。
-	// だから既定値は、フィールドが欠けるときに server 層が埋める。notifyCreateChannel を参照。
+	// Only the caller can tell "unspecified" from "explicit 0" (field absent from the request body vs. explicitly 0),
+	// so the server layer fills the default when the field is absent, see notifyCreateChannel.
 	if c.RatePerMin < 0 {
-		return 0, errors.New("レート制限値は負の値にできません")
+		return 0, errors.New("rate limit must not be negative")
 	}
 	if c.Config == nil {
 		c.Config = json.RawMessage(`{}`)
@@ -168,10 +168,10 @@ WHERE id=$1`,
 	return c.ID, nil
 }
 
-// SetNotificationChannelEnabled は有効と無効を切り替える。
+// SetNotificationChannelEnabled toggles a channel on or off.
 //
-// チャネルを無効にするとき、まだ送っていない配信もまとめて skipped にする。そうしないと、再び有効にしたあと
-// 「無効のあいだに滞留した」古い脆弱性がまとめて届き、鮮度は無く、新規と誤認しやすい。
+// Disabling a channel also marks its not-yet-sent deliveries as skipped: otherwise re-enabling it would suddenly
+// deliver a batch of old findings "backlogged while disabled", stale and easily mistaken for new ones.
 func (d *DB) SetNotificationChannelEnabled(ctx context.Context, id int64, enabled bool) error {
 	return d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `UPDATE notification_channels SET enabled=$2 WHERE id=$1`, id, enabled)
@@ -184,7 +184,7 @@ func (d *DB) SetNotificationChannelEnabled(ctx context.Context, id int64, enable
 		if !enabled {
 			if _, err := tx.ExecContext(ctx, `UPDATE notification_deliveries SET state=$2, last_error=$3
 WHERE channel_id=$1 AND state IN ($4,$5)`,
-				id, NotifyStateSkipped, "チャネルが無効になっています", NotifyStatePending, NotifyStateSending); err != nil {
+				id, NotifyStateSkipped, "channel disabled", NotifyStatePending, NotifyStateSending); err != nil {
 				return err
 			}
 		}
@@ -192,8 +192,8 @@ WHERE channel_id=$1 AND state IN ($4,$5)`,
 	})
 }
 
-// DeleteNotificationChannel はチャネルを削除する。配信履歴は外部キーでカスケード削除される
-// （チャネル設定が無くなれば、履歴は解釈できない）。
+// DeleteNotificationChannel deletes a channel. Its delivery history is removed by the foreign-key cascade
+// (with the channel configuration gone, the history could not be interpreted anyway).
 func (d *DB) DeleteNotificationChannel(ctx context.Context, id int64) error {
 	res, err := d.ExecContext(ctx, `DELETE FROM notification_channels WHERE id=$1`, id)
 	if err != nil {
@@ -205,53 +205,53 @@ func (d *DB) DeleteNotificationChannel(ctx context.Context, id int64) error {
 	return nil
 }
 
-// RecordNotificationEventTx は、呼び出し側のトランザクションで通知イベントを 1 件**できる範囲で**書く。
+// RecordNotificationEventTx writes one push event inside the caller's transaction on a **best-effort** basis.
 //
-// 脆弱性の書き込み経路で通知に触れるのはここだけである。INSERT は 1 回で、どの表も読まず、チャネルも知らず、
-// フィルタも走らせない。トランザクションのコミットが「脆弱性の保存」と「通知タスクの存在」を原子的に揃える。
-// コミットは成功したのにキューへ入らず、メッセージが永久に失われる窓は無い。
+// This is the only notification-related change on the finding-write path: one INSERT, reading no table, knowing
+// nothing about channels, running no filter. Committing the transaction guarantees that "finding persisted" and
+// "push job exists" are atomic; there is no window where the commit succeeds yet nothing is enqueued and the message is lost forever.
 //
-// 重要な設計は 2 つで、どちらもその場の思いつきではない。
+// Two key design decisions, neither of them casual:
 //
-//  1. **SAVEPOINT を使う理由**。PostgreSQL では、トランザクション内の文が 1 つでも失敗するとトランザクション全体が
-//     aborted になり、その後の文（COMMIT を含む）はすべて失敗する。「この INSERT の
-//     エラーを無視して、呼び出し側にコミットを続けさせる」は PG ではできない。セーブポイントでエラーを
-//     この 1 文に隔離する場合を除く。セーブポイントが無いと、残る選択肢は「トランザクション全体のロールバック」だけである。
+//  1. **Why SAVEPOINT**: in PostgreSQL, any failing statement puts the whole transaction into the
+//     aborted state, after which every statement (including COMMIT) fails. So "ignore the error of this INSERT
+//     and let the caller go on to commit" is impossible in PG - unless a savepoint isolates the error to
+//     this one statement. Without a savepoint the only option left is "roll back everything".
 //
-//  2. **全体のロールバックが誤りである理由**。通知は便宜の機能で、製品そのものは脆弱性レコードである。通知
-//     テーブルの問題（古い DB が未移行、ディスクの瞬断）で、高深刻度の脆弱性を保存できなくしてはならない。だからここではエラーを隔離し、
-//     ログを残し、false を返す。脆弱性の書き込みは通常どおりコミットする。代償は、この通知 1 件を捨てることである。
-//     error ではなく bool を返すのは意図的である。呼び出し側は、これを書き込みの成否に影響するエラーとして扱ってはならない。
+//  2. **Why rolling back everything is wrong**: push is a convenience feature; the finding record is the product itself.
+//     A problem with a notification table (old database not migrated, transient disk failure) must not keep a high-severity
+//     finding out of the database. So the error is isolated and logged and false is returned, letting the finding write commit as usual - at the cost of losing this one push.
+//     Returning bool instead of error is deliberate: callers should not treat it as an error that decides whether the write succeeds.
 func RecordNotificationEventTx(ctx context.Context, tx *sql.Tx, kind string, findingID int64, snap notify.Snapshot) bool {
 	raw, err := json.Marshal(snap)
 	if err != nil {
-		log.Printf("[notify] 通知イベントのシリアライズに失敗しました finding=%d: %v", findingID, err)
+		log.Printf("[notify] failed to serialize push event finding=%d: %v", findingID, err)
 		return false
 	}
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT notify_event`); err != nil {
-		log.Printf("[notify] セーブポイントの作成に失敗しました finding=%d: %v", findingID, err)
+		log.Printf("[notify] failed to create savepoint finding=%d: %v", findingID, err)
 		return false
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO notification_events(kind,finding_id,snapshot) VALUES($1,$2,$3)`,
 		kind, findingID, string(raw)); err != nil {
-		log.Printf("[notify] 通知イベントの書き込みに失敗しました finding=%d（脆弱性レコードには影響しません）: %v", findingID, err)
-		// セーブポイントまでロールバックし、トランザクションを aborted から戻す。
+		log.Printf("[notify] failed to write push event finding=%d (finding record unaffected): %v", findingID, err)
+		// Roll back to the savepoint to rescue the transaction from the aborted state.
 		if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT notify_event`); rbErr != nil {
-			log.Printf("[notify] セーブポイントへのロールバックに失敗しました finding=%d: %v", findingID, rbErr)
+			log.Printf("[notify] failed to roll back to savepoint finding=%d: %v", findingID, rbErr)
 		}
 		return false
 	}
-	// セーブポイントを解放し、長いトランザクションに無用なセーブポイントを溜めない。
+	// Release the savepoint so a long transaction does not accumulate useless savepoints.
 	_, _ = tx.ExecContext(ctx, `RELEASE SAVEPOINT notify_event`)
 	return true
 }
 
-// AddNotificationEvent は InsertNotificationEventTx の独立トランザクション版である。既存の
-// トランザクションの外の呼び出し（チャネルの「テストメッセージを送る」など。本物の finding は無い）に使う。
+// AddNotificationEvent is the standalone-transaction version of InsertNotificationEventTx, for call sites that are
+// not inside an existing transaction (e.g. a channel's "send test message", which has no real finding).
 func (d *DB) AddNotificationEvent(ctx context.Context, kind string, findingID int64, snap notify.Snapshot) (int64, error) {
 	raw, err := json.Marshal(snap)
 	if err != nil {
-		return 0, fmt.Errorf("通知イベントのスナップショットのシリアライズに失敗しました: %w", err)
+		return 0, fmt.Errorf("failed to serialize notification event snapshot: %w", err)
 	}
 	var id int64
 	err = d.QueryRowContext(ctx, `INSERT INTO notification_events(kind,finding_id,snapshot) VALUES($1,$2,$3) RETURNING id`,
@@ -259,19 +259,19 @@ func (d *DB) AddNotificationEvent(ctx context.Context, kind string, findingID in
 	return id, err
 }
 
-// FanOutPendingEvents は、まだ振り分けていない脆弱性イベントを、現在有効なチャネルに展開して配信タスクにする。
-// この周回で処理したイベント数と、新しく作った配信数を返す。
+// FanOutPendingEvents expands not-yet-dispatched finding events into delivery jobs for the currently enabled channels,
+// returning the number of events processed this round and the number of deliveries created.
 //
-// 1 周回は 1 トランザクションである。イベントは FOR UPDATE SKIP LOCKED で取得し、複数プロセスが同時に走っても
-// それぞれ別の行を取る（このプロジェクトのアーカイブキューの取得も同じやり方。
-// db/task_archives.go の completeNextArchiveJob を参照）。
+// The whole round runs in one transaction: events are claimed with FOR UPDATE SKIP LOCKED, so several processes
+// running at once each claim different rows (the archive queue in this project is claimed the same way, see
+// completeNextArchiveJob in db/task_archives.go).
 //
-// フィルタ照合は意図的に SQL ではなく Go 側に置く。チャネルのフィルタは任意フィールドの JSONB で、
-// 6 通りの組み合わせを SQL で書くとクエリの保守が難しくなる。チャネル数は「人が設定する数件」なので、
-// 全部読んでメモリで 1 件ずつ比べる方が速く、テストもしやすい。
+// Filter matching is deliberately done in Go rather than SQL: a channel's filter is a JSONB of optional fields,
+// expressing the six combinations in SQL would make the query hard to maintain, and channels are "a handful
+// configured by hand", so loading them all and comparing one by one in memory is faster and easier to test.
 //
-// どのチャネルにも当たらないイベントも fanned_out にする。そうしないと未振り分けの集合に残り続け、
-// tick のたびに再走査される。
+// Events that match no channel are marked fanned_out as well - otherwise they would stay in the pending set forever,
+// rescanned on every tick.
 func (d *DB) FanOutPendingEvents(ctx context.Context, limit int) (eventCount, deliveryCount int, err error) {
 	if limit <= 0 {
 		limit = 200
@@ -280,7 +280,7 @@ func (d *DB) FanOutPendingEvents(ctx context.Context, limit int) (eventCount, de
 	if err != nil {
 		return 0, 0, err
 	}
-	defer tx.Rollback() //nolint:errcheck // コミット成功後は no-op
+	defer tx.Rollback() //nolint:errcheck // no-op after a successful commit
 
 	channels, err := listEnabledNotificationChannelsTx(ctx, tx)
 	if err != nil {
@@ -302,11 +302,11 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 			return 0, 0, err
 		}
 		var snap notify.Snapshot
-		// スナップショットは自分たちで書いたもので、理屈の上では必ず解釈できる。解釈に失敗しても配信の流れは止めない。
-		// ただしこのイベントはフィールドが全部空なので、フィルタ付きのチャネルはすべて飛ばす。1 件少なく送っても、
-		// 壊れた 1 行でキュー全体を止めない。
+		// We wrote the snapshot ourselves, so in theory it always parses; a parse failure does not block the delivery flow,
+		// but the event, with all fields empty, will be skipped by every channel that has a filter - better to push one
+		// fewer than to let one bad row jam the whole queue.
 		_ = json.Unmarshal(ev.Snapshot, &snap)
-		// kind は行の値を正とする。スナップショット側は描画用のコピーで、古い版が書いた可能性がある。
+		// The row's kind is authoritative: the copy in the snapshot is for rendering and may have been written by an older version.
 		snap.Kind = ev.Kind
 		events = append(events, ev)
 		parsedSnaps = append(parsedSnaps, snap)
@@ -346,7 +346,7 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 		}
 	}
 
-	// この周回のイベントを振り分け済みにする。どのチャネルにも当たらないイベントも一緒に印を付ける（関数コメントを参照）。
+	// Mark this round's events as dispatched. Events that matched no channel are marked too (see the function comment).
 	ids := make([]string, 0, len(events))
 	markArgs := make([]any, 0, len(events))
 	for _, ev := range events {
@@ -359,8 +359,8 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 	return len(events), len(toInsert), tx.Commit()
 }
 
-// listEnabledNotificationChannelsTx はトランザクション内で有効なチャネルを取る。数は少ない。
-// ページングもキャッシュも付けない。キャッシュは「設定を変えてからいつ効くか」という余分なタイミング問題を持ち込む。
+// listEnabledNotificationChannelsTx fetches the enabled channels inside a transaction. There are very few, so
+// no pagination and no cache - a cache would add the extra timing question of "when does a config change take effect".
 func listEnabledNotificationChannelsTx(ctx context.Context, tx *sql.Tx) ([]*NotificationChannel, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT id, name, kind, config, mode, filter, rate_per_min
 FROM notification_channels WHERE enabled ORDER BY id`)
@@ -379,11 +379,11 @@ FROM notification_channels WHERE enabled ORDER BY id`)
 	return out, rows.Err()
 }
 
-// NotificationAssetNames は資産 id を短い表示名へ解き、通知メッセージに使う。
+// NotificationAssetNames resolves asset ids into short display names for push messages.
 //
-// 戻り値の順は引数と同じで、長さは引数より短いことがある（存在しない id は飛ばす）。引数の順を保つのは、
-// 同じ脆弱性のメッセージで、複数回の配信でも資産の順を安定させるためである。そうしないと再試行後のメッセージで
-// 資産の順が変わり、「資産が変わった」と誤読される。
+// The result keeps the input order and may be shorter than the input (missing ids are skipped). Input order is
+// kept so the asset order in one finding's message stays stable across deliveries - otherwise a retried message
+// with a different asset order would be misread as "the assets changed".
 func (d *DB) NotificationAssetNames(ctx context.Context, ids []int64) ([]string, error) {
 	if len(ids) == 0 {
 		return nil, nil
@@ -424,9 +424,9 @@ func (d *DB) NotificationAssetNames(ctx context.Context, ids []int64) ([]string,
 	return out, nil
 }
 
-// assetDisplayName は資産種別に応じて、最も見分けやすい識別子を選ぶ。
-// 最後は空文字を返す。「名前が取れない資産」をどう見せるかは呼び出し側が決める。この関数はプレースホルダを作らない。
-// 作ると「資産#42」のようなノイズが通知に混ざり、読み手は本物のドメインだと思ってしまう。
+// assetDisplayName picks the most recognizable identifier for the asset type.
+// The fallback is an empty string; the caller decides how to present "an asset whose name is unavailable" - this function invents no placeholder,
+// otherwise noise like "asset#42" would leak into push messages and readers would take it for a real domain.
 func assetDisplayName(typ, domain, ip, url, appName, bundleID string) string {
 	pick := func(vals ...string) string {
 		for _, v := range vals {
@@ -450,17 +450,17 @@ func assetDisplayName(typ, domain, ip, url, appName, bundleID string) string {
 	}
 }
 
-// SetFindingStatusWithNotify は脆弱性の対応状態を更新し、同じトランザクションで状態変更の
-// 通知イベントを 1 件登録する。
+// SetFindingStatusWithNotify updates a finding's disposition status and records a status-change
+// push event in the same transaction.
 //
-// 戻り値は from が変更前の状態、found が脆弱性の有無、notified がイベント登録の成否である。
+// Returns from = the status before the change; found = whether the finding exists; notified = whether the event was recorded.
 //
-// 意図した挙動は 3 つ。
-//   - 状態が実際には変わっていないときはイベントを登録しない。画面のドロワーが同じ値を再送したり、自動化スクリプトが
-//     冪等に再実行したりしても、通知のノイズを出してはならない。
-//   - 脆弱性が無いときは found=false を返し、何も書かない。呼び出し側が 404 に訳す。
-//   - イベント登録の失敗は状態更新に影響しない（RecordNotificationEventTx のセーブポイントの説明を参照）。
-//     だから notified=false でも状態の変更は成功している。呼び出し側はそれでエラーにしてはならない。
+// Three deliberate behaviors:
+//   - No event is recorded when the status did not actually change. A frontend drawer resubmitting the same value,
+//     or an automation script replaying idempotently, should not produce push noise.
+//   - When the finding does not exist, found=false is returned and nothing is written; the caller turns that into a 404.
+//   - A failure to record the event does not affect the status update (see the savepoint notes on RecordNotificationEventTx),
+//     so with notified=false the status has already been changed and the caller should not report an error for it.
 func (d *DB) SetFindingStatusWithNotify(ctx context.Context, id int64, status string) (from string, found bool, notified bool, err error) {
 	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		var txErr error
@@ -470,16 +470,16 @@ func (d *DB) SetFindingStatusWithNotify(ctx context.Context, id int64, status st
 	return from, found, notified, err
 }
 
-// SetFindingStatusTx は**呼び出し側のトランザクション**の中で脆弱性の状態を更新し、状態変更の通知イベントを登録する。
+// SetFindingStatusTx updates a finding's status and records the status-change push event inside the **caller's transaction**.
 //
-// トランザクション単位の関数に分けたのは、状態を変える経路がすべて同じ意味を共有するためである。以前は
-// patchFinding だけが通知付きで、**再テストの結論が「修正済み」のとき**（finding_retests
-// の `UPDATE findings SET status=...`）は直接 DB へ書いていた。そのため
-// `on_status_change` を設定したチャネルは、この状態遷移の通知を全く受け取れなかった。画面上の状態は静かに変わり、
-// 運用者はプラットフォームを開くまで気付けなかった。
+// It is factored out as a transaction-level function so every status-changing path shares the same semantics - previously
+// only patchFinding used the notifying version, while **a retest verdict of "fixed"** (that
+// `UPDATE findings SET status=...` in finding_retests) wrote to the database directly, so channels configured with
+// `on_status_change` received no push at all for this kind of transition: the status silently changed in the UI
+// and operators only found out when they opened the platform.
 //
-// 戻り値は from が変更前の状態、found が脆弱性の有無、changed が状態が本当に変わったか、
-// notified がイベント登録の成否である（登録失敗は状態更新に影響しない。RecordNotificationEventTx を参照）。
+// Returns from = the status before the change, found = whether the finding exists, changed = whether the status really changed,
+// notified = whether the event was recorded (a recording failure does not affect the status update, see RecordNotificationEventTx).
 func SetFindingStatusTx(ctx context.Context, tx *sql.Tx, id int64, status string) (from string, found bool, changed bool, notified bool, err error) {
 	var (
 		vulnclass, name, severity, summary string
@@ -497,8 +497,8 @@ FROM findings WHERE id=$1 FOR UPDATE`, id).
 	}
 	found = true
 	if from == status {
-		// 状態が本当に変わっていなければイベントは登録しない。同じ値の再送も、冪等な再実行も、
-		// 通知のノイズを出してはならない。
+		// No event is recorded when the status did not really change: resubmitting the same value or an idempotent
+		// replay should not produce push noise.
 		return from, true, false, false, nil
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE findings SET status=$2 WHERE id=$1`, id, status); err != nil {
@@ -521,19 +521,19 @@ FROM findings WHERE id=$1 FOR UPDATE`, id).
 	return from, true, true, notified, nil
 }
 
-// NotificationStats は通知ページ上部の概況カウントである。
+// NotificationStats holds the overview counters at the top of the notifications page.
 type NotificationStats struct {
 	Channels     int   `json:"channels"`
 	ChannelsOn   int   `json:"channels_on"`
 	Pending      int   `json:"pending"`
 	Failed       int   `json:"failed"`
 	SentToday    int   `json:"sent_today"`
-	BacklogAgeMS int64 `json:"backlog_age_ms"` // 最も古い未配信が今から何ミリ秒前か
+	BacklogAgeMS int64 `json:"backlog_age_ms"` // milliseconds since the oldest pending delivery was created
 }
 
-// NotificationStatsSnapshot は通知システムの健全さをまとめる。
-// BacklogAgeMS は「通知が止まっていないか」を最も直接に示す指標で、pending の件数より役に立つ。
-// 滞留 3 件と滞留 3 件の差は、3 秒から 3 時間まであり得る。
+// NotificationStatsSnapshot summarizes the health of the notification system.
+// BacklogAgeMS is the most direct indicator of "is pushing stuck" - far more useful than the pending count,
+// because a backlog of 3 and a backlog of 3 can differ by anything from 3 seconds to 3 hours.
 func (d *DB) NotificationStatsSnapshot(ctx context.Context) (*NotificationStats, error) {
 	var s NotificationStats
 	if err := d.QueryRowContext(ctx, `SELECT

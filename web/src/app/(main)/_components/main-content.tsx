@@ -4,19 +4,24 @@ import { type ReactNode, useEffect, useState } from "react";
 
 import { usePathname } from "next/navigation";
 
+import { useTranslation } from "react-i18next";
+
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
+import { EgressIpNavbar, EgressIpProvider } from "./egress-ip-banner";
+import { LiveClock } from "./live-clock";
 import { AccountSwitcher } from "./sidebar/account-switcher";
 import { LayoutControls } from "./sidebar/layout-controls";
 import { SearchDialog } from "./sidebar/search-dialog";
 import { ThemeSwitcher } from "./sidebar/theme-switcher";
 import { UpdateBadge } from "./update-badge";
 
-// タスク詳細ページはそのままにする。独自のヘッダー、Tabs、内側余白を持つので、ここではグローバルヘッダーと padding を重ねない。
+// The task detail page is left as-is: it provides its own header/tabs and padding,
+// so the global header and padding are not added here.
 function isFullBleed(pathname: string) {
   const p = (() => {
     try {
@@ -25,20 +30,30 @@ function isFullBleed(pathname: string) {
       return pathname;
     }
   })();
-  // 静的エクスポートは trailingSlash が有効で、一覧ページ自身の pathname は "/function/tasks/" になる。
-  // 末尾スラッシュを外してからプレフィックスを判定する。そうしないと一覧が詳細と誤判定され、グローバルヘッダーが消える。
+  // Static export enables trailingSlash, so the list page's own pathname is "/function/tasks/".
+  // Strip the trailing slash before checking the prefix; otherwise the list page is mistaken
+  // for the detail page and loses the global header.
   const normalized = p.replace(/\/+$/, "");
   return normalized.startsWith("/function/tasks/");
 }
 
 export function MainContent({ children }: { children: ReactNode }) {
+  return (
+    <EgressIpProvider>
+      <MainContentInner>{children}</MainContentInner>
+    </EgressIpProvider>
+  );
+}
+
+function MainContentInner({ children }: { children: ReactNode }) {
+  const { t } = useTranslation();
   const currentUser = useCurrentUser();
   const pathname = usePathname();
   const [version, setVersion] = useState("");
 
   useEffect(() => {
     api
-      .health()
+      .version()
       .then((h) => setVersion((h.version ?? "").replace(/^v(?=\d)/, "")))
       .catch(() => setVersion(""));
   }, []);
@@ -55,8 +70,8 @@ export function MainContent({ children }: { children: ReactNode }) {
           "[html[data-navbar-style=sticky]_&]:sticky [html[data-navbar-style=sticky]_&]:top-0 [html[data-navbar-style=sticky]_&]:z-50 [html[data-navbar-style=sticky]_&]:overflow-hidden [html[data-navbar-style=sticky]_&]:rounded-t-[inherit] [html[data-navbar-style=sticky]_&]:bg-background/50 [html[data-navbar-style=sticky]_&]:backdrop-blur-md",
         )}
       >
-        <div className="flex w-full items-center justify-between px-4 lg:px-6">
-          <div className="flex items-center gap-1 lg:gap-2">
+        <div className="flex min-w-0 w-full items-center gap-3 px-4 lg:gap-4 lg:px-6">
+          <div className="flex shrink-0 items-center gap-1 lg:gap-2">
             <SidebarTrigger className="-ml-1" />
             <Separator
               orientation="vertical"
@@ -64,9 +79,15 @@ export function MainContent({ children }: { children: ReactNode }) {
             />
             <SearchDialog />
           </div>
-          <div className="flex items-center gap-2">
+          <div className="min-w-0 flex-1">
+            <EgressIpNavbar />
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <LiveClock />
             {version && (
-              <span className="font-medium text-muted-foreground text-xs tabular-nums">バージョン · {version}</span>
+              <span className="font-medium text-muted-foreground text-xs tabular-nums">
+                {t("common.version")} · {version}
+              </span>
             )}
             <UpdateBadge />
             <LayoutControls />

@@ -42,7 +42,7 @@ func callInsertAssets(t *testing.T, ts *ToolSet, payload any) map[string]any {
 
 // =====================================================================
 // TestInsertAssetsSubdomainSideEffects
-// サブドメインの挿入。root_domain と IP 資産を自動作成し、IP にドメインを関連付ける
+// Subdomain insert → root_domain + IP assets are created automatically, and the IP is bound to the domain
 // =====================================================================
 func TestInsertAssetsSubdomainSideEffects(t *testing.T) {
 	d := testDB(t)
@@ -111,7 +111,7 @@ func TestInsertAssetsSubdomainSideEffects(t *testing.T) {
 
 // =====================================================================
 // TestInsertAssetsMultiIPSubdomain
-// 複数 IP のサブドメイン。すべての IP を record_value[] に入れ、それぞれ IP 資産を作る
+// Subdomain with multiple IPs: every IP must be stored in record_value[] and get its own IP asset
 // =====================================================================
 func TestInsertAssetsMultiIPSubdomain(t *testing.T) {
 	d := testDB(t)
@@ -159,7 +159,7 @@ func TestInsertAssetsMultiIPSubdomain(t *testing.T) {
 
 // =====================================================================
 // TestInsertAssetsHTTPServiceTechnologies
-// HTTP サービスの挿入。technologies を保存して読み戻せる。IP があるときはドメインとポートを IP 資産へ書く
+// HTTP service insert: technologies are stored and can be read back; when an IP is present the domain and port are written to the IP asset
 // =====================================================================
 func TestInsertAssetsHTTPServiceTechnologies(t *testing.T) {
 	d := testDB(t)
@@ -242,7 +242,7 @@ func TestInsertAssetsHTTPServiceTechnologies(t *testing.T) {
 
 // =====================================================================
 // TestInsertAssetsOtherService
-// HTTP 以外のサービス。c_segment を自動生成し、IP 資産は open_ports と bound_domains を持つ
+// Non-HTTP service: c_segment is generated automatically, and the IP asset carries open_ports and bound_domains
 // =====================================================================
 func TestInsertAssetsOtherService(t *testing.T) {
 	d := testDB(t)
@@ -303,7 +303,7 @@ func TestInsertAssetsOtherService(t *testing.T) {
 
 // =====================================================================
 // TestInsertAssetsMixedBatch
-// 混在の一括挿入。1 回の呼び出しで複数種別を入れる
+// Mixed batch insert: one call inserts several asset types
 // =====================================================================
 func TestInsertAssetsMixedBatch(t *testing.T) {
 	d := testDB(t)
@@ -361,7 +361,7 @@ func TestInsertAssetsMixedBatch(t *testing.T) {
 
 // =====================================================================
 // TestInsertAssetsDedup
-// 冪等な書き込み。同じ資産を 2 回入れても同じ ID が返る
+// Idempotent write: inserting the same asset twice returns the same ID
 // =====================================================================
 func TestInsertAssetsDedup(t *testing.T) {
 	d := testDB(t)
@@ -398,8 +398,8 @@ func TestInsertAssetsDedup(t *testing.T) {
 
 // =====================================================================
 // TestInsertAssetsRejectsHostnameIPPerItem
-// 1 バッチに、ip へホスト名を入れた 1 件が混ざる。その 1 件だけ失敗し、残りは通常どおり入る。
-// エラーには index と直し方が付き、Agent は次のラウンドで自分で直せる。
+// A batch containing one item whose ip holds a hostname → only that item fails, the rest are stored as usual,
+// and the error carries the index and how to fix it, so the agent can correct it on its next turn.
 // =====================================================================
 func TestInsertAssetsRejectsHostnameIPPerItem(t *testing.T) {
 	d := testDB(t)

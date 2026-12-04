@@ -7,6 +7,7 @@ import (
 	"log"
 	"runtime/debug"
 
+	"github.com/Autumn-27/artex/internal/toolguard"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -16,6 +17,9 @@ import (
 // UnlockSkill unlocks a named skill's MCPs — hosts call it to rebuild the unlock set
 // from history on a resumed session (design doc C2).
 type DeferredInfo struct {
+	IntelligenceGuidance string
+	CaseGuidance         string // independent of optional traffic binding
+
 	FindingGuidance string            // derived from the final permitted tools, including DB overrides
 	Deferred        []string          // all MCP tool names (schema withheld)
 	GlobalNames     []string          // MCP names to list in the system-prompt block
@@ -35,7 +39,7 @@ var ToolAugment func(ctx context.Context, agentKey string) (extra []actool.CoreT
 
 // AugmentTools returns base plus the agent's visible skill/MCP tools, the
 // DeferredInfo, and a cleanup func the caller must defer (closes MCP clients).
-// Built-in base tools are kept as-is — never filtered (組み込みツールはコード層に残し、可視性では絞り込まない).
+// Built-in base tools are kept as-is — never filtered (built-in tools stay at the code layer; no visibility filtering).
 func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) ([]actool.CoreTool, DeferredInfo, func()) {
 	var (
 		def     DeferredInfo
@@ -60,11 +64,31 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	if ToolResolve != nil {
 		out = ToolResolve(ctx, agentKey, out)
 	}
+	if agentKey == "reporter" && isFindingCaseReview(ctx) {
+		out = historicalFindingCaseTools(out)
+	}
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
+	out, def.CaseGuidance = findingCaseWorkflow(agentKey, out)
+	out, def.IntelligenceGuidance = intelligenceWorkflow(ctx, out)
+	if agentKey == "reporter" && isFindingCaseReview(ctx) {
+		def.FindingGuidance = ""
+		def.CaseGuidance += historicalFindingReviewGuidance
+	}
 	for i, t := range out {
 		out[i] = guardPanic(t)
 	}
 	return out, def, cleanup
+}
+
+// Install the guarded handler before ToolResolve decorates it with DB defaults.
+func guardedDefaultTools() []actool.CoreTool {
+	tools := actool.DefaultTools()
+	for i, t := range tools {
+		if t.Name() == "Bash" {
+			tools[i] = toolguard.NewBash()
+		}
+	}
+	return tools
 }
 
 // guardPanic turns a panicking tool handler into an ordinary tool error. The
@@ -80,7 +104,7 @@ func (g *guardedTool) Call(ctx context.Context, in json.RawMessage, tc *actool.T
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[tools] %s panic: %v\n%s", g.Name(), r, debug.Stack())
-			res, err = actool.Errorf(fmt.Sprintf("ツール %s の内部エラー：%v（この呼び出しは失敗しています。パラメータを変えるか、別のツールを使ってください）", g.Name(), r)), nil
+			res, err = actool.Errorf(fmt.Sprintf("tool %s internal error: %v (this call has failed; try different arguments or use another tool)", g.Name(), r)), nil
 		}
 	}()
 	return g.CoreTool.Call(ctx, in, tc)

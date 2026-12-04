@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability
+    url: https://github.com/failsafe-security/artex/security/advisories/new
+    about: Privately report a security issue (do not open a public issue)
+  - name: Managed ARTEX Runs & GlassBreak Access
+    url: https://getfailsafe.com/contact-us
+    about: Contact FailSafe Cyber Frontier Labs for managed pentesting runs or cyber-model access

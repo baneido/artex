@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -18,13 +19,14 @@ type goalSpec struct {
 }
 
 // launchTask runs the shared post-creation sequence for a task created via ANY
-// 経路（HTTP の createTask または orchestration の spawn_task）。2 箇所へのコピーを避ける。
-//  1. ルート資産を seed し、イベント駆動の loop に渡す。
-//  2. 任意の最初のインテント。worker は最初の planner を待たずに動き始める。
-//  3. バックグラウンドで目標を分解する（「第 0 ラウンドの目標分解」の round、LLM の分解手順、goal を 1 件ずつ。画面に出る）。
-//     分解が終わってから engine.Run する。エンジンは goal ノードが揃ってから起動し、planner が goal より先に走る競合を避ける。
+// path (HTTP createTask or orchestration spawn_task), avoiding copy-paste in two places:
+//  1. seed the root assets to feed the event-driven loop;
+//  2. optional seed intents, so workers start right away without waiting for the first planner round;
+//  3. decompose the goal asynchronously in the background (emits a "Round 0 · Goal decomposition" round +
+//     the LLM decomposition steps + each goal, all visible on the page), then engine.Run -- the engine
+//     only starts once the goal nodes are ready, avoiding the race where the planner runs before the goals.
 //
-// 非同期（goroutine）なので呼び出し元はすぐ戻る。2 つの経路の挙動は同じで、タスクはすぐ作り、目標の分解はバックグラウンドで行う。
+// Asynchronous (goroutine), so the caller returns immediately and both paths behave the same: the task is created instantly and the goal is decomposed in the background.
 func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 	if !s.engine.beginTaskOperation(t.ID) {
 		return
@@ -35,7 +37,7 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 	}
 	s.engine.decInflight(t.ID)
 	if _, err := s.admitTask(t, "bootstrap"); err != nil {
-		log.Printf("[concurrency] task %s の起動に失敗しました: %v", t.ID, err)
+		log.Printf("[concurrency] task %s failed to start: %v", t.ID, err)
 	}
 }
 
@@ -45,7 +47,7 @@ func (s *Server) startTaskEngine(t *Task) {
 		return
 	}
 	s.engine.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
-		Summary: "第 0 ラウンドの目標分解"})
+		Summary: "Round 0 · Goal decomposition"})
 	goals := s.createGoals(ctx, t, func(r db.Activity) {
 		s.engine.emitActivity(t, r)
 	})
@@ -107,9 +109,39 @@ func (s *Server) admitPausedTask(t *Task) (queued bool, err error) {
 	return s.admitTaskWhen(t, "resume", true)
 }
 
-func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued bool, err error) {
+func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (bool, error) {
+	return s.admitTaskWhenScheduled(t, mode, requirePaused, false)
+}
+func (s *Server) admitTaskWhenScheduled(t *Task, mode string, requirePaused, scheduled bool) (queued bool, err error) {
+	return s.admitTaskWhenScheduledWithReason(t, mode, requirePaused, scheduled, "", false)
+}
+
+// admitTaskWhenScheduledWithReason is the shared admission gate. A non-empty
+// requiredReason is checked after concMu is acquired, alongside the paused and
+// terminal checks, so proxy recovery cannot revive a task that was re-paused by
+// a user while the probe was in flight. preserveSchedule keeps calendar state
+// and never creates schedule_manual_until (used by proxy recovery).
+func (s *Server) admitTaskWhenScheduledWithReason(t *Task, mode string, requirePaused, scheduled bool, requiredReason string, preserveSchedule bool) (queued bool, err error) {
+	return s.admitTaskWhenScheduledWithGenerationChecked(t, mode, requirePaused, scheduled, requiredReason, preserveSchedule, 0, false)
+}
+
+// admitTaskWhenScheduledWithGeneration checks the supplied reconnect round.
+// Generation zero is valid; callers that do not have a round use the explicit
+// unchecked form through admitTaskWhenScheduledWithReason.
+func (s *Server) admitTaskWhenScheduledWithGeneration(t *Task, mode string, requirePaused, scheduled bool, requiredReason string, preserveSchedule bool, requiredGeneration uint64) (queued bool, err error) {
+	return s.admitTaskWhenScheduledWithGenerationChecked(t, mode, requirePaused, scheduled, requiredReason, preserveSchedule, requiredGeneration, true)
+}
+
+func (s *Server) admitTaskWhenScheduledWithGenerationChecked(t *Task, mode string, requirePaused, scheduled bool, requiredReason string, preserveSchedule bool, requiredGeneration uint64, checkGeneration bool) (queued bool, err error) {
 	if t == nil {
 		return false, fmt.Errorf("task not found")
+	}
+	manualSchedule := requirePaused && !scheduled && !preserveSchedule
+	if manualSchedule {
+		// Match the calendar tick's lock order: scheduleMu before concMu. The
+		// override must commit before another tick can decide to pause this task.
+		s.scheduleMu.Lock()
+		defer s.scheduleMu.Unlock()
 	}
 	if mode != "bootstrap" {
 		mode = "resume"
@@ -128,14 +160,36 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	}
 	defer s.engine.decInflight(t.ID)
 	lifecycle := t.lifecycleSnapshot()
+	if scheduled {
+		var managed bool
+		if err := s.m.pg.QueryRow(`SELECT schedule_paused FROM tasks WHERE id=$1`, t.ID).Scan(&managed); err != nil {
+			return false, err
+		}
+		if !managed {
+			return false, fmt.Errorf("manual pause takes priority; the schedule cannot resume the task")
+		}
+	}
 	if requirePaused {
 		if isTerminalStatus(lifecycle.Status) {
-			return false, fmt.Errorf("終了状態のタスクは再開できません")
+			return false, fmt.Errorf("a task in a terminal state cannot be resumed")
 		}
 		if !lifecycle.Paused {
-			return false, fmt.Errorf("一時停止中のタスクだけ再開できます")
+			return false, fmt.Errorf("only a paused task can be resumed")
+		}
+		if requiredReason != "" && lifecycle.PauseReason != requiredReason {
+			return false, fmt.Errorf("the task pause reason has changed")
+		}
+		if requiredReason == "paused_by_proxy" && checkGeneration && lifecycle.ReconnectGeneration != requiredGeneration {
+			return false, fmt.Errorf("the task proxy reconnect generation has changed")
 		}
 		mode = s.resumeAdmissionMode(t)
+	}
+	var manualUntil *time.Time
+	if manualSchedule {
+		manualUntil, err = s.taskManualScheduleEnd(t.ID, time.Now())
+		if err != nil {
+			return false, err
+		}
 	}
 	wasTerminal := isTerminalStatus(lifecycle.Status)
 	wasPaused := lifecycle.Paused || s.engine.IsPaused(t.ID)
@@ -177,15 +231,15 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	// this ordering, its already-running worker loops can claim the newly-opened
 	// intent in the gap between status=running and queued=true.
 	if shouldQueue || wasTerminal || wasPaused || wasQueued {
-		s.engine.Pause(t.ID, agent.Causef("queued_for_admission", "タスクは実行の受け入れを待っています",
-			"タスクは同時実行キューまたは受け入れ状態の確定を待っており、今回の実行は停止しました。実行枠を得てから、インテントを取り直します"))
+		s.engine.Pause(t.ID, agent.Causef("queued_for_admission", "Task is waiting for run admission",
+			"The task is waiting for the concurrency queue or for its admission state to be committed; this execution has stopped, and intents will only be claimed again once a run slot is obtained"))
 	}
 
 	status := lifecycle.Status
 	if wasTerminal {
 		status = "running"
 	}
-	if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, status, shouldQueue, mode, wasQueued); err != nil {
+	if err := s.m.applyTaskAdmissionWithSchedule(t.ID, lifecycle.Status, status, shouldQueue, mode, wasQueued, manualUntil, preserveSchedule); err != nil {
 		if !engineWasPaused && !wasPaused && !wasQueued {
 			s.engine.Resume(t)
 		}
@@ -196,15 +250,19 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		// matching Engine gates before either parking it in FIFO or starting work;
 		// otherwise the old settling flag would make every worker skip forever.
 		s.engine.resetTimeoutRevival(t.ID)
+	} else if wasTerminal {
+		// A final settle round may finish as done. Revival must release its
+		// worker/planner barrier too, while preserving its deadline/checkpoint.
+		s.engine.settling.Delete(t.ID)
 	}
 	if shouldQueue {
 		if !wasQueued {
-			summary := fmt.Sprintf("キューに入りました。同時実行の上限 %d に達したため、空きが出てから自動で開始します", limit)
+			summary := fmt.Sprintf("Queued: concurrency limit %d reached; will start automatically when a slot frees up", limit)
 			switch {
 			case !ready:
-				summary = "キューに入りました。現在実行できる LLM 設定がないため、設定が回復してから自動で開始します"
+				summary = "Queued: no runnable LLM profile at the moment; will start automatically once a profile is available again"
 			case readyBacklog:
-				summary = "キューに入りました。より先に待っているタスクがあるため、FIFO の順で自動的に開始します"
+				summary = "Queued: earlier tasks are already waiting to run; will start automatically in FIFO order"
 			}
 			s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: summary})
 		}
@@ -225,6 +283,11 @@ func (s *Server) hasReadyQueuedTask(excludeID string) bool {
 }
 
 func (s *Server) startAdmittedTask(t *Task, mode string) {
+	if s.engine.ReadyFor(t) {
+		if err := s.m.StartTaskRunSegment(t.ID); err != nil {
+			log.Printf("[runtime] task %s start segment failed: %v", t.ID, err)
+		}
+	}
 	if mode == "bootstrap" {
 		if !s.engine.beginTaskOperation(t.ID) {
 			return
@@ -266,15 +329,15 @@ func (s *Server) reconcileConcurrency() {
 				continue
 			}
 			mode := s.resumeAdmissionMode(task)
-			s.engine.Pause(task.ID, agent.Causef("llm_unavailable_queued", "LLM を利用できないため、タスクは待ちキューに入りました",
-				"タスクは現在、実行できる Planner/Worker の LLM を解決できません。同時実行枠は解放しました。設定が回復したら、キューの順に続けます"))
+			s.engine.Pause(task.ID, agent.Causef("llm_unavailable_queued", "LLM unavailable, task moved to the wait queue",
+				"The task currently cannot resolve a runnable Planner/Worker LLM, so its concurrency slot was released; it will continue in queue order once a profile is available again"))
 			if err := s.m.EnqueueTask(task.ID, mode); err != nil {
 				s.engine.Resume(task)
-				log.Printf("[concurrency] task %s は LLM を利用できないためキュー投入に失敗しました: %v", task.ID, err)
+				log.Printf("[concurrency] task %s failed to enqueue after LLM became unavailable: %v", task.ID, err)
 				continue
 			}
 			s.engine.emitActivity(task, db.Activity{Worker: "system", Kind: "text",
-				Summary: "キューに入りました。現在実行できる LLM 設定がないため、設定が回復してから自動で開始します"})
+				Summary: "Queued: no runnable LLM profile at the moment; will start automatically once a profile is available again"})
 		}
 	}
 
@@ -346,18 +409,20 @@ func (s *Server) reconcileConcurrency() {
 	}
 }
 
-// reviveTask は止まったタスクを再び動かす。終了状態（done/failed/timeout）を running に戻し、
-// 一時停止を解除し、エンジンのループを（再）起動して起こす。すでに running で一時停止していないタスクは、Run 内の
-// Notify が 1 回残るだけで、副作用はほぼ無い。「メイン agent の set_goals で目標を追加」と「blocked のインテントを再実行」の 2 箇所で使う。
+// reviveTask gets a stopped task running again: pull a terminal state (done/failed/timeout) back to
+// running, unpause it, and (re)start the engine loops + wake them. For a task that is already running
+// and not paused only the single Notify inside Run remains, which is nearly side-effect free. Used in
+// two places: "main agent adds goals via set_goals" and "re-run a blocked intent".
 //
-// 明示的に復帰させる理由。planner/worker のループの終了状態の門（engine.go）は普通の notify を飲み込む。図を変えて
-// Notify しただけでは、完了と判定されたタスクは起きない。再起動後、終了状態のタスクの goroutine が無いこともあるので Run も必要である。
+// Why the revival must be explicit: the terminal-state gate of the planner/worker loops (engine.go)
+// swallows ordinary notifies -- changing the graph + Notify alone cannot wake a task already judged
+// complete; after a restart a terminal task's goroutines may also be gone, hence the Run as well.
 func (s *Server) reviveTask(t *Task) {
 	if t == nil {
 		return
 	}
 	if _, err := s.admitTask(t, "resume"); err != nil {
-		log.Printf("[revive] task %s の復帰に失敗しました: %v", t.ID, err)
+		log.Printf("[revive] task %s failed to revive: %v", t.ID, err)
 	}
 }
 
@@ -396,7 +461,7 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 		// as a single goal so the task still has something to judge against. This is the
 		// only path that writes here — decomposed goals are already persisted by the tool.
 		if g := strings.TrimSpace(t.Goal); g != "" {
-			log.Printf("[goals] task %s: LLM の目標分解が何も出さなかったため、元の目標を単一の目標として使います", t.ID)
+			log.Printf("[goals] task %s: LLM goal decomposition produced nothing; falling back to \"original goal as the single goal\"", t.ID)
 			origin, _ := t.Store.OriginFactID()
 			id, _ := t.Store.AddNode(db.KindGoal, map[string]any{"text": g}, 0, "open", "system", nil)
 			if origin > 0 && id > 0 {

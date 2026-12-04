@@ -315,9 +315,10 @@ func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 			for _, blk := range res.Content {
 				text += blk.Text
 			}
-			// 組み込みツールおよびカスタムツールと同じく、長すぎる出力は Capture に渡す。
-			// セッションの MaxOutputChars（デフォルト 30000）で切り詰め、ToolOutputDir があるときは
-			// 全文をディスクへ退避して head とポインタだけを残し、大きな MCP 結果がコンテキストを埋めないようにする。
+			// Same as built-in/custom tools: over-long output goes through Capture - it is
+			// truncated to the session's MaxOutputChars (default 30000), and when
+			// ToolOutputDir is configured the full output is spilled to disk leaving only
+			// head + pointer, so a large MCP result cannot flood the context.
 			return actool.Result{Content: []llm.ContentBlock{llm.TextBlock(actool.Capture(tc, text))}, IsError: res.IsError}, nil
 		},
 	})

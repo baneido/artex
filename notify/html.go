@@ -5,11 +5,12 @@ import (
 	"strings"
 )
 
-// このファイルはメールの HTML 本文を描画します。意図してインラインスタイルと単純な表組みを使い、現代的な CSS は使いません。
-// メールクライアント（特に Outlook と中国の企業メール）は <style> ブロックと flex/grid の対応が
-// 大きく違い、各社で正しく出る書き方はインラインスタイルだけです。
+// This file renders the HTML body of emails. It deliberately uses inline styles + a simple
+// table layout instead of modern CSS: email clients (especially Outlook and Chinese corporate
+// mailboxes) differ wildly in their support for <style> blocks and flex/grid, and inline
+// styles are the only approach that displays correctly everywhere.
 
-// htmlSeverityColor は深刻度に対応する強調色を返します。左の色帯とタイトルに使います。
+// htmlSeverityColor returns the accent color for a severity, used for the left color bar and the title.
 func htmlSeverityColor(severity string) string {
 	switch severity {
 	case "critical":
@@ -25,12 +26,12 @@ func htmlSeverityColor(severity string) string {
 	}
 }
 
-// htmlTitle はメールの件名を返します。
+// htmlTitle returns the email subject.
 func htmlTitle(m Message) string {
 	return markdownTitle(m)
 }
 
-// htmlBody はメール本文の HTML を描画します。maxRunes<=0 は切り詰めなしです。
+// htmlBody renders the email body HTML. maxRunes<=0 means no truncation.
 func htmlBody(m Message, maxRunes int) string {
 	var b strings.Builder
 	b.WriteString(`<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;font-size:14px;color:#262626;line-height:1.6;">`)
@@ -43,19 +44,19 @@ func htmlBody(m Message, maxRunes int) string {
 		b.WriteString(htmlItem(m.Items[0], true))
 	}
 	if m.HomeURL != "" {
-		fmt.Fprintf(&b, `<p style="margin:16px 0 0;"><a href="%s" style="color:#1677ff;">プラットフォームですべて見る</a></p>`, htmlEscapeAttr(m.HomeURL))
+		fmt.Fprintf(&b, `<p style="margin:16px 0 0;"><a href="%s" style="color:#1677ff;">View all in the platform</a></p>`, htmlEscapeAttr(m.HomeURL))
 	}
 	b.WriteString(`</div>`)
 	return TruncateHTML(b.String(), maxRunes)
 }
 
-// htmlBatchIntro はまとめメールの冒頭を描画します。件数と深刻度の分布です。
+// htmlBatchIntro renders the opening of a digest email: item count and severity distribution.
 func htmlBatchIntro(m Message) string {
 	var b strings.Builder
 	if m.WindowMinutes > 0 {
-		fmt.Fprintf(&b, `<h2 style="font-size:16px;margin:0 0 4px;">直近 %d 分の新規脆弱性 %d 件</h2>`, m.WindowMinutes, len(m.Items))
+		fmt.Fprintf(&b, `<h2 style="font-size:16px;margin:0 0 4px;">New findings in the last %d minutes: %d</h2>`, m.WindowMinutes, len(m.Items))
 	} else {
-		fmt.Fprintf(&b, `<h2 style="font-size:16px;margin:0 0 4px;">新規の脆弱性 %d 件</h2>`, len(m.Items))
+		fmt.Fprintf(&b, `<h2 style="font-size:16px;margin:0 0 4px;">New findings: %d</h2>`, len(m.Items))
 	}
 	counts := map[string]int{}
 	for _, it := range m.Items {
@@ -69,13 +70,13 @@ func htmlBatchIntro(m Message) string {
 		}
 	}
 	if len(parts) > 0 {
-		fmt.Fprintf(&b, `<p style="margin:0 0 12px;">%s</p>`, strings.Join(parts, " / "))
+		fmt.Fprintf(&b, `<p style="margin:0 0 12px;">%s</p>`, strings.Join(parts, " &middot; "))
 	}
 	return b.String()
 }
 
-// htmlItem は脆弱性 1 件を描画します。full=true のときは要約と戻りリンクを含みます（単発）。
-// false のときは 1 行に圧縮します（まとめの一覧）。
+// htmlItem renders a single finding. With full=true it includes the summary and back-link
+// (single push); with false it is compressed into one line (digest list).
 func htmlItem(it Item, full bool) string {
 	color := htmlSeverityColor(it.Severity)
 	var b strings.Builder
@@ -84,7 +85,7 @@ func htmlItem(it Item, full bool) string {
 	} else {
 		fmt.Fprintf(&b, `<div style="border-left:3px solid %s;padding:4px 0 4px 10px;margin-bottom:8px;">`, color)
 	}
-	fmt.Fprintf(&b, `<div style="font-weight:600;">%s %s</div>`,
+	fmt.Fprintf(&b, `<div style="font-weight:600;">%s &middot; %s</div>`,
 		htmlEscape(SeverityLabel(it.Severity)), htmlEscape(it.Title()))
 
 	if !full {
@@ -96,34 +97,35 @@ func htmlItem(it Item, full bool) string {
 			extras = append(extras, htmlEscape(OneLine(it.Summary, 60)))
 		}
 		if len(extras) > 0 {
-			fmt.Fprintf(&b, `<div style="color:#595959;font-size:13px;">%s</div>`, strings.Join(extras, " / "))
+			fmt.Fprintf(&b, `<div style="color:#595959;font-size:13px;">%s</div>`, strings.Join(extras, " &middot; "))
 		}
 		b.WriteString(`</div>`)
 		return b.String()
 	}
 
 	if it.IsStatusChange() {
-		fmt.Fprintf(&b, `<div><b>状態の変更</b>: %s から %s</div>`,
+		fmt.Fprintf(&b, `<div><b>Status change</b>: %s → %s</div>`,
 			htmlEscape(StatusLabel(it.FromStatus)), htmlEscape(StatusLabel(it.ToStatus)))
 	}
 	if it.VulnClass != "" && it.VulnClass != it.Title() {
-		fmt.Fprintf(&b, `<div><b>種別</b>: %s</div>`, htmlEscape(it.VulnClass))
+		fmt.Fprintf(&b, `<div><b>Type</b>: %s</div>`, htmlEscape(it.VulnClass))
 	}
 	if a := assetLine(it.Assets, maxAssetsShown); a != "" {
-		fmt.Fprintf(&b, `<div><b>資産</b>: %s</div>`, htmlEscape(a))
+		fmt.Fprintf(&b, `<div><b>Assets</b>: %s</div>`, htmlEscape(a))
 	}
 	if s := OneLine(it.Summary, maxSummaryRunes); s != "" {
-		fmt.Fprintf(&b, `<div><b>要約</b>: %s</div>`, htmlEscape(s))
+		fmt.Fprintf(&b, `<div><b>Summary</b>: %s</div>`, htmlEscape(s))
 	}
 	if it.DetailURL != "" {
-		fmt.Fprintf(&b, `<div style="margin-top:6px;"><a href="%s" style="color:#1677ff;">詳細を見る</a></div>`, htmlEscapeAttr(it.DetailURL))
+		fmt.Fprintf(&b, `<div style="margin-top:6px;"><a href="%s" style="color:#1677ff;">View details</a></div>`, htmlEscapeAttr(it.DetailURL))
 	}
 	b.WriteString(`</div>`)
 	return b.String()
 }
 
-// htmlEscape は HTML のテキストをエスケープします。脆弱性のタイトルと要約は検証対象とモデル出力から来て、
-// 信頼できません。エスケープしないと、任意の HTML（外部画像を含む）をメールへ注入できます。
+// htmlEscape escapes HTML text content. Finding titles and summaries come from the target
+// under test and from model output and are untrusted - not escaping them would amount to
+// allowing arbitrary HTML (including external images) to be injected into the email.
 func htmlEscape(s string) string {
 	s = strings.ReplaceAll(s, "&", "&amp;")
 	s = strings.ReplaceAll(s, "<", "&lt;")
@@ -131,8 +133,8 @@ func htmlEscape(s string) string {
 	return s
 }
 
-// htmlEscapeAttr は HTML 属性値をエスケープします（テキストのエスケープに加え、引用符も処理し、
-// URL 内の引用符が href 属性を早く閉じないようにします）。
+// htmlEscapeAttr escapes an HTML attribute value (on top of text escaping it also handles
+// quotes, so that a quote in a URL cannot close the href attribute early).
 func htmlEscapeAttr(s string) string {
 	s = htmlEscape(s)
 	s = strings.ReplaceAll(s, "\"", "&quot;")

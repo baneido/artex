@@ -106,16 +106,16 @@ func TestConfigStores(t *testing.T) {
 	if err != nil || ag == nil {
 		t.Fatalf("planner agent: %v", err)
 	}
-	v1, err := d.SavePrompt(ag.ID, "あなたはプランナーです {{.Goal}}", "init", "test")
+	v1, err := d.SavePrompt(ag.ID, "You are the Planner {{.Goal}}", "init", "test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	v2, _ := d.SavePrompt(ag.ID, "あなたはプランナーです v2 {{.Goal}} {{.Scope}}", "edit", "test")
+	v2, _ := d.SavePrompt(ag.ID, "You are the Planner v2 {{.Goal}} {{.Scope}}", "edit", "test")
 	if v2 != v1+1 {
 		t.Fatalf("version should increment: %d -> %d", v1, v2)
 	}
 	cur, _ := d.CurrentPrompt(ag.ID)
-	if cur != "あなたはプランナーです v2 {{.Goal}} {{.Scope}}" {
+	if cur != "You are the Planner v2 {{.Goal}} {{.Scope}}" {
 		t.Fatalf("current prompt wrong: %q", cur)
 	}
 	vers, _ := d.ListPromptVersions(ag.ID)
@@ -181,6 +181,36 @@ func TestConfigStores(t *testing.T) {
 		t.Fatalf("skill visibility should be cleared on delete: %+v", names2)
 	}
 	d.DeleteMCP(mid)
+}
+
+func TestJevProfileCannotBeActivatedOrAgentBound(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	id, err := d.SaveProfile(&LLMProfile{Name: "t-jev-only", Format: "jev", Model: "jev-latest", APIKey: "jev-key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM llm_profiles WHERE id=$1`, id) })
+	if err := d.SetActiveProfile(id); !errors.Is(err, ErrJevProfileJudgeOnly) {
+		t.Fatalf("activate Jev error=%v, want %v", err, ErrJevProfileJudgeOnly)
+	}
+	if err := d.SetAgentLLMProfile("planner", &id); !errors.Is(err, ErrJevProfileJudgeOnly) {
+		t.Fatalf("bind Jev error=%v, want %v", err, ErrJevProfileJudgeOnly)
+	}
+}
+
+func TestJevProfileCannotBeSavedAsDefault(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	if _, err := d.SaveProfile(&LLMProfile{Name: "t-jev-default", Format: "jev", Model: "jev-latest", APIKey: "jev-key", IsDefault: true}); !errors.Is(err, ErrJevProfileJudgeOnly) {
+		t.Fatalf("SaveProfile Jev default error=%v, want %v", err, ErrJevProfileJudgeOnly)
+	}
 }
 
 func contains(s, sub string) bool {

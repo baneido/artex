@@ -17,8 +17,8 @@ type Tool struct {
 	Agents      []string        `json:"agents"`
 	Enabled     bool            `json:"enabled"`
 	Kind        string          `json:"kind"`     // builtin | command | script | http
-	Exec        json.RawMessage `json:"exec"`     // カスタムツールの実行仕様（kind!=builtin）
-	Deferred    bool            `json:"deferred"` // schema の遅延（SearchExtraTools と ExecuteExtraTool を通る）
+	Exec        json.RawMessage `json:"exec"`     // custom tool execution spec (kind!=builtin)
+	Deferred    bool            `json:"deferred"` // schema deferred (goes through SearchExtraTools/ExecuteExtraTool)
 	Calls       int             `json:"calls"`    // runtime ledger aggregate; not stored in tools
 }
 

@@ -9,14 +9,14 @@ import (
 // fix: the task-context header (description + goal) is rendered ONCE per task, no
 // matter how many same-task fires are merged.
 
-const longGoal = "課題 f2-05 の保護された flag を入手し、submit_flag で提出する。この問題の暗号文はすでにかなり絞り込まれており、flag はバイナリに埋め込まれたデータからしか導出できない……" // 数千字ある継承事実の代表
+const longGoal = "Obtain the protected flag of challenge f2-05 and submit it via submit_flag; the ciphertext of this challenge has been narrowed down heavily, and the flag can only be derived from data embedded in the binary..." // stands in for that several-thousand-character inherited fact
 
 func sameTaskFires(n int) []triggeredRun {
 	items := make([]triggeredRun, n)
 	for i := range items {
 		items[i] = triggeredRun{
-			agentKey: "tec_benchmark", taskID: 72, taskDesc: "f2-05 のリバースエンジニアリング", taskGoal: longGoal,
-			message: "【今回はツール呼び出しによるトリガーです】\nツール: submit_flag\n入力: {...}\n戻り値: {correct:false}", mergeable: true,
+			agentKey: "tec_benchmark", taskID: 72, taskDesc: "f2-05 reversing", taskGoal: longGoal,
+			message: "[This run was triggered by a tool call]\nTool: submit_flag\nInput: {...}\nOutput: {correct:false}", mergeable: true,
 		}
 	}
 	return items
@@ -27,7 +27,7 @@ func TestMergeAllRunsWritesTaskGoalOnce(t *testing.T) {
 	if got := strings.Count(out.message, longGoal); got != 1 {
 		t.Fatalf("same-task goal should appear exactly once in a merged-all run, got %d", got)
 	}
-	if strings.Count(out.message, "── トリガー ") < 1 || !strings.Contains(out.message, "トリガー 39") {
+	if strings.Count(out.message, "── Trigger ") < 1 || !strings.Contains(out.message, "Trigger 39") {
 		t.Fatalf("all 39 event bodies should be present: %q", out.message)
 	}
 	// A merged run embeds its header inline, so finalTriggerMessage must not re-add it.
@@ -52,10 +52,10 @@ func TestMergeAllRunsGroupsInterleavedTasks(t *testing.T) {
 	if got := strings.Count(out.message, "GOAL_B"); got != 1 {
 		t.Fatalf("task #2 goal should appear once despite interleaving, got %d", got)
 	}
-	if !strings.Contains(out.message, "タスク 2 件") {
+	if !strings.Contains(out.message, "2 tasks") {
 		t.Fatalf("header should report 2 tasks: %q", out.message)
 	}
-	if got := strings.Count(out.message, "── トリガー "); got != 4 {
+	if got := strings.Count(out.message, "── Trigger "); got != 4 {
 		t.Fatalf("all 4 event bodies should be present, got %d", got)
 	}
 }
@@ -73,7 +73,7 @@ func TestFinalTriggerMessageSingleFirePrependsHeaderOnce(t *testing.T) {
 	if got := strings.Count(msg, longGoal); got != 1 {
 		t.Fatalf("single fire should carry the task goal exactly once, got %d", got)
 	}
-	if !strings.HasPrefix(msg, "【タスク #72") {
+	if !strings.HasPrefix(msg, "[Task #72") {
 		t.Fatalf("single fire should be prefixed with the task-context header: %q", msg)
 	}
 }
@@ -83,8 +83,8 @@ func TestTaskContextHeaderEmptyForIntervalFire(t *testing.T) {
 		t.Fatalf("interval/none trigger (no task) must produce no header, got %q", h)
 	}
 	// An interval fire's message must pass through untouched.
-	item := triggeredRun{message: "定期トリガーの本文"}
-	if finalTriggerMessage(item) != "定期トリガーの本文" {
+	item := triggeredRun{message: "scheduled trigger body"}
+	if finalTriggerMessage(item) != "scheduled trigger body" {
 		t.Fatalf("interval fire message must pass through unchanged")
 	}
 }
@@ -92,7 +92,7 @@ func TestTaskContextHeaderEmptyForIntervalFire(t *testing.T) {
 func TestTaskContextHeaderTruncatesLongGoal(t *testing.T) {
 	huge := strings.Repeat("很", 5000)
 	h := taskContextHeader(72, "d", huge)
-	if len([]rune(h)) > 800 { // 説明 200 と目標 500 に、切り詰めの印と装飾を足しても、5000 よりずっと小さい
+	if len([]rune(h)) > 800 { // 200 desc + 500 goal + truncation marker/decoration, far below 5000
 		t.Fatalf("header should be bounded even for a huge goal, got %d runes", len([]rune(h)))
 	}
 }

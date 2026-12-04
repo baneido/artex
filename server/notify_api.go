@@ -12,14 +12,14 @@ import (
 	"github.com/Autumn-27/artex/notify"
 )
 
-// 本ファイルは通知機能の HTTP インターフェースである。ルートはすべて requireAuth の後にぶら下がる（Handler() を参照）。
-// 他の管理インターフェースと同じである。
+// This file is the HTTP API of the notification feature. All routes are mounted behind requireAuth (see Handler()),
+// consistent with the other management APIs.
 
-// notifyChannelDTO はチャネルの対外表現である。
+// notifyChannelDTO is the external representation of a channel.
 //
-// Config はマスク後の設定である。認証情報フィールドは notify.MaskedPrefix で始まる値に置き換わる。
-// フロントがマスク値をそのまま送り返したときは「このフィールドは変更していない」の意味で、サーバーは DB の元の値を残す
-// （notify.MergeConfig を参照）。
+// Config is the **masked** configuration: credential fields are replaced with values starting with notify.MaskedPrefix.
+// When the frontend submits a masked value back unchanged it means "this field was not modified", and the server keeps
+// the value stored in the database accordingly (see notify.MergeConfig).
 type notifyChannelDTO struct {
 	ID         int64          `json:"id"`
 	Name       string         `json:"name"`
@@ -31,12 +31,12 @@ type notifyChannelDTO struct {
 	RatePerMin int            `json:"rate_per_min"`
 	CreatedAt  time.Time      `json:"created_at"`
 	UpdatedAt  time.Time      `json:"updated_at"`
-	// SecretKeys は、どのフィールドが認証情報かをフロントに伝える。パスワード欄と「空欄なら変更しない」の表示に使う。
-	// チャネル自身が宣言する（notify.Channel.SecretKeys）。フロントはチャネルの知識をハードコードしない。
+	// SecretKeys tells the frontend which fields are credentials, so it can render password inputs and the "leave empty to keep" hint.
+	// Declared by the channel itself (notify.Channel.SecretKeys); the frontend does not hard-code channel knowledge.
 	SecretKeys []string `json:"secret_keys"`
 }
 
-// notifyDeliveryDTO は配信履歴の対外表現である。
+// notifyDeliveryDTO is the external representation of the delivery history.
 type notifyDeliveryDTO struct {
 	ID          int64      `json:"id"`
 	FindingID   int64      `json:"finding_id,string"`
@@ -51,7 +51,7 @@ type notifyDeliveryDTO struct {
 	CreatedAt   time.Time  `json:"created_at"`
 	SentAt      *time.Time `json:"sent_at,omitempty"`
 	NextAttempt time.Time  `json:"next_attempt_at"`
-	// メッセージタイトルの要約。履歴一覧を展開しなくても、何を送ったか分かる。
+	// Message title summary, so the history list shows what was sent without expanding the row.
 	Title    string `json:"title"`
 	Severity string `json:"severity"`
 }
@@ -109,8 +109,8 @@ func toNotifyDeliveryDTO(dl *db.NotificationDelivery) notifyDeliveryDTO {
 	return dto
 }
 
-// notifyMeta は通知ページに必要な静的メタデータと全体設定を返す。1 回のリクエストで揃える。
-// ドロップダウン 1 つのためにフロントが 3 回リクエストするのを避ける。
+// notifyMeta returns the static metadata and global settings the notification page needs, all in one request,
+// so the frontend does not have to send three requests just to render a dropdown.
 func (s *Server) notifyMeta(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -161,10 +161,10 @@ func (s *Server) notifyListChannels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"channels": out})
 }
 
-// notifyChannelRequest はチャネルの作成と更新のリクエストボディである。
+// notifyChannelRequest is the request body for creating/updating a channel.
 //
-// 業務フィールドはすべてポインタにし、「未送信」と「ゼロ値を送った」を区別する。PATCH では
-// 未送信のフィールドは DB の元の値を残す。
+// All business fields are pointers so that "not sent" can be told apart from "sent as the zero value": under PATCH semantics,
+// fields that were not sent must keep the value stored in the database.
 type notifyChannelRequest struct {
 	Name       *string        `json:"name"`
 	Kind       *string        `json:"kind"`
@@ -182,11 +182,11 @@ func (s *Server) notifyCreateChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	var req notifyChannelRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "リクエストボディが正しい JSON ではありません: "+err.Error())
+		writeErr(w, 400, "request body is not valid JSON: "+err.Error())
 		return
 	}
 	if req.Kind == nil || !notify.ValidKind(*req.Kind) {
-		writeErr(w, 400, fmt.Sprintf("チャネル種別が無効です。指定できる値：%s", strings.Join(notify.Kinds(), " / ")))
+		writeErr(w, 400, fmt.Sprintf("invalid channel type; valid options: %s", strings.Join(notify.Kinds(), " / ")))
 		return
 	}
 	name := ""
@@ -194,7 +194,7 @@ func (s *Server) notifyCreateChannel(w http.ResponseWriter, r *http.Request) {
 		name = strings.TrimSpace(*req.Name)
 	}
 	if name == "" {
-		writeErr(w, 400, "チャネル名がありません")
+		writeErr(w, 400, "missing channel name")
 		return
 	}
 	channel, _ := notify.Get(*req.Kind)
@@ -211,28 +211,28 @@ func (s *Server) notifyCreateChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Mode != nil {
 		if !db.ValidNotifyMode(*req.Mode) {
-			writeErr(w, 400, "通知モードが無効です。指定できる値：realtime / digest")
+			writeErr(w, 400, "invalid delivery mode; valid options: realtime / digest")
 			return
 		}
 		ch.Mode = *req.Mode
 	}
 	if req.RatePerMin != nil {
-		// 明示した値はそのまま使う。0 を含む。0 は「レート制限なし」で、正当な設定である。
+		// An explicit value is used as given - including 0, which means "no rate limit" and is a valid configuration.
 		if *req.RatePerMin < 0 {
-			writeErr(w, 400, "レート制限値は負の値にできません")
+			writeErr(w, 400, "rate limit must not be negative")
 			return
 		}
 		ch.RatePerMin = *req.RatePerMin
 	}
-	// 「フィールド省略」のときだけチャネルのデフォルトを使う。デフォルトは db 層ではなくここで決める。
-	// 「このフィールドを送っていない」と「明示的に 0 を送った」を区別できるのはリクエストボディだけであり、意味は全く違う
-	// （前者はデフォルト、後者はレート制限なし）。db 層が 0 も未指定として扱うと、レート制限なしの設定に到達できない。
+	// Only an "omitted field" gets the channel default. The default must be decided here rather than in the db layer:
+	// only the request body can tell "this field was not sent" from "0 was sent explicitly", and the two mean completely different things
+	// (the former = use the default, the latter = no rate limit). The db layer treats 0 as unspecified too, which would make the unlimited configuration unreachable.
 	if req.RatePerMin == nil {
 		ch.RatePerMin = channel.DefaultRatePerMin()
 	}
 	if req.Filter != nil {
-		// 書き込み時に、取り得る値が限られるフィルタフィールド（min_severity など）を検証する。notify.Filter.Validate を参照。
-		// しきい値の誤字はフィルタを静かに無効にして全件送信になる。入口で止める。
+		// Validate the restricted-value filter fields (such as min_severity) on write. See notify.Filter.Validate:
+		// a typo in the threshold makes the filter fail silently into "send everything", so it must be stopped at the entry point.
 		if err := req.Filter.Validate(); err != nil {
 			writeErr(w, 400, err.Error())
 			return
@@ -258,7 +258,7 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	id, ok := pathInt(r, "id")
 	if !ok {
-		writeErr(w, 400, "チャネル id が無効です")
+		writeErr(w, 400, "invalid channel id")
 		return
 	}
 	current, err := pg.NotificationChannelByID(r.Context(), id)
@@ -268,15 +268,15 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	var req notifyChannelRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, "リクエストボディが正しい JSON ではありません: "+err.Error())
+		writeErr(w, 400, "request body is not valid JSON: "+err.Error())
 		return
 	}
 
-	// kind は変更できる。種別を変えると認証情報フィールドは一式置き換わり、古い設定とはマージしない。
+	// kind may be changed, but changing the type means the whole set of credential fields is replaced and cannot be merged with the old config.
 	kind := current.Kind
 	if req.Kind != nil {
 		if !notify.ValidKind(*req.Kind) {
-			writeErr(w, 400, fmt.Sprintf("チャネル種別が無効です。指定できる値：%s", strings.Join(notify.Kinds(), " / ")))
+			writeErr(w, 400, fmt.Sprintf("invalid channel type; valid options: %s", strings.Join(notify.Kinds(), " / ")))
 			return
 		}
 		kind = *req.Kind
@@ -292,8 +292,8 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
 	if stored == nil {
 		stored = map[string]any{}
 	}
-	// 素の MergeConfig ではなく PrepareConfigUpdate を使う。宛先アドレスが変わるときは、操作者に
-	// 認証情報フィールドを改めて示させる。「アドレスだけ変えて認証情報は流用」だと、DB の本物の認証情報を新しいアドレスへ送ることになる。
+	// PrepareConfigUpdate is used instead of a bare MergeConfig: when the destination address changes, the operator must
+	// restate the credential fields, otherwise "change only the address, keep the credentials" would send the real stored credentials to the new address.
 	merged, err := notify.PrepareConfigUpdate(kind, stored, req.Config)
 	if err != nil {
 		writeErr(w, 400, err.Error())
@@ -317,7 +317,7 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Name != nil {
 		if ch.Name = strings.TrimSpace(*req.Name); ch.Name == "" {
-			writeErr(w, 400, "チャネル名は空にできません")
+			writeErr(w, 400, "channel name must not be empty")
 			return
 		}
 	}
@@ -326,14 +326,14 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Mode != nil {
 		if !db.ValidNotifyMode(*req.Mode) {
-			writeErr(w, 400, "通知モードが無効です。指定できる値：realtime / digest")
+			writeErr(w, 400, "invalid delivery mode; valid options: realtime / digest")
 			return
 		}
 		ch.Mode = *req.Mode
 	}
 	if req.RatePerMin != nil {
 		if *req.RatePerMin < 0 {
-			writeErr(w, 400, "レート制限値は負の値にできません")
+			writeErr(w, 400, "rate limit must not be negative")
 			return
 		}
 		ch.RatePerMin = *req.RatePerMin
@@ -347,13 +347,13 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		ch.Filter = raw
 	}
 
-	// SetNotificationChannelEnabled を通す。SaveNotificationChannel の経路は通さない。
-	// 「停止」と同時に、残っている未送信の配信を skipped にする。再度有効にしたときに
-	// 期限の過ぎた滞留メッセージを受け取らないようにする。
+	// This goes through SetNotificationChannelEnabled rather than the SaveNotificationChannel path
+	// so that "disabling" also marks the existing pending deliveries as skipped, avoiding a batch of
+	// stale backlog messages when the channel is re-enabled.
 	enabledChanged := ch.Enabled != nil && current.Enabled != nil && *ch.Enabled != *current.Enabled
 	if enabledChanged {
-		// 先に設定の更新を DB へ書く（この時点の enabled は旧値。スキップ処理が先に走らないようにする）。
-		// その後でスイッチだけ切り替える。2 ステップの間に並行の窓はない。この 2 フィールドを変える入口はこの API だけである。
+		// Persist the configuration update first (enabled keeps its old value here, so the skip logic is not triggered early),
+		// then flip the switch separately. There is no concurrency window between the two steps: this endpoint is the only place that changes these two fields.
 		prev := ch.Enabled
 		ch.Enabled = current.Enabled
 		if _, err := pg.SaveNotificationChannel(r.Context(), ch); err != nil {
@@ -381,7 +381,7 @@ func (s *Server) notifyDeleteChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	id, ok := pathInt(r, "id")
 	if !ok {
-		writeErr(w, 400, "チャネル id が無効です")
+		writeErr(w, 400, "invalid channel id")
 		return
 	}
 	if err := pg.DeleteNotificationChannel(r.Context(), id); err != nil {
@@ -391,11 +391,11 @@ func (s *Server) notifyDeleteChannel(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// notifyTestChannel は、現在保存されている設定でテストメッセージを 1 件送る。
+// notifyTestChannel sends a test message using the currently saved configuration.
 //
-// 配信キューを通さず、チャネルの Send を直接呼ぶ。テストの目的は、ユーザーに「この設定で
-// 送れるか」をすぐ伝えることである。キューに入れると結果が配信履歴に隠れ、成否を知るにはもう一度開く必要がある。
-// そのためこの API は同期である。タイムアウト上限は notify パッケージの HTTP クライアントが決める（15 秒）。
+// It calls the channel's Send directly instead of going through the delivery queue: the point of a test is to tell the user right away
+// "can this configuration send or not"; going through the queue would hide the result in the delivery history, and the user would have to dig for it.
+// This endpoint is therefore **synchronous**; the timeout cap is set by the notify package's HTTP client (15 seconds).
 func (s *Server) notifyTestChannel(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -403,7 +403,7 @@ func (s *Server) notifyTestChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	id, ok := pathInt(r, "id")
 	if !ok {
-		writeErr(w, 400, "チャネル id が無効です")
+		writeErr(w, 400, "invalid channel id")
 		return
 	}
 	ch, err := pg.NotificationChannelByID(r.Context(), id)
@@ -413,7 +413,7 @@ func (s *Server) notifyTestChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	channel, ok := notify.Get(ch.Kind)
 	if !ok {
-		writeErr(w, 400, fmt.Sprintf("チャネル種別 %q は登録されていません", ch.Kind))
+		writeErr(w, 400, fmt.Sprintf("channel type %q is not registered", ch.Kind))
 		return
 	}
 	var cfg map[string]any
@@ -426,10 +426,10 @@ func (s *Server) notifyTestChannel(w http.ResponseWriter, r *http.Request) {
 	}
 	msg := notifyTestMessage(s.notifierBaseURL(pg))
 	start := time.Now()
-	// テストメッセージは 1 件だけなので、到達件数はここでは不要である（チャネルの長さ上限は 1 件のメッセージについては
-	// 切り詰めで足り、分割はしない）。
+	// There is only one test message, so the delivered count is not needed here (for a single message the channel
+	// length limit is covered by truncation and involves no segmentation).
 	if _, err := channel.Send(r.Context(), cfg, msg); err != nil {
-		// チャネルが返した生のエラーを、そのままユーザーへ返す。設定を調べるときの唯一の手がかりである。
+		// Return the channel's original error to the user as is - it is their only clue for debugging the configuration.
 		writeErr(w, 502, err.Error())
 		return
 	}
@@ -439,16 +439,16 @@ func (s *Server) notifyTestChannel(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// notifyTestMessage はテストメッセージを作る。テストだと一目で分かる内容にする。
-// 受け取った人が、本物の脆弱性と取り違えないようにする。
+// notifyTestMessage builds the test message. The content is deliberately recognizable as a test at a glance:
+// whoever receives it must not mistake it for a real finding.
 func notifyTestMessage(baseURL string) notify.Message {
 	return notify.Message{
 		Items: []notify.Item{{
 			FindingID: 0,
-			Name:      "テストメッセージ · チャネル設定は正常です",
-			VulnClass: "接続テスト",
+			Name:      "Test message · channel configuration OK",
+			VulnClass: "Connectivity test",
 			Severity:  "low",
-			Summary:   "これは ARTEX の通知チャネルのテストメッセージです。受信できていれば、このチャネルの設定は有効です。",
+			Summary:   "This is a test message from an ARTEX notification channel; receiving it means the channel configuration works.",
 			Assets:    []string{"artex.example.com"},
 			DetailURL: baseURL,
 		}},
@@ -456,7 +456,7 @@ func notifyTestMessage(baseURL string) notify.Message {
 	}
 }
 
-// notifierBaseURL は、リンクを戻すときに使う外部アドレスを読む。
+// notifierBaseURL reads the external address used for back-links.
 func (s *Server) notifierBaseURL(pg *db.DB) string {
 	v, _, _ := pg.GetSetting(settingNotifyPublicBaseURL)
 	return trimTrailingSlash(v)
@@ -495,7 +495,7 @@ func (s *Server) notifyRetryDelivery(w http.ResponseWriter, r *http.Request) {
 	}
 	id, ok := pathInt(r, "id")
 	if !ok {
-		writeErr(w, 400, "配信 id が無効です")
+		writeErr(w, 400, "invalid delivery id")
 		return
 	}
 	if err := pg.RetryNotificationDelivery(r.Context(), id); err != nil {
@@ -505,10 +505,10 @@ func (s *Server) notifyRetryDelivery(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// notifyChannelLookupErr は「チャネルが存在しない」を 404 にし、それ以外のエラーは 500 にする。
+// notifyChannelLookupErr translates "channel not found" into a 404 and every other error into a 500.
 func notifyChannelLookupErr(w http.ResponseWriter, err error) {
 	if errors.Is(err, db.ErrNotificationChannelNotFound) {
-		writeErr(w, 404, "通知チャネルが存在しません")
+		writeErr(w, 404, "notification channel not found")
 		return
 	}
 	writeErr(w, 500, err.Error())

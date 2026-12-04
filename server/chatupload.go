@@ -26,8 +26,10 @@ type chatAttachment struct {
 	Name string `json:"name"`
 	Path string `json:"path"`
 	Size int64  `json:"size"`
-	// Abs は保存先の絶対パスである（m.dir はすでに絶対パス）。タスク作成前の一時置き（scope=staging）では、フロントがこれを使って
-	// プロンプトを説明へ書く。task/session は composeAgentMessage がバックエンドでパスを組み立てるので、このフィールドには依存しない。
+	// Abs is the absolute on-disk path (m.dir is already absolute). For pre-task staging
+	// (scope=staging) the frontend uses it to write the prompt into the description;
+	// task/session go through composeAgentMessage, which builds the path on the backend
+	// and does not depend on this field.
 	Abs string `json:"abs,omitempty"`
 }
 
@@ -41,8 +43,8 @@ type chatAttachment struct {
 //
 //	scope=task    → <workDir>/tasks/<id>/uploads/
 //	scope=session → <workDir>/sessions/<id>/uploads/
-//	scope=staging → <workDir>/drafts/<id>/uploads/   （タスク作成前の一時置き。タスクにはまだ ID が無く、
-//	                ファイルはまずここへ置く。フロントは返った abs の絶対パスをタスクの説明へ書く）
+//	scope=staging → <workDir>/drafts/<id>/uploads/   (pre-task staging: the task has no ID yet,
+//	                so files land here first and the frontend writes the returned abs path into the task description)
 func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 	var sub string
 	taskScoped := false
@@ -55,12 +57,12 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 	case "staging":
 		sub = "drafts"
 	default:
-		writeErr(w, 400, "scope は task / session / staging のいずれかにしてください")
+		writeErr(w, 400, "scope must be task / session / staging")
 		return
 	}
 	id := r.URL.Query().Get("id")
 	if !safeChatID.MatchString(id) {
-		writeErr(w, 400, "不正な id")
+		writeErr(w, 400, "invalid id")
 		return
 	}
 	if taskScoped {
@@ -69,24 +71,24 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !s.engine.beginTaskOperation(id) {
-			writeErr(w, http.StatusConflict, "タスクを削除中のため、添付ファイルをアップロードできません")
+			writeErr(w, http.StatusConflict, "task is being deleted; cannot upload attachments")
 			return
 		}
 		defer s.engine.decInflight(id)
 	}
 	dir := filepath.Join(s.m.dir, sub, id, "uploads")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		writeErr(w, 500, "ディレクトリの作成に失敗しました: "+err.Error())
+		writeErr(w, 500, "failed to create directory: "+err.Error())
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxChatUpload)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		writeErr(w, 400, "アップロードの解析に失敗したか、サイズの上限を超えています: "+err.Error())
+		writeErr(w, 400, "failed to parse upload or size limit exceeded: "+err.Error())
 		return
 	}
 	files := r.MultipartForm.File["file"]
 	if len(files) == 0 {
-		writeErr(w, 400, "アップロードするファイルがありません（フォームのフィールド file）")
+		writeErr(w, 400, "missing upload file (form field file)")
 		return
 	}
 	out := make([]chatAttachment, 0, len(files))
@@ -97,7 +99,7 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		dest := uniqueUploadPath(dir, name)
 		if err := saveUpload(hdr, dest); err != nil {
-			writeErr(w, 500, "保存に失敗しました: "+err.Error())
+			writeErr(w, 500, "save failed: "+err.Error())
 			return
 		}
 		base := filepath.Base(dest)
@@ -133,9 +135,9 @@ func composeAgentMessage(msg string, atts []chatAttachment, baseDir string) stri
 	}
 	var b strings.Builder
 	b.WriteString(msg)
-	b.WriteString("\n\n【ユーザーがアップロードした添付ファイル】（絶対パス。必要なら Read/Bash で確認してください）：")
+	b.WriteString("\n\n[User-uploaded attachments] (absolute paths; view with Read/Bash when needed):")
 	for _, a := range atts {
-		fmt.Fprintf(&b, "\n- %s（%s）", filepath.Join(baseDir, a.Path), humanBytes(a.Size))
+		fmt.Fprintf(&b, "\n- %s (%s)", filepath.Join(baseDir, a.Path), humanBytes(a.Size))
 	}
 	return b.String()
 }

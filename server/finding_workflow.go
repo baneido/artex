@@ -54,7 +54,7 @@ func (s *Server) seedFindingWorkflowTools() {
 		props := objectProperty(schema, "properties")
 		if key == "report_finding" {
 			if _, exists := props["evidence_hint_id"]; !exists {
-				props["evidence_hint_id"] = map[string]any{"type": "integer", "description": "任意：このタスクで、この脆弱性に対応する hint ID。そのヒントに保存された traffic_refs もあわせて紐付けます。ヒントがない場合は省略します"}
+				props["evidence_hint_id"] = map[string]any{"type": "integer", "description": "Optional: the hint ID in this task that corresponds to this finding; the traffic_refs saved on that hint are read and bound together. Omit when there is no hint"}
 			}
 		} else {
 			if _, exists := props["traffic_refs"]; !exists {
@@ -69,7 +69,7 @@ func (s *Server) seedFindingWorkflowTools() {
 				items["type"] = "object"
 			}
 			itemProps := objectProperty(items, "properties")
-			for name, value := range map[string]any{"text": strParam("ヒントの内容"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "traffic_refs": agent.HintTrafficSchema()} {
+			for name, value := range map[string]any{"text": strParam("Hint text"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "traffic_refs": agent.HintTrafficSchema()} {
 				if _, exists := itemProps[name]; !exists {
 					itemProps[name] = value
 				}
@@ -116,38 +116,43 @@ func objectProperty(parent map[string]any, key string) map[string]any {
 }
 
 func (s *Server) agentFindingTrafficAccess(ctx context.Context, id int64, write bool) error {
+	if write {
+		if err := s.checkCaseReviewScope(ctx, "bind_finding_traffic", findingCaseRequest{}); err != nil {
+			return err
+		}
+	}
 	if id <= 0 {
-		return errors.New("finding_id には独立した脆弱性記録の ID を指定してください。探索ノードの ID ではありません")
+		return errors.New("finding_id must be a standalone finding record ID, not an exploration node ID")
 	}
 	f, err := s.m.pg.GetFinding(id)
 	if err != nil {
 		return err
 	}
 	if f == nil {
-		return fmt.Errorf("%w：finding_id=%d。証拠ツールは独立した脆弱性記録の ID を使います。list_task_findings / get_task_node_detail の finding_id フィールドから読んでください。id / finding_node_id は渡さないでください", db.ErrFindingNotFound, id)
+		return fmt.Errorf("%w: finding_id=%d. Evidence tools use the standalone finding record ID; read it from the finding_id field of list_task_findings / get_task_node_detail; do not pass id / finding_node_id", db.ErrFindingNotFound, id)
 	}
 	if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 {
 		task := s.m.ResolveTask(strconv.FormatInt(ri.TaskID, 10))
 		if task == nil {
-			return errors.New("タスクが存在しません")
+			return errors.New("task not found")
 		}
 		_, inherited, allowed := findingProvenanceInTask(task, f.TaskID)
 		if !allowed {
-			return errors.New("現在のタスクでは、この脆弱性を読み取れません")
+			return errors.New("the current task cannot read this finding")
 		}
 		if write && inherited {
-			return errors.New("継承した脆弱性のトラフィック証拠は読み取り専用です。発生元のタスクで変更してください")
+			return errors.New("traffic evidence of an inherited finding is read-only; modify it in the source task")
 		}
 	}
 	return nil
 }
 
 func (s *Server) toolBindFindingTraffic() actool.CoreTool {
-	return wrTool("bind_finding_traffic", "登録済みの脆弱性に、確認済みの実際の HTTP トラフィックを追加で紐付けます。finding_id には独立した脆弱性記録 ID を使い、探索ノード ID は渡さないでください。同じバッチの参照は、すべて成功するかすべて失敗します。重複した参照は既存の説明を上書きしません。追加の紐付けにより、既存のレポートは更新待ちになります。パケットを補うために再探索したり、脆弱性を重複して作成したりしないでください。",
-		objSchema(map[string]any{"finding_id": strParam("独立した脆弱性記録の ID。list_task_findings / get_task_node_detail の finding_id フィールドから読み取ります"), "traffic_refs": agent.HintTrafficSchema()}, "finding_id", "traffic_refs"),
+	return wrTool("bind_finding_traffic", "Bind verified real HTTP traffic to an already recorded finding. finding_id uses the standalone finding record ID; do not pass the exploration node ID. References in one batch all succeed or all fail, and duplicate references do not overwrite existing notes. Binding marks an existing report as pending update; do not re-probe the target or create duplicate findings just to add traffic.",
+		objSchema(map[string]any{"finding_id": strParam("Standalone finding record ID, read from the finding_id field of list_task_findings / get_task_node_detail"), "traffic_refs": agent.HintTrafficSchema()}, "finding_id", "traffic_refs"),
 		func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
-			if !s.m.pg.GetBool(settingAgentTrafficBinding, false) {
-				return actool.Errorf("Agent によるトラフィックの自動関連付けはオフです。システム設定でオンにするか、画面から手動で関連付けてください。"), nil
+			if !s.m.pg.GetBool(settingAgentTrafficBinding, defaultAgentTrafficBinding) {
+				return actool.Errorf("Automatic agent traffic binding is disabled; enable it in system settings, or bind manually from the page."), nil
 			}
 			var args struct {
 				FindingID json.RawMessage `json:"finding_id"`
@@ -161,7 +166,7 @@ func (s *Server) toolBindFindingTraffic() actool.CoreTool {
 				return actool.Errorf(err.Error()), nil
 			}
 			if len(args.Refs) == 0 {
-				return actool.Errorf("追加の関連付けには、確認済みの traffic_refs が 1 件以上必要です。トラフィックが無い場合、このツールは呼ばないでください"), nil
+				return actool.Errorf("Binding requires at least one verified traffic_refs entry; do not call this tool when there is no traffic"), nil
 			}
 			list, err := s.evidenceStore().Bind(ctx, id, args.Refs)
 			if err != nil {

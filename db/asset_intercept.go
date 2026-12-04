@@ -13,8 +13,8 @@ type AssetInterceptRule struct {
 	Pattern   string    `json:"pattern"`
 	Note      string    `json:"note"`
 	Builtin   bool      `json:"builtin"`
-	// Action はタスク単位のルールだけに使う。'block' はインターセプト、'allow' は許可（ホワイトリスト）。
-	// 全体ルール（asset_intercept_rules）はこの列を持たない。常に空で、インターセプトとして扱う。
+	// Action is only used for task-level rules: 'block' = intercept, 'allow' = allow (whitelist).
+	// Global rules (asset_intercept_rules) do not have this column; it is always empty and treated as block.
 	Action    string    `json:"action,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`

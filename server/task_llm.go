@@ -27,6 +27,7 @@ type taskAgentBundle struct {
 	pl             *agent.Planner
 	wk             *agent.Worker
 	main           *agent.MainAgent
+	pinnedWorkers  map[int64]*agent.Worker
 }
 
 type llmAuditProfile struct {
@@ -48,9 +49,10 @@ type llmActivityMetadata struct {
 }
 
 type taskLLMRuntime struct {
-	s        *Server
-	taskID   string
-	agentKey string
+	s            *Server
+	taskID       string
+	agentKey     string
+	pinProfileID *int64
 }
 
 type taskLLMError struct {
@@ -90,8 +92,9 @@ type taskLLMSelection struct {
 	profileID int64
 	revision  int64
 	provider  llm.Provider
-	// retry は、今回選んだ設定から解いた再試行パラメータである（profile の上書き、全体方針、組み込みデフォルトの順）。
-	// 同じ provider の安全な窓の再試行はこれに従う。profile が替わると再試行の間隔も替わる。
+	// retry holds the retry parameters resolved for the profile selected this time (profile
+	// override → global policy → built-in default). Same-provider safety-window retries follow it,
+	// so switching profiles also switches the retry cadence.
 	retry agent.RetryConfig
 }
 
@@ -101,13 +104,27 @@ type taskLLMStreamHooks struct {
 	transition func(taskLLMSelection, db.TaskLLMTransition, error)
 }
 
-// current resolves the provider this role runs on, by precedence:
-// Agent の関連付け、タスクの LLM 設定チェーン、全体または環境の設定、の順。
-// 関連付けはタスクのチェーンより優先する。ある役割にモデルを明示したら、そのモデルで動き続ける。関連付けが無い、または
-// 構築に失敗したときだけタスクのチェーンへ下げる。タスクのチェーンが空なら全体の設定へ下げる。
-// 返す profile id が 0 でないのはタスクのチェーンを通ったときだけである。streamTaskLLM はこれで、枠のエラーが
-// タスクのフェイルオーバー状態を進めるかを判断する（関連付けと全体の経路はタスクのチェーン状態を変えない。これまでの意味のまま）。
+// current resolves the provider this role runs on. Pinned workers use only their
+// assigned profile; legacy task agents use, by precedence:
+// Agent binding → task LLM profile chain → global/environment config.
+// A binding takes precedence over the task chain: a role that was explicitly given a model keeps
+// running on that model; only when the binding is missing or fails to build does it fall back to
+// the task chain, and when the task chain is empty it falls back to the global config.
+// The returned profile id is non-zero only on the task-chain path -- streamTaskLLM uses it to
+// decide whether a quota error should advance the task's failover state (the binding/global
+// paths do not change the task-chain state, keeping the existing semantics).
 func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
+	if r.pinProfileID != nil {
+		// Pinned worker runtimes are exclusive: resolve their profile before
+		// touching bindings or the task failover state. A missing or invalid
+		// profile is an error, never an invitation to use another model.
+		prov, cfg, ok := r.s.providerForProfile(*r.pinProfileID)
+		if !ok {
+			return taskLLMSelection{}, fmt.Errorf("LLM profile #%d is missing or invalid", *r.pinProfileID)
+		}
+		t, _ := r.s.m.Task(r.taskID)
+		return taskLLMSelection{task: t, provider: prov, retry: cfg.Retry}, nil
+	}
 	taskNum, err := parseTaskID(r.taskID)
 	if err != nil {
 		return taskLLMSelection{}, err
@@ -152,6 +169,10 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 // the caller. If failover switches profiles, the change takes effect on the next
 // agent run (a fresh Session is built per run in captureRun).
 func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
+	if r.pinProfileID != nil {
+		_, cfg, ok := r.s.providerForProfile(*r.pinProfileID)
+		return cfg, ok
+	}
 	taskNum, err := parseTaskID(r.taskID)
 	if err != nil {
 		return agent.Config{}, false
@@ -184,7 +205,7 @@ func (r *taskLLMRuntime) nonStreaming() bool {
 // maxTokens returns the currently-active source's per-reply output cap.
 // Unresolvable → 0, i.e. send no cap, matching the pre-setting behaviour.
 func (r *taskLLMRuntime) maxTokens() int {
-	cfg, _ := r.activeCfg() // 設定を解けていないときはゼロ値の 0
+	cfg, _ := r.activeCfg() // zero value 0 when no config was resolved
 	return cfg.MaxTokens
 }
 
@@ -246,18 +267,18 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 			usage   llm.Usage
 			callErr error
 		)
-		// 同じ provider の安全な窓の再試行。非ストリームの呼び出しは全体が成功するか、全体が失敗するかで、
-		// 途中まで出力を渡した問題は無い。だから一時的な失敗は、そのまま再試行できる。
+		// Same-provider safety-window retry: a non-streaming call either succeeds or fails as a
+		// whole, with no partially delivered output, so any transient failure can be retried verbatim.
 		retries, backoffOf := sameProviderRetryPolicy(selection.retry)
 		for attempt := 0; ; attempt++ {
 			msg, sr, usage, callErr = selection.provider.Complete(ctx, req)
 			if callErr != nil && ctx.Err() == nil &&
 				attempt < retries && isRetryableStreamError(callErr) {
 				backoff := backoffOf(attempt)
-				log.Printf("[task-llm] task %s の非ストリーム呼び出しに失敗しました。%v 後に同じ provider で再試行します (%d/%d): %v",
+				log.Printf("[task-llm] task %s non-streaming call failed, retrying on the same provider in %v (%d/%d): %v",
 					taskID, backoff, attempt+1, retries, callErr)
 				if sleepCtx(ctx, backoff) {
-					break // バックオフ中に ctx がキャンセルされたら、再試行を止める
+					break // ctx cancelled during backoff → stop retrying
 				}
 				continue
 			}
@@ -266,7 +287,7 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 		if callErr == nil {
 			return msg, sr, usage, nil
 		}
-		// profileID=0 は明示のチェーンが空になっている。枠のエラーでなければ、そのまま返す。どちらもタスクのフェイルオーバー状態は変えない。
+		// profileID=0: the explicit chain was cleared; non-quota error: pass through. Neither changes the task failover state.
 		if selection.profileID == 0 || !isQuotaExhaustedError(callErr) {
 			return llm.Message{}, "", llm.Usage{}, callErr
 		}
@@ -280,7 +301,7 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 		if !transition.Stale && transition.NextProfileID == nil {
 			return llm.Message{}, "", llm.Usage{}, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, cause: callErr}
 		}
-		// 呼び出し元へ出力を渡していないので、次の profile で同じ論理リクエストをやり直しても安全である。
+		// No output was delivered to the caller, so replaying the same logical request on the next profile is safe.
 	}
 }
 
@@ -296,9 +317,10 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 			var pending []llm.StreamEvent
 			var streamErr error
 			retries, backoffOf := sameProviderRetryPolicy(selection.retry)
-			// 同じ provider の安全な窓の再試行。committed の前（呼び出し元へ出力をまだ渡していない）の
-			// 一時的な失敗は、そのままやり直せる。モデルの出力やツール実行は重複しない。committed のあと、
-			// ctx のキャンセル、確定的なエラー、枠のエラーは抜けて、下のそのまま返す処理かフェイルオーバーへ渡す。
+			// Same-provider safety-window retry: a transient failure before committed (no output
+			// delivered to the caller yet) can be replayed verbatim without duplicating model output
+			// or tool execution. After committed, on ctx cancellation, or on a deterministic/quota
+			// error, break out and leave it to the existing pass-through/failover logic below.
 			for attempt := 0; ; attempt++ {
 				committed = false
 				pending = nil
@@ -328,10 +350,10 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 				if streamErr != nil && !committed && ctx.Err() == nil &&
 					attempt < retries && isRetryableStreamError(streamErr) {
 					backoff := backoffOf(attempt)
-					log.Printf("[task-llm] task %s の確定前ストリームに失敗しました。%v 後に同じ provider で再試行します (%d/%d): %v",
+					log.Printf("[task-llm] task %s stream failed before commit, retrying on the same provider in %v (%d/%d): %v",
 						taskID, backoff, attempt+1, retries, streamErr)
 					if sleepCtx(ctx, backoff) {
-						break // バックオフ中に ctx がキャンセルされたら、再試行を止める
+						break // ctx cancelled during backoff → stop retrying
 					}
 					continue
 				}
@@ -394,23 +416,28 @@ func streamEventCommitsOutput(event llm.StreamEvent) bool {
 	}
 }
 
-// 確定前の安全な窓で、同じ provider に対するデフォルトの再試行回数。SDK の doStream が再試行するのは接続の
-// 段階だけである（200 を受け取る前）。ストリームが始まると、途中の切断、overloaded、ストリーム内の 429 などの一時障害は
-// 再試行ゼロで model_error になる。トークンを 1 つも呼び出し元へ渡していない（!committed）なら、
-// まったく同じリクエストのやり直しは、モデル出力やツールの副作用を重複させない。だから同じ provider のバックオフ再試行を 1 段足し、
-// この揺れを、インテント全体の再実行より前で止める。LLM 設定の再試行か、全体の再試行方針で上書きできる。
+// DEFAULT number of retries against the same provider inside the pre-commit safety window. The
+// SDK's doStream only retries the connect phase (before the 200 arrives); once the stream has
+// started, transient faults such as a mid-stream disconnect / overloaded / in-stream 429 bubble
+// straight up as model_error with zero retries. As long as not a single token has been handed to
+// the caller (!committed), replaying the exact same request cannot duplicate model output or tool
+// side effects, so a layer of same-provider backoff retries is added here to absorb this jitter
+// before the whole intent has to be re-run. Can be overridden by an LLM profile's retry override /
+// the global retry policy.
 const sameProviderStreamRetries = 2
 
-// sameProviderRetryBackoff は attempt 回目の再試行の前のデフォルトのバックオフである（0.5 秒、1 秒、と続き、上限 4 秒）。
-// SDK の指数と同じ形だが、上限は小さい。worker の終了処理やキャンセルの応答を遅らせないためである。
-// 変数にしてあり、テストでバックオフをゼロにできる。
+// sameProviderRetryBackoff is the DEFAULT backoff before the attempt-th retry (0.5s, 1s, ...,
+// capped at 4s); same style as the SDK's exponential ladder but with a smaller cap, so it does
+// not hold up the worker's wrap-up/cancel response.
+// Exposed as a variable so tests can zero the backoff.
 var sameProviderRetryBackoff = func(attempt int) time.Duration {
 	return min(500*time.Millisecond*(1<<attempt), 4*time.Second)
 }
 
-// sameProviderRetryPolicy は、この呼び出しが同じ provider の再試行にどのパラメータを使うかを解く。設定に回数があれば
-// その回数を使う（負は、この層の再試行をオフ）。間隔があれば指数バックオフを固定間隔に替える。どちらも無ければ
-// 設定できるようにする前と、バイト単位で同じである。
+// sameProviderRetryPolicy resolves which same-provider retry parameters this call uses: a count
+// set in the config is used as is (negative = this retry layer is off), an interval set in the
+// config replaces the exponential backoff with a fixed interval, and with neither set it is
+// byte-for-byte identical to before retries became configurable.
 func sameProviderRetryPolicy(r agent.RetryConfig) (retries int, backoff func(int) time.Duration) {
 	retries, backoff = sameProviderStreamRetries, sameProviderRetryBackoff
 	if r.StreamAttempts != 0 {
@@ -423,11 +450,12 @@ func sameProviderRetryPolicy(r agent.RetryConfig) (retries int, backoff func(int
 	return retries, backoff
 }
 
-// isRetryableStreamError は、「確定前のストリーム失敗」を同じ provider でやり直す価値があるかを判断する。
-// 一時的な転送の切断、提供者の過負荷、制限は自分で戻るので、再試行してよい。次の 3 つは再試行しない。
-//   - 枠を使い切った。profile のフェイルオーバーに渡し、ここで再試行を空費しない
-//   - コンテキストが長すぎる。同じリクエストのやり直しは無意味で、harness の reactive な圧縮に任せる
-//   - 4xx の確定的な拒否（400/401/403/404/422）。どの provider でも同じように失敗する
+// isRetryableStreamError decides whether a "pre-commit stream failure" is worth replaying on the
+// same provider. A transient transport interruption / provider overload / rate limit recovers on
+// its own and is safe to retry; the following three classes are not retried:
+//   - quota exhausted: leave it to profile failover, do not burn retries here for nothing
+//   - context too long: replaying the same request will not help; the harness's reactive compaction is the fallback
+//   - deterministic 4xx rejection (400/401/403/404/422): it would fail the same way on any provider
 func isRetryableStreamError(err error) bool {
 	if err == nil {
 		return false
@@ -446,14 +474,20 @@ func isRetryableStreamError(err error) bool {
 			return false
 		}
 	}
-	// 残り（転送の reset、EOF、timeout、408、429、5xx、ストリーム内の error イベント。たとえば anthropic の
-	// overloaded_error）は一時的なものとみなし、再試行を許す。
+	// Everything else (transport reset/EOF/timeout, 408/429/5xx, in-stream error events such as
+	// anthropic overloaded_error, etc.) is treated as transient and may be retried.
 	return true
 }
 
 // CompactionWindow mirrors current()'s precedence so the context window always
 // matches the provider the role will actually stream on.
 func (r *taskLLMRuntime) CompactionWindow() int {
+	if r.pinProfileID != nil {
+		if _, cfg, ok := r.s.providerForProfile(*r.pinProfileID); ok {
+			return cfg.CompactionWindow()
+		}
+		return (agent.Config{}).CompactionWindow()
+	}
 	if _, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
 		return cfg.CompactionWindow()
 	}
@@ -564,43 +598,90 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
 	wk.SetFindingRecorder(s.evidenceStore())
 	wk.SetCompactionWindowResolver(workerRuntime.CompactionWindow)
-	wk.SetNonStreaming(workerRuntime.nonStreaming) // タスクで今有効な profile のストリームスイッチ（毎ラウンド読む）
-	wk.SetMaxTokens(workerRuntime.maxTokens)       // 同上。出力上限も、今有効な profile に従う
-	wk.SetNoaEnabled(s.m.NoaCompactionEnabled)     // 実験機能。noa のコンテキスト圧縮（プラットフォームのスイッチ。run ごとに読む）
+	wk.SetNonStreaming(workerRuntime.nonStreaming) // follows the streaming switch of the task's currently active profile (read every round)
+	wk.SetMaxTokens(workerRuntime.maxTokens)       // likewise, the output cap also follows the currently active profile
+	wk.SetNoaEnabled(s.m.NoaCompactionEnabled)     // experimental: noa context compaction (platform-level switch, read every run)
 	wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
 	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
+	wk.SetProxyProvider(s.m.ProxyAddr)
 	wk.SetWebSearch(s.webSearchFor("worker"))
-	wk.SetConstraintInject(s.constraintInjectWorker) // 操作制約を worker へ入れる（設定できる。デフォルトはオン）
+	wk.SetConstraintInject(s.constraintInjectWorker) // inject operation constraints into the worker (configurable, default on)
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
 	pl.SetFindingRecorder(s.evidenceStore())
 	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
 	pl.SetNonStreaming(plannerRuntime.nonStreaming)
 	pl.SetMaxTokens(plannerRuntime.maxTokens)
-	pl.SetNoaEnabled(s.m.NoaCompactionEnabled) // 実験機能。noa のコンテキスト圧縮（プラットフォームのスイッチ。run ごとに読む）
+	pl.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (platform-level switch, read every run)
 	pl.SetKillWork(s.engine.KillWork)
 	pl.SetSteerWork(s.engine.SteerWork)
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
+	pl.SetProxyProvider(s.m.ProxyAddr)
 	pl.SetWebSearch(s.webSearchFor("planner"))
-	pl.SetConstraintInject(s.constraintInjectPlanner) // 操作制約を planner へ入れる（設定できる。デフォルトはオン）
-	// cold-digest §7。冷えたノードのバックグラウンド圧縮。エンジンが権威ある解決で実際に動かすのは、このタスク単位の planner
-	// （agentsForTask）なので、Compactor はここへ付ける。タスクの経路の planner provider（§4。agent と
-	// 同じモデル。タスクの LLM チェーンで解く）。圧縮は Complete で body を 1 回で作る。
+	pl.SetConstraintInject(s.constraintInjectPlanner) // inject operation constraints into the planner (configurable, default on)
+	// cold-digest §7: background compaction of cold nodes. This per-task planner (agentsForTask) is
+	// what the engine actually drives through the authoritative resolver, so the Compactor must be
+	// wired here. It uses the task-routed planner provider (§4: same model as the agent, resolved
+	// through the task LLM chain), and compaction generates the body in one shot with Complete.
 	pl.SetCompactor(agent.NewCompactor(plannerRuntime, "task-router"))
 	main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
 	main.SetFindingRecorder(s.evidenceStore())
 	main.SetCompactionWindowResolver(mainRuntime.CompactionWindow)
 	main.SetNonStreaming(mainRuntime.nonStreaming)
 	main.SetMaxTokens(mainRuntime.maxTokens)
-	main.SetNoaEnabled(s.m.NoaCompactionEnabled) // 実験機能。noa のコンテキスト圧縮（プラットフォームのスイッチ。run ごとに読む）
+	main.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (platform-level switch, read every run)
 	main.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
+	main.SetProxyProvider(s.m.ProxyAddr)
 	main.SetWebSearch(s.webSearchFor("mainagent"))
-	main.SetSteerWork(s.engine.SteerWork) // steer_work。人が実行中の work をその場で修正する
+	main.SetSteerWork(s.engine.SteerWork) // steer_work: a human steers a running work in real time
 	bundle := &taskAgentBundle{
 		runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
-		mainRuntime: mainRuntime, pl: pl, wk: wk, main: main,
+		mainRuntime: mainRuntime, pl: pl, wk: wk, main: main, pinnedWorkers: map[int64]*agent.Worker{},
 	}
 	s.taskAgents[t.ID] = bundle
 	return bundle
+}
+
+func (s *Server) workerForTaskSlot(t *Task, slot WorkerSlot) (*agent.Worker, error) {
+	if slot.ProfileID <= 0 {
+		return nil, errors.New("worker slot is not pinned")
+	}
+	_, cfg, ok := s.providerForProfile(slot.ProfileID)
+	if !ok {
+		return nil, fmt.Errorf("LLM profile #%d is missing or invalid", slot.ProfileID)
+	}
+	s.taskAgentMu.Lock()
+	bundle := s.taskAgents[t.ID]
+	s.taskAgentMu.Unlock()
+	if bundle == nil {
+		bundle = s.agentsForTask(t)
+	}
+	s.taskAgentMu.Lock()
+	defer s.taskAgentMu.Unlock()
+	if current := s.taskAgents[t.ID]; current != nil {
+		bundle = current
+	}
+	if bundle.pinnedWorkers == nil {
+		bundle.pinnedWorkers = make(map[int64]*agent.Worker)
+	}
+	if worker := bundle.pinnedWorkers[slot.ProfileID]; worker != nil {
+		return worker, nil
+	}
+	id := slot.ProfileID
+	runtime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "worker", pinProfileID: &id}
+	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
+	worker := agent.NewWorker(runtime, cfg.Model, s.m.dir, tx, runtime.CompactionWindow(), s.agentMaxTurns("worker"))
+	worker.SetFindingRecorder(s.evidenceStore())
+	worker.SetCompactionWindowResolver(runtime.CompactionWindow)
+	worker.SetNonStreaming(runtime.nonStreaming)
+	worker.SetMaxTokens(runtime.maxTokens)
+	worker.SetNoaEnabled(s.m.NoaCompactionEnabled)
+	worker.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
+	worker.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
+	worker.SetProxyProvider(s.m.ProxyAddr)
+	worker.SetWebSearch(s.webSearchFor("worker"))
+	worker.SetConstraintInject(s.constraintInjectWorker)
+	bundle.pinnedWorkers[id] = worker
+	return worker, nil
 }
 
 func (s *Server) syncTaskLLMState(pt *db.Task) {
@@ -626,13 +707,13 @@ func (s *Server) emitTaskLLMTransition(t *Task, transition db.TaskLLMTransition,
 	}
 	mode := "automatic"
 	kind := "llm_switch"
-	summary := fmt.Sprintf("%s はクォータ不足です", llmAuditProfileLabel(previous))
+	summary := fmt.Sprintf("%s has insufficient quota", llmAuditProfileLabel(previous))
 	if transition.NextProfileID != nil {
-		summary += fmt.Sprintf("。以降の呼び出しは %s に切り替えます", llmAuditProfileLabel(next))
+		summary += fmt.Sprintf("; subsequent calls switch to %s", llmAuditProfileLabel(next))
 	} else {
 		mode = "exhausted"
 		kind = "llm_failover"
-		summary += "。設定チェーンを使い切りました"
+		summary += "; the profile chain is exhausted"
 	}
 	metadata, _ := json.Marshal(llmActivityMetadata{LLMTransition: llmTransitionAudit{
 		Mode: mode, Reason: cause.Error(), Previous: previous, Next: next,
@@ -647,18 +728,18 @@ func (s *Server) llmAuditProfile(id int64) *llmAuditProfile {
 	}
 	p, err := s.m.pg.ProfileByID(id)
 	if err != nil || p == nil {
-		return &llmAuditProfile{ID: id, Name: fmt.Sprintf("設定 #%d", id)}
+		return &llmAuditProfile{ID: id, Name: fmt.Sprintf("Profile #%d", id)}
 	}
 	return &llmAuditProfile{ID: p.ID, Name: p.Name, Format: p.Format, Model: p.Model}
 }
 
 func llmAuditProfileLabel(profile *llmAuditProfile) string {
 	if profile == nil {
-		return "デフォルト設定"
+		return "default profile"
 	}
 	name := profile.Name
 	if name == "" {
-		name = fmt.Sprintf("設定 #%d", profile.ID)
+		name = fmt.Sprintf("Profile #%d", profile.ID)
 	}
 	detail := []string{}
 	if profile.Format != "" {
@@ -670,7 +751,7 @@ func llmAuditProfileLabel(profile *llmAuditProfile) string {
 	if len(detail) == 0 {
 		return name
 	}
-	return fmt.Sprintf("%s（%s）", name, strings.Join(detail, " / "))
+	return fmt.Sprintf("%s (%s)", name, strings.Join(detail, " / "))
 }
 
 func sameOptionalID(a, b *int64) bool {
@@ -689,9 +770,9 @@ func (s *Server) emitManualTaskLLMSwitch(t *Task, previousID, nextID *int64) db.
 	if nextID != nil {
 		next = s.llmAuditProfile(*nextID)
 	}
-	summary := fmt.Sprintf("ユーザーがタスクの LLM を %s から %s に手動で切り替えました", llmAuditProfileLabel(previous), llmAuditProfileLabel(next))
+	summary := fmt.Sprintf("The user manually switched the task LLM from %s to %s", llmAuditProfileLabel(previous), llmAuditProfileLabel(next))
 	metadata, _ := json.Marshal(llmActivityMetadata{LLMTransition: llmTransitionAudit{
-		Mode: "manual", Reason: "ユーザーがタスクの LLM を手動で切り替えました", Previous: previous, Next: next,
+		Mode: "manual", Reason: "The user manually switched the task LLM", Previous: previous, Next: next,
 	}})
 	return s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "llm_switch", Summary: summary, Detail: summary, Metadata: metadata})
 }

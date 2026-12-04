@@ -41,7 +41,7 @@ func TestUpgradeFromOldInstall(t *testing.T) {
 	if _, err := old.Exec(ftsSchema); err != nil {
 		t.Fatal(err)
 	}
-	// 過去のトラフィック 3 件。そのうち 1 件は legacy path<>'' の行
+	// Three legacy exchanges, including one row with a legacy path<>''
 	for i, row := range [][]any{
 		{"1700000000-0001", "old.example.com", ""},
 		{"1700000000-0002", "old.example.com", ""},
@@ -52,10 +52,10 @@ VALUES(?,?,?,'GET','/x','http://x/x',200,'text/html',0,9,?)`, row[0], 1700000000
 			t.Fatal(err)
 		}
 		if _, err := old.Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,resp_head,resp_body)
-VALUES(?,'GET /x','','HTTP 200','古いデータの本文')`, row[0]); err != nil {
+VALUES(?,'GET /x','','HTTP 200','legacy data body')`, row[0]); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := old.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, i+1, "古いデータの本文 secret-token"); err != nil {
+		if _, err := old.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, i+1, "legacy data body secret-token"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -67,66 +67,66 @@ VALUES(?,'GET /x','','HTTP 200','古いデータの本文')`, row[0]); err != ni
 		t.Fatal(err)
 	}
 
-	// 新しいバージョンが引き継ぐ
+	// ---- the new version takes over
 	tr, err := Open(dir, "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("新しいバージョンが旧データベースを開けません: %v", err)
+		t.Fatalf("the new version cannot open the legacy database: %v", err)
 	}
 	defer tr.Close()
 
-	// 1. 同じファイルである。静かに新しい空のデータベースを開いてはいけない
+	// 1. It must be the same file, not a new empty database opened silently
 	if st2, err := os.Stat(path); err != nil || st2.Size() == 0 {
-		t.Fatalf("元のインデックスファイルが異常です: size=%v err=%v", st2, err)
+		t.Fatalf("original index file is abnormal: size=%v err=%v", st2, err)
 	}
 	if entries, _ := os.ReadDir(filepath.Join(dir, "_index")); len(entries) > 3 {
 		for _, e := range entries {
-			t.Logf("_index の下: %s", e.Name())
+			t.Logf("under _index: %s", e.Name())
 		}
-		t.Fatal("_index の下に想定外のファイルがあります。DSN が別のデータベースを指している可能性があります")
+		t.Fatal("unexpected files appeared under _index; the DSN may point at a different database")
 	}
-	t.Logf("旧データベースは %d バイトです。新しいバージョンが引き継いだあとも同じファイルです", stat.Size())
+	t.Logf("legacy database is %d bytes; still the same file after the new version takes over", stat.Size())
 
-	// 2. 過去のデータはすべて見える
+	// 2. All legacy data is visible
 	n, err := tr.Count()
 	if err != nil || n != 3 {
-		t.Fatalf("Count=(%d,%v)。(3,nil) である必要があります。過去のトラフィックが失われています", n, err)
+		t.Fatalf("Count=(%d,%v), want (3,nil) -- legacy traffic was lost", n, err)
 	}
-	// 3. 過去の全文インデックスは、まだ検索できる
+	// 3. The legacy full-text index is still searchable
 	if tr.fts {
 		rows, err := tr.query("old.example.com", "", "secret-token", 0, 10)
 		if err != nil {
-			t.Fatalf("過去の全文検索に失敗しました: %v", err)
+			t.Fatalf("legacy full-text search failed: %v", err)
 		}
 		if len(rows) != 2 {
-			t.Fatalf("過去の全文検索は %d 件ヒットしました。2 件である必要があります", len(rows))
+			t.Fatalf("legacy full-text search hit %d rows, want 2", len(rows))
 		}
 	}
-	// 4. 過去の本文は、まだ読める
+	// 4. Legacy bodies are still readable
 	if _, resp, err := tr.Get("1700000000-0001"); err != nil {
-		t.Fatalf("過去の本文を読めません: %v", err)
+		t.Fatalf("failed to read a legacy body: %v", err)
 	} else if resp == "" {
-		t.Fatal("過去のレスポンスが空です")
+		t.Fatal("legacy response is empty")
 	}
-	// 5. 旧データベースを、増分回収が有効だと誤って判定しない
+	// 5. The legacy database is not misjudged as having incremental reclamation enabled
 	if tr.incrementalVacuum {
-		t.Fatal("旧データベースを、増分回収が有効だと誤って判定しています")
+		t.Fatal("the legacy database was misjudged as having incremental reclamation enabled")
 	}
-	// 6. 削除は引き続き動き、回収の流れは旧データベース上で収束する
+	// 6. Deletion still works, and reclamation converges on the legacy database
 	deleted, err := tr.DeleteHostsExact([]string{"old.example.com"})
 	if err != nil || deleted != 2 {
-		t.Fatalf("DeleteHostsExact=(%d,%v)。(2,nil) である必要があります", deleted, err)
+		t.Fatalf("DeleteHostsExact=(%d,%v), want (2,nil)", deleted, err)
 	}
 	tr.reaping.Wait()
 	if n, err := tr.Count(); err != nil || n != 1 {
-		t.Fatalf("削除後の Count=(%d,%v)。(1,nil) である必要があります", n, err)
+		t.Fatalf("Count after deletion=(%d,%v), want (1,nil)", n, err)
 	}
-	// 7. legacy path<>'' の行は巻き込まれていない
+	// 7. The row with a legacy path<>'' was not affected
 	var legacyPath string
 	if err := tr.DB().QueryRow(`SELECT path FROM exchanges`).Scan(&legacyPath); err != nil {
 		t.Fatal(err)
 	}
 	if legacyPath == "" {
-		t.Fatal("legacy 行の path が空になっています")
+		t.Fatal("the legacy row's path was cleared")
 	}
 }
 
@@ -141,24 +141,24 @@ func TestDowngradeToOldBinary(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !tr.incrementalVacuum {
-		t.Fatal("新しいデータベースは増分回収を有効にする必要があります")
+		t.Fatal("a new database should have incremental reclamation enabled")
 	}
 	bulkRecord(tr, "keep.example.com", 5, 100*1024)
 	if err := tr.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	old := openLegacyIndex(t, dir) // 旧バージョンのバイナリが引き継ぐ
+	old := openLegacyIndex(t, dir) // the old-version binary takes over
 	defer old.Close()
 	var n int
 	if err := old.QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&n); err != nil || n != 5 {
-		t.Fatalf("旧バージョンの読み取りは (%d,%v) です。(5,nil) である必要があります", n, err)
+		t.Fatalf("the old version read (%d,%v), want (5,nil)", n, err)
 	}
 	if _, err := old.Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
 VALUES('x',1,'new.example.com','GET','/x','http://x/x',200,'',0,0,'')`); err != nil {
-		t.Fatalf("旧バージョンの書き込みに失敗しました: %v", err)
+		t.Fatalf("old-version write failed: %v", err)
 	}
 	if _, err := old.Exec(`DELETE FROM exchanges WHERE host='keep.example.com'`); err != nil {
-		t.Fatalf("旧バージョンの削除に失敗しました: %v", err)
+		t.Fatalf("old-version delete failed: %v", err)
 	}
 }

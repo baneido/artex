@@ -13,6 +13,6 @@ import "net/http"
 //	go build -tags embedui ./cmd/artex
 func (s *Server) webuiHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "フロントエンドがこのバイナリに埋め込まれていません（開発では next dev、リリースでは -tags embedui でビルドします）", http.StatusNotFound)
+		http.Error(w, "frontend is not embedded in this binary (use next dev for development; build with -tags embedui for release)", http.StatusNotFound)
 	})
 }

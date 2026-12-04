@@ -8,7 +8,7 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-// 空転ターン（思考だけで、本文もツールも無い）の判定と継続。steerHooks.Stop を参照。
+// Detection and continuation of empty turns (thinking only, no text and no tool calls); see steerHooks.Stop.
 
 func assistantThinking(text string) llm.Message {
 	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
@@ -18,7 +18,7 @@ func assistantThinking(text string) llm.Message {
 
 func TestIsThinkingOnlyTurn(t *testing.T) {
 	toolUse := llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
-		{Type: llm.BlockThinking, Thinking: "まずポートをスキャンする"},
+		{Type: llm.BlockThinking, Thinking: "scan the ports first"},
 		{Type: llm.BlockToolUse, ID: "t1", Name: "run_nuclei"},
 	}}
 	cases := []struct {
@@ -26,24 +26,24 @@ func TestIsThinkingOnlyTurn(t *testing.T) {
 		msgs []llm.Message
 		want bool
 	}{
-		{"思考のみ", []llm.Message{llm.UserText("開始"), assistantThinking("考えてみる")}, true},
-		{"思考とツール", []llm.Message{llm.UserText("開始"), toolUse}, false},
-		{"思考と本文", []llm.Message{assistantThinking("考える"), {
+		{"thinking only", []llm.Message{llm.UserText("start"), assistantThinking("let me think")}, true},
+		{"thinking + tool", []llm.Message{llm.UserText("start"), toolUse}, false},
+		{"thinking + text", []llm.Message{assistantThinking("let me think"), {
 			Role:    llm.RoleAssistant,
-			Content: []llm.ContentBlock{{Type: llm.BlockThinking, Thinking: "x"}, llm.TextBlock("結論")},
+			Content: []llm.ContentBlock{{Type: llm.BlockThinking, Thinking: "x"}, llm.TextBlock("conclusion")},
 		}}, false},
-		{"本文が空白文字だけ", []llm.Message{{
+		{"text is whitespace only", []llm.Message{{
 			Role:    llm.RoleAssistant,
 			Content: []llm.ContentBlock{{Type: llm.BlockThinking, Thinking: "x"}, llm.TextBlock("  \n ")},
 		}}, true},
-		{"assistant のターンが完全に空", []llm.Message{{Role: llm.RoleAssistant}}, true},
-		// ツール結果は user ロールである。判定は直前の assistant まで戻る。近くのメッセージで誤判定しない。
-		{"最後がツール結果", []llm.Message{toolUse, {
+		{"completely empty assistant turn", []llm.Message{{Role: llm.RoleAssistant}}, true},
+		// A tool result has the user role; the check must walk back to the assistant message before it rather than misjudge the nearest message.
+		{"last message is a tool result", []llm.Message{toolUse, {
 			Role:    llm.RoleUser,
 			Content: []llm.ContentBlock{{Type: llm.BlockToolResult, ToolUseID: "t1"}},
 		}}, false},
-		{"assistant のメッセージがない", []llm.Message{llm.UserText("開始")}, false},
-		{"履歴が空", nil, false},
+		{"no assistant message", []llm.Message{llm.UserText("start")}, false},
+		{"empty history", nil, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -54,7 +54,7 @@ func TestIsThinkingOnlyTurn(t *testing.T) {
 	}
 }
 
-// fakeHooks はプログラムできる inner の HookRunner で、steerHooks が inner の決定を尊重するかを確かめる。
+// fakeHooks is a programmable inner HookRunner used to verify that steerHooks respects the inner runner's decisions.
 type fakeHooks struct {
 	prevent  bool
 	blocking []string
@@ -70,77 +70,77 @@ func (f fakeHooks) Stop(context.Context, []llm.Message) (bool, []string, string)
 }
 
 func TestSteerHooksStopNudgesEmptyTurn(t *testing.T) {
-	empty := []llm.Message{assistantThinking("まずサブドメインを列挙すべきだ")}
+	empty := []llm.Message{assistantThinking("I should enumerate subdomains first")}
 
-	t.Run("空転ターンに継続の指示を注入する", func(t *testing.T) {
+	t.Run("empty turn injects a continuation instruction", func(t *testing.T) {
 		h := steerHooks{nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges, label: "worker-1 · #1"}
 		prevent, blocking, _ := h.Stop(context.Background(), empty)
 		if prevent {
-			t.Fatal("空転ターンで強制停止してはいけません")
+			t.Fatal("an empty turn must not hard-stop")
 		}
 		if len(blocking) != 1 || blocking[0] != emptyTurnNudge {
 			t.Fatalf("blocking = %v, want [emptyTurnNudge]", blocking)
 		}
 	})
 
-	t.Run("本文かツールがあるときは介入しない", func(t *testing.T) {
+	t.Run("no intervention when there is text or a tool call", func(t *testing.T) {
 		h := steerHooks{nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges}
 		normal := []llm.Message{{
 			Role:    llm.RoleAssistant,
-			Content: []llm.ContentBlock{llm.TextBlock("スキャンは終わり、開いているポートは見つからなかった")},
+			Content: []llm.ContentBlock{llm.TextBlock("Scan finished, no open ports found")},
 		}}
 		if _, blocking, _ := h.Stop(context.Background(), normal); blocking != nil {
-			t.Fatalf("正常な終了を空転と誤判定しました: %v", blocking)
+			t.Fatalf("a normal finish was misjudged as an empty turn: %v", blocking)
 		}
 		if n := h.nudges.Load(); n != 0 {
-			t.Fatalf("介入していないのにカウントしました。got %d", n)
+			t.Fatalf("must not count when not intervening, got %d", n)
 		}
 	})
 
-	t.Run("上限に達したあとは終了を許可する", func(t *testing.T) {
-		const limit = 5 // ユーザーが「空応答の再試行回数」を 5 に設定した
+	t.Run("lets the run finish once the limit is reached", func(t *testing.T) {
+		const limit = 5 // the user set the "empty response retry count" to 5
 		h := steerHooks{nudges: &atomic.Int64{}, limit: limit}
 		for i := 1; i <= limit; i++ {
 			if _, blocking, _ := h.Stop(context.Background(), empty); len(blocking) != 1 {
-				t.Fatalf("%d 回目はまだ枠内であるべきです。blocking = %v", i, blocking)
+				t.Fatalf("attempt %d should still be within the quota, blocking = %v", i, blocking)
 			}
 		}
 		if _, blocking, _ := h.Stop(context.Background(), empty); blocking != nil {
-			t.Fatalf("上限を超えても注入しています: %v", blocking)
+			t.Fatalf("still injecting beyond the limit: %v", blocking)
 		}
 	})
 
-	// 「空応答の再試行回数」を -1 にするとこの層はオフになり、emptyTurnNudgeLimit は 0 になる。
-	t.Run("設定がオフのときは介入しない", func(t *testing.T) {
+	// "Empty response retry count" set to -1 = this layer is off; emptyTurnNudgeLimit resolves to 0.
+	t.Run("no intervention when disabled by config", func(t *testing.T) {
 		h := steerHooks{nudges: &atomic.Int64{}, limit: 0}
 		if _, blocking, _ := h.Stop(context.Background(), empty); blocking != nil {
-			t.Fatalf("オフなのに注入しています: %v", blocking)
+			t.Fatalf("still injecting although disabled: %v", blocking)
 		}
 	})
 
-	t.Run("inner が強制停止するときは重ねない", func(t *testing.T) {
-		h := steerHooks{inner: fakeHooks{prevent: true, msg: "guard が終了を拒否"}, nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges}
+	t.Run("does not stack when inner decides to hard-stop", func(t *testing.T) {
+		h := steerHooks{inner: fakeHooks{prevent: true, msg: "guard refuses to finish"}, nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges}
 		prevent, blocking, msg := h.Stop(context.Background(), empty)
-		if !prevent || msg != "guard が終了を拒否" || blocking != nil {
-			t.Fatalf("inner の強制停止が書き換わりました: prevent=%v blocking=%v msg=%q", prevent, blocking, msg)
+		if !prevent || msg != "guard refuses to finish" || blocking != nil {
+			t.Fatalf("inner hard-stop was rewritten: prevent=%v blocking=%v msg=%q", prevent, blocking, msg)
 		}
 		if n := h.nudges.Load(); n != 0 {
-			t.Fatalf("inner に譲るときは枠を消費してはいけません。got %d", n)
+			t.Fatalf("must not consume quota when yielding to inner, got %d", n)
 		}
 	})
 
-	t.Run("inner がすでに継続を求めているときは重ねない", func(t *testing.T) {
-		h := steerHooks{inner: fakeHooks{blocking: []string{"guard の継続理由"}}, nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges}
+	t.Run("does not stack when inner already wants to continue", func(t *testing.T) {
+		h := steerHooks{inner: fakeHooks{blocking: []string{"guard continuation reason"}}, nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges}
 		_, blocking, _ := h.Stop(context.Background(), empty)
-		if len(blocking) != 1 || blocking[0] != "guard の継続理由" {
-			t.Fatalf("inner の継続メッセージが書き換わりました: %v", blocking)
+		if len(blocking) != 1 || blocking[0] != "guard continuation reason" {
+			t.Fatalf("inner continuation message was rewritten: %v", blocking)
 		}
 	})
 
-	t.Run("カウンタが無いときの挙動は変わらない", func(t *testing.T) {
-		h := steerHooks{limit: defaultEmptyTurnNudges} // たとえば将来、別の呼び出し元が nudges を渡し忘れたとき
+	t.Run("behaviour unchanged when no counter is installed", func(t *testing.T) {
+		h := steerHooks{limit: defaultEmptyTurnNudges} // e.g. some future call site forgets to pass nudges
 		if _, blocking, _ := h.Stop(context.Background(), empty); blocking != nil {
-			t.Fatalf("カウンタが無いのに注入しました: %v", blocking)
+			t.Fatalf("must not inject without a counter: %v", blocking)
 		}
 	})
 }

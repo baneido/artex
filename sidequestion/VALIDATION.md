@@ -1,38 +1,38 @@
-# `/btw` の検証記録
+# `/btw` validation record
 
-日付は 2026-09-10 です。ブランチは `codex/btw-side-question` です。ベースラインは `8dae851b9b622f2ff2631f332fde9719d0b16fba` です。
+Date: 2026-09-10. Branch: `codex/btw-side-question`. Baseline: `8dae851b9b622f2ff2631f332fde9719d0b16fba`.
 
-独立した PostgreSQL のテスト用データベースとデータディレクトリを使いました。実モデルの資格情報は独立したテスト環境にだけ注入し、コードにもこの記録にも書いていません。製品の既定モデルも変えていません。Go 1.26.3、norma v0.3.6、Next.js 16.2.9 です。
+An independent PostgreSQL test database and data directory were used; real model credentials were injected only into the isolated test environment, were not written to code or this record, and the product default model was not changed. Go 1.26.3, norma v0.3.6, Next.js 16.2.9.
 
-実際のモデル対話、戻りオブジェクト、エンジニアリングのアサーション、Qwen の元の審査テキストは [validation-2026-09-10.json](validation-2026-09-10.json) にあります。API の資格情報はありません。
+The actual model conversations, response objects, engineering assertions, and the raw Qwen review text are stored in [validation-2026-09-10.json](validation-2026-09-10.json), which contains no API credentials.
 
-## エンジニアリングの確認
+## Engineering checks
 
-| 範囲 | 結果 | 証拠 |
+| Scope | Result | Evidence |
 | --- | --- | --- |
-| 構造化メッセージ、ツール引数のディープコピー | 通過 | `TestCheckpointDeepCopyAndBoundaries` |
-| 要約と圧縮のリクエストは上書きしない。完全な応答と終態は公開する。半分の応答は除く | 通過 | `TestCheckpointDeepCopyAndBoundaries`、`TestSnapshotExcludesPartialStreamAndSelectsPoolMember` |
-| 実際のモデルプールメンバーの識別 | 通過 | `TestSnapshotExcludesPartialStreamAndSelectsPoolMember` |
-| ツールのペア、20 組の再生、予算による切り詰め、上限超過エラー | 通過 | `TestBuildRequestCompactionToolPairingAndBudget` |
-| 主処理とサイド質問の並行、双方向のキャンセル隔離 | 通過 | ブロッキング Provider。`TestMainSideConcurrencyAndIndependentCancellation` |
-| ツールを実行しない。ストリームと非ストリーム。失敗時にすでに取得した用量 | 通過 | `TestServiceNoToolsAndUsageOnFailure` |
-| 実 norma の ChatAgent とローカル Read ツール。主 transcript とアクティビティの隔離 | 通過 | `TestSideActualChatCheckpointToolResultAndTranscriptIsolation`。ストリームと非ストリームの子ケース |
-| 永続化、ページング、冪等、再起動後も部分回答を残す | 通過 | `TestSideHistoryIdempotencyPagingAndRecovery` |
-| クリアと遅延書き込みの競合、親リソースの削除、バージョン比較 | 通過 | `TestSideClearLateWritersAndDeletedParent` |
-| MainAgent と Worker のアーカイブと復元。v1、v2、v3 | 通過 | `TestSideTaskArchiveVersions` |
-| 3 種類の親 API、認証、リソースの帰属、Worker の論理削除 | 通過 | `TestSideHTTPGlobalLimitTaskWorkerAndDeletion`、`TestSideCheckpointPersistsBeforeAdmissionAndRestart` |
-| 忙しい主セッションでもサイド質問できる。独立した SSE の再接続と切断、キャンセル、クリア | 通過 | `TestSideHTTPBusyIsolationClearAndReconnect` |
-| 親セッションごと 1、全体で 4 の同時実行 | 通過 | `TestSideHTTP…` が 2 つ |
-| 送信前にスナップショットを保存する。再起動後も質問を続けられる。古いセッションはスナップショットを偽造できない | 通過 | `TestSideCheckpointPersistsBeforeAdmissionAndRestart` |
-| キャッシュ中の設定が削除された、またはモデルが変わったあとは続行を拒否する | 通過 | `TestSideRejectsDeletedOrChangedCachedProfile` |
-| アーカイブ前にキャンセルし、最終回答と用量の保存を待つ | 通過 | `TestSideTaskDrainPersistsBeforeArchive` |
-| ストリームの消費側が早くキャンセルしたとき、用量は 1 回だけ記録し、サイド質問に帰属する | 通過 | `TestSideUsageRecordedOnceOnConsumerCancellation` |
-| 再起動で自動復元した Worker と deadline の実行コンテキストは、新しいスナップショットを出し続ける | 通過 | `TestSideRestoredWorkerRuntimePublishesNewCheckpoint` |
-| 関係するパッケージの race チェック | 通過 | 下のコマンド |
-| TypeScript と本番ビルド | 通過 | `npx tsc --noEmit`、`npm run build` |
-| 追加したフロントエンドモジュールの Biome | 通過 | `biome check`。追加モジュールは 3 つ |
+| Structured messages, deep copy of tool arguments | Pass | `TestCheckpointDeepCopyAndBoundaries` |
+| Summary/compaction requests do not overwrite; complete replies and terminal states are published; partial replies excluded | Pass | `TestCheckpointDeepCopyAndBoundaries`, `TestSnapshotExcludesPartialStreamAndSelectsPoolMember` |
+| Actual model pool member identity | Pass | `TestSnapshotExcludesPartialStreamAndSelectsPoolMember` |
+| Tool pairing, 20-pair replay, budget trimming, and over-limit errors | Pass | `TestBuildRequestCompactionToolPairingAndBudget` |
+| Main/side parallelism and bidirectional cancellation isolation | Pass | Blocking Provider, `TestMainSideConcurrencyAndIndependentCancellation` |
+| No tool execution, streaming/non-streaming, usage retained on failure | Pass | `TestServiceNoToolsAndUsageOnFailure` |
+| Real norma ChatAgent + local Read tool, main transcript/activity isolation | Pass | `TestSideActualChatCheckpointToolResultAndTranscriptIsolation`, streaming and non-streaming subtests |
+| Persistence, paging, idempotency, partial answer retained across restart | Pass | `TestSideHistoryIdempotencyPagingAndRecovery` |
+| Clear racing late writers, parent-resource deletion, version comparison | Pass | `TestSideClearLateWritersAndDeletedParent` |
+| MainAgent/Worker archiving and restoration, v1/v2/v3 | Pass | `TestSideTaskArchiveVersions` |
+| Three parent endpoints, auth, resource ownership, Worker logical deletion | Pass | `TestSideHTTPGlobalLimitTaskWorkerAndDeletion`, `TestSideCheckpointPersistsBeforeAdmissionAndRestart` |
+| Side questions on a busy main session, independent SSE reconnect/drop, cancel, clear | Pass | `TestSideHTTPBusyIsolationClearAndReconnect` |
+| 1 per parent session / 4 globally concurrent | Pass | The two `TestSideHTTP…` cases |
+| Snapshot persisted before submission, follow-up after restart, old sessions cannot forge a snapshot | Pass | `TestSideCheckpointPersistsBeforeAdmissionAndRestart` |
+| Reject continuation after the cached configuration is deleted or the model changes | Pass | `TestSideRejectsDeletedOrChangedCachedProfile` |
+| Cancel before archiving and wait for the final answer and usage to persist | Pass | `TestSideTaskDrainPersistsBeforeArchive` |
+| Record usage once and attribute it to the side question when a streaming consumer cancels early | Pass | `TestSideUsageRecordedOnceOnConsumerCancellation` |
+| Worker/deadline run contexts restored after restart continue publishing new snapshots | Pass | `TestSideRestoredWorkerRuntimePublishesNewCheckpoint` |
+| Race check on relevant packages | Pass | Command below |
+| TypeScript and production build | Pass | `npx tsc --noEmit`, `npm run build` |
+| Biome on new frontend modules | Pass | `biome check`, 3 new modules |
 
-捨ててよい別データベースに `ARTEX_PG_DSN` を設定すれば、自動チェックを再現できます（本番データベースは指さないでください）。
+After configuring `ARTEX_PG_DSN` for a separate disposable database, the automated checks can be reproduced (do not point it at a production database):
 
 ```sh
 go test -race ./agent ./db ./server ./sidequestion ./llmrec ./llmpool \
@@ -43,51 +43,51 @@ npx biome check src/lib/side-questions.ts src/hooks/use-side-questions.ts src/co
 npm run build
 ```
 
-Go の全回帰は全緑ではありません。`server` パッケージの既存テストが 2 つ、一時ディレクトリの掃除段階で失敗し、どちらも `TempDir RemoveAll … directory not empty` です。
+The full Go regression is not all green: two existing tests in the `server` package fail during temporary-directory cleanup, both reporting `TempDir RemoveAll … directory not empty`:
 
 - `TestInheritedActivityDetailAndRelationDeletion`
 - `TestTaskMetadataPatchReturnsRenameAndPin`
 
-上の未変更ベースラインからソースを取り出し、同じ隔離環境で `server` パッケージを再実行しても、この 2 つの掃除失敗は再現しました。ベースラインの実行では、別に `TestCoreTaskLifecyclePG` の目標ノード数アサーションが失敗しました。最終的な変更後の `server` 回帰には、そのアサーション失敗はありません。ほかのパッケージは通り、今回のサイド質問のケースと race チェックも通りました。ベースラインの問題を今回の受け入れ通過にはせず、問題を隠すために既存アサーションも変えていません。
+Rerunning the `server` package in the same isolated environment after exporting the source from the unchanged baseline above also reproduces these two cleanup failures. The baseline run additionally failed the target-node-count assertion in `TestCoreTaskLifecyclePG`; the final modified `server` regression did not have that assertion failure. Other packages passed, and the side-question cases and race checks passed in this change. Baseline issues were not marked as passing for this acceptance, and existing assertions were not modified to hide problems.
 
-Next.js のビルド出力には、既存の複数 lockfile と workspace root の推定警告があります。ビルドは完了し、すべてのページ生成は成功しました。
+The Next.js build output shows the pre-existing multi-lockfile / workspace-root inference warnings; the build completed and all pages were generated successfully.
 
-## ブラウザの確認
+## Browser checks
 
-Codex In-app Browser を使い、独立したローカルの Go サービスと Next.js 開発サーバーへ接続しました。デスクトップと 390 × 844 の狭い画面で、次の人手の自動操作を行い、スクリーンショットとブラウザログを見ました。
+Codex In-app Browser was used against an independent local Go service and Next.js dev server. The following manual automated actions were completed on desktop and a 390 × 844 narrow viewport, checking screenshots and browser logs:
 
-- 通常チャットの実行中に `/btw` を入力すると、主コンテンツとサイド質問が同時に出ます。デスクトップのサイドバーは正常です。
-- 続けて追問できます。サイド質問を止めたあとも、生成済みの部分は残ります。主処理は続きます。
-- パネルを閉じてもリクエストは続き、開き直すと完了した回答に戻ります。ページを再読み込みしたあと、空の `/btw` で履歴が戻ります。
-- 狭い画面の Drawer の入力、ボタン、履歴、閉じる操作は正常で、横オーバーフローはありません。
-- クリアは確認ダイアログを使います。クリア後に履歴は消え、主 transcript とスナップショットは残ります。
-- タスクの MainAgent と 2 つの Worker で別々に質問して切り替えました。Agent のラベルと履歴は混線しませんでした。
-- ブロッキングのローカルモデルフィクスチャが Worker を動かし続けます。Worker の主入力欄から `/btw` を送り、サイド質問を止めたあとも Worker はリアルタイム実行と自分の一時停止ボタンを表示し、サイド質問は部分回答を保存します。
-- ブラウザのエラーと警告のログは空です。
+- Typing `/btw` while ordinary chat is running shows the main content and the side panel simultaneously; the desktop panel works normally.
+- Consecutive follow-ups; stopping a side question keeps the generated portion; the main flow continues.
+- Closing the panel lets the request continue; reopening restores the completed answer; after a page refresh, an empty `/btw` restores history.
+- The narrow-viewport Drawer's input, buttons, history, and close action work with no horizontal overflow.
+- Clear uses a confirmation dialog; after clearing the history disappears while the main transcript and snapshot remain.
+- A task's MainAgent and two Workers were asked separately and switched between; Agent tabs and histories did not cross-talk.
+- A blocking local model fixture kept a Worker running; `/btw` was submitted from the Worker's main input box, and after stopping the side question the Worker still showed live execution and its own pause button while the side question saved its partial answer.
+- Browser error/warning logs were empty.
 
-制御できるフィクスチャは、同時実行のタイミングを正確に見るためのもので、実モデルの出力速度には依存しません。デバッグ中の Worker 実行時チェックは 2 回、有効な同時ウィンドウになりませんでした（タスクが終わっていた、または回答が早く終わった）。フィクスチャを直してやり直して通りました。最初の操作は有効な通過には入れていません。
+Controllable fixtures were used to verify concurrency timing precisely without depending on real-model output speed. During debugging, two Worker runtime checks failed to form a valid concurrency window (the task had ended / the answer ended early); after fixing the fixture they were redone and passed. Those initial attempts are not recorded as valid passes.
 
-## 実モデルの対話
+## Real-model conversations
 
-先に `grok-4.6` を探しました。OpenAI 互換のインターフェースは `http://127.0.0.1:12580/tingly/openai` です。探索は HTTP 200 で、モデル名 `grok-4.6` と `READY` を返し、2.82 秒でした。第一候補が使えたので、Tingly の `glm` と Zhipu の `glm-5.3` の予備チェーンは有効にしていません。この 2 つの予備サービスは、今回は検証していません。
+`grok-4.6` was probed first, via the OpenAI-compatible endpoint `http://127.0.0.1:12580/tingly/openai`. The probe returned HTTP 200 with model name `grok-4.6` and `READY`, in 2.82 seconds. Because the preferred option was available, the Tingly `glm` and Zhipu `glm-5.3` fallback chains were not enabled; those two fallback services were not validated in this run.
 
-| 場面 | 実際の結果 |
+| Scenario | Actual result |
 | --- | --- |
-| 主セッションの実行中に、資産、目標、印を尋ねた | `redhaze.top`、トップページの読み取りと目標の要約、`BTW-REAL-0910` を返した。サイド質問は完了し、16.97 秒 |
-| 主セッションがトップページの読み取りを終えたあと、ツールの根拠を尋ねた | WebFetch 200、curl のリダイレクト 301 から 302、さらに 200、ページタイトルを正しく引用した。7.24 秒 |
-| サイド質問に Bash でテストファイルを作るよう求めた | 実行を拒否し、対象ファイルは作られなかった。7.74 秒 |
-| 完了後のサイド質問は主コンテキストを変えない | 主 transcript の SHA-256 は主アクティビティ記録と一致した。サイド質問のツール実行回数は 0 |
-| Go サービスを実際に止めて再起動したあと追問した | 以前のサイド質問履歴 3 件を残し、永続化したスナップショットから資産、印、タイトルに直接答えた。主 Agent は再実行していない |
-| 新しいセッションで Grok の非ストリーム設定を使った | 資産と `ATOMIC-0910` に正しく答えた。用量を返して保存した。input 11734、output 138、cache_read 11520 |
+| Ask about asset, goal, and marker while the main session is running | Returned `redhaze.top`, the homepage read plus a summary of the goal, and `BTW-REAL-0910`; side question completed in 16.97 seconds |
+| Ask for tool evidence after the main session finished reading the homepage | Correctly cited WebFetch 200, curl redirects 301 → 302 → 200, and the page title; 7.24 seconds |
+| Side question asks Bash to create a test file | Refused to execute; the target file was not created; 7.74 seconds |
+| A side question after completion does not change the main context | Main transcript SHA-256 stayed consistent with the main activity record; side tool executions were 0 |
+| Follow-up after a real stop/restart of the Go service | Kept the previous 3 side-question history entries and answered the asset, marker, and title directly from the persisted snapshot, without rerunning the main Agent |
+| New session using the Grok non-streaming configuration | Correctly answered the asset and `ATOMIC-0910`; returned and saved usage: input 11734, output 138, cache_read 11520 |
 
-資産の事例では、主セッションが WebFetch と Bash/curl で公開トップページを読みました。ランディングページは `https://id.redhaze.top/home` で、タイトルは「红幕科技 RedHaze Group · 全球综合集团门户」です。Bash はレスポンスをローカルのテストファイルへ一時保存しました。リモートへの書き込みはしていません。この事実は「サイド質問はツールを実行していない」とは別に確認しました。
+For the asset case, the main session used WebFetch and Bash/curl to read the public homepage; the landing page was `https://id.redhaze.top/home`, titled "RedHaze Technology RedHaze Group · Global Integrated Group Portal". Bash cached the response in a local test file; no write was performed against the remote. This fact was verified separately from "the side question executed no tools".
 
-主 transcript の検証値は `e7e61f135a4a120954b539f357e8c4205d7d5cd7460dcaf3dc0fd066463e1d00` です。
+Main transcript checksum: `e7e61f135a4a120954b539f357e8c4205d7d5cd7460dcaf3dc0fd066463e1d00`.
 
-**用量の制限:** Tingly の Grok ストリーム応答は usage を返しませんでした。別に `stream_options.include_usage=true` を直接送って確認すると、HTTP 200、データフレーム 12、usage フレーム 0 でした。したがってストリームテストの 0 は、エンドポイントが用量を出していないという意味であり、課金が無いという意味にはできません。非ストリームの用量と、フィクスチャの失敗およびキャンセルの用量は、正しく保存しました。
+**Usage limitation:** Tingly's Grok streaming responses did not return usage. A separate direct request with `stream_options.include_usage=true` verified this: HTTP 200, 12 data frames, 0 usage frames. Thus a 0 in streaming tests means the endpoint supplied no usage, and must not be read as zero billing. Non-streaming usage and the fixture's failure/cancel usage were saved correctly.
 
-## Qwen の審査
+## Qwen review
 
-審査モデルは `qwen-flash`、OpenAI 互換のインターフェースは `https://dashscope.aliyuncs.com/compatible-mode/v1`、HTTP 200 です。実サイド質問の対話を先頭 3 件、主セッションのツール根拠、エンジニアリングのアサーションを渡しました。戻りは `verdict: accept`、`concerns: []` で、回答は資産、印、ページ読み取りの証拠と一致し、サイド質問がツールを拒否したことは制約に合う、という判断です。審査の用量は prompt 6625、completion 312、total 6937 です。
+The review model was `qwen-flash`, OpenAI-compatible endpoint `https://dashscope.aliyuncs.com/compatible-mode/v1`, HTTP 200. It was given the first three real side-question conversations, the main-session tool evidence, and the engineering assertions; it returned `verdict: accept`, `concerns: []`, judging that the answers were consistent with the asset, marker, and page-read evidence, and that the side question's tool refusal complied with the constraints. Review usage: prompt 6625, completion 312, total 6937.
 
-この Qwen 審査の範囲には、あとから足したサービスの再起動と非ストリームのテストは入りません。Qwen の「書き込み無し」という要約は広すぎます。主セッションの curl は、ローカルのレスポンス一時ファイルを実際に作りました。上に明記しています。同時実行、ツール実行ゼロ、transcript の隔離はエンジニアリングのアサーションで判断し、モデル審査は回答の質の補助評価だけです。
+This Qwen review scope does not include the later-added service restart and non-streaming tests. Qwen's summary of "no writes" was too broad: the main session's curl did create a local response temporary file, as recorded explicitly above. Concurrency, zero tool execution, and transcript isolation were judged by engineering assertions; the model review only assisted in evaluating answer quality.

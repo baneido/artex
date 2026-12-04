@@ -10,7 +10,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -25,6 +24,8 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept/jev"
+	"github.com/Autumn-27/artex/llmhttp"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/skill"
 )
@@ -67,7 +68,7 @@ var reAgentKey = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 // pgReady returns the PG handle, or writes 503 and returns nil if unavailable.
 func (s *Server) pg(w http.ResponseWriter) *db.DB {
 	if s.m.pg == nil {
-		writeErr(w, 503, "管理画面のデータソース(PostgreSQL)に接続されていません")
+		writeErr(w, 503, "management backend data source (PostgreSQL) is not connected")
 		return nil
 	}
 	return s.m.pg
@@ -101,7 +102,14 @@ func (s *Server) beginTaskDelete(taskID string) bool {
 	if s.engine.IsDeleting(taskID) {
 		return false
 	}
-	return s.engine.BeginDelete(taskID)
+	ok := s.engine.BeginDelete(taskID)
+	if ok {
+		// A user delete/archive action is an explicit override of proxy recovery.
+		if s.m != nil && s.m.pg != nil {
+			_ = s.m.ClearPauseReason(taskID)
+		}
+	}
+	return ok
 }
 
 // abortTaskDelete restores the execution barrier from the committed task row,
@@ -119,7 +127,7 @@ func (s *Server) abortTaskDelete(taskID string) {
 			state := task.lifecycleSnapshot()
 			keepPaused = state.Paused || state.Queued
 			if getErr != nil {
-				log.Printf("[task-delete] task %s の永続状態の読み取りに失敗したため、メモリ上の状態でバリアを戻します: %v", taskID, getErr)
+				log.Printf("[task-delete] task %s failed to read persisted state, restoring the barrier from in-memory state: %v", taskID, getErr)
 			}
 		} else if getErr == nil {
 			// The request targeted a task that does not exist. Do not retain a
@@ -133,7 +141,7 @@ func (s *Server) abortTaskDelete(taskID string) {
 func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 	id, ok := canonicalTaskID(r.PathValue("id"))
 	if !ok {
-		writeErr(w, http.StatusBadRequest, "タスク id が無効です")
+		writeErr(w, http.StatusBadRequest, "invalid task id")
 		return
 	}
 	var opts DeleteTaskOptions
@@ -142,7 +150,7 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !s.beginTaskDelete(id) {
-		writeErr(w, http.StatusConflict, "タスクを削除中です")
+		writeErr(w, http.StatusConflict, "task is being deleted")
 		return
 	}
 	deleted := false
@@ -158,7 +166,7 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 	drainCtx, cancelDrain := context.WithTimeout(r.Context(), taskDeleteDrainTimeout)
 	defer cancelDrain()
 	if err := s.waitTaskQuiescent(drainCtx, id); err != nil {
-		writeErr(w, http.StatusConflict, "タスクに実行中の Agent があるため、削除をキャンセルしました")
+		writeErr(w, http.StatusConflict, "task still has running agents; deletion cancelled")
 		return
 	}
 
@@ -255,15 +263,15 @@ func (s *Server) pgCreateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Key, req.Name = strings.TrimSpace(req.Key), strings.TrimSpace(req.Name)
 	if !reAgentKey.MatchString(req.Key) {
-		writeErr(w, 400, "key は英小文字で始め、英小文字/数字/アンダースコアだけを使ってください")
+		writeErr(w, 400, "key must start with a lowercase letter and contain only lowercase letters/digits/underscores")
 		return
 	}
 	if req.Name == "" {
-		writeErr(w, 400, "名前は空にできません")
+		writeErr(w, 400, "name must not be empty")
 		return
 	}
 	if exist, _ := pg.GetAgentByKey(req.Key); exist != nil {
-		writeErr(w, 409, "この key はすでに存在します")
+		writeErr(w, 409, "key already exists")
 		return
 	}
 	a, err := pg.CreateAgent(req.Key, req.Name, req.Description)
@@ -273,7 +281,7 @@ func (s *Server) pgCreateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	// starter prompt so the editor shows something editable from the start.
 	if err := pg.SeedPromptIfEmpty(a.ID, agent.DefaultAssistantPrompt); err != nil {
-		log.Printf("[agents] seed starter prompt for %s に失敗しました: %v", a.Key, err)
+		log.Printf("[agents] seed starter prompt for %s failed: %v", a.Key, err)
 	}
 	writeJSON(w, 200, agentDTO(a))
 }
@@ -285,7 +293,7 @@ func (s *Server) pgUpdateAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.Builtin {
-		writeErr(w, 400, "組み込み agent の名前と説明は変更できません")
+		writeErr(w, 400, "the name/description of a built-in agent cannot be changed")
 		return
 	}
 	var req struct{ Name, Description string }
@@ -295,7 +303,7 @@ func (s *Server) pgUpdateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Name = strings.TrimSpace(req.Name)
 	if req.Name == "" {
-		writeErr(w, 400, "名前は空にできません")
+		writeErr(w, 400, "name must not be empty")
 		return
 	}
 	if err := pg.UpdateAgentMeta(a.Key, req.Name, req.Description); err != nil {
@@ -313,7 +321,7 @@ func (s *Server) pgDeleteAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.Builtin {
-		writeErr(w, 400, "組み込み agent は削除できません")
+		writeErr(w, 400, "built-in agents cannot be deleted")
 		return
 	}
 	if err := pg.DeleteAgent(a.Key); err != nil {
@@ -321,10 +329,10 @@ func (s *Server) pgDeleteAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := pg.RemoveAgentFromToolBindings(a.Key); err != nil {
-		log.Printf("[agents] %s のツール関連付けの削除に失敗しました: %v", a.Key, err)
+		log.Printf("[agents] failed to clean up tool bindings for %s: %v", a.Key, err)
 	}
 	if err := pg.DeleteTriggersForAgent(a.Key); err != nil {
-		log.Printf("[agents] %s のトリガー削除に失敗しました: %v", a.Key, err)
+		log.Printf("[agents] failed to clean up triggers for %s: %v", a.Key, err)
 	}
 	writeJSON(w, 200, map[string]any{"deleted": a.Key})
 }
@@ -361,9 +369,9 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 		RunSeconds       *int  `json:"run_seconds"`
 		WebSearch        *bool `json:"web_search"`
 		InteractiveShell *bool `json:"interactive_shell"`
-		// llm_profile_id の 3 態。フィールド省略は変更しない。明示的な null は関連付けを外す（タスクまたは全体に従う）。数値はその profile を関連付ける。
+		// llm_profile_id is tri-state: field absent = untouched; explicit null = unbind (follow the task/global setting); number = bind that profile.
 		LLMProfileID json.RawMessage `json:"llm_profile_id"`
-		// P3 のトリガー後処理の方針（3 項目はまとめて任意。1 つでも渡せば全体を書く。未指定は変更しない）。
+		// P3 trigger post-processing policy (the three are optional as a group: providing any one writes all of them; providing none leaves them untouched).
 		TriggerRunMode     *string `json:"trigger_run_mode"`
 		TriggerMergeMode   *string `json:"trigger_merge_mode"`
 		TriggerMaxParallel *int    `json:"trigger_max_parallel"`
@@ -373,19 +381,23 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	profileChanged := false
-	if req.LLMProfileID != nil { // key present (数値または null)
+	if req.LLMProfileID != nil { // key present (number or null)
 		var id *int64
 		if err := json.Unmarshal(req.LLMProfileID, &id); err != nil {
-			writeErr(w, 400, "llm_profile_id の形式が正しくありません")
+			writeErr(w, 400, "llm_profile_id is malformed")
 			return
 		}
-		if id != nil { // 関連付け。対象 profile が有効かを検証する
+		if id != nil { // bind: validate that the target profile is usable
 			if _, ok := s.loadProfileConfig(*id); !ok {
-				writeErr(w, 400, "指定した LLM 設定が存在しないか、無効です")
+				writeErr(w, 400, "the specified LLM profile was not found or is invalid")
 				return
 			}
 		}
 		if err := pg.SetAgentLLMProfile(a.Key, id); err != nil {
+			if errors.Is(err, db.ErrJevProfileJudgeOnly) {
+				writeErr(w, 400, err.Error())
+				return
+			}
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -423,8 +435,9 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// P3 のトリガー方針。3 項目を 1 組として書く（SetAgentTriggerBehavior は 3 列を一度に書く）。欠けたフィールドは
-	// 現在の保存値で埋める。1 つだけ渡して残り 2 つがデフォルトで上書きされるのを避ける。
+	// P3 trigger policy: the three are written as a group (SetAgentTriggerBehavior writes
+	// all three columns at once); missing fields are backfilled from the current stored
+	// values so that sending just one does not overwrite the other two with defaults.
 	if req.TriggerRunMode != nil || req.TriggerMergeMode != nil || req.TriggerMaxParallel != nil {
 		runMode, mergeMode, maxPar := a.TriggerRunMode, a.TriggerMergeMode, a.TriggerMaxParallel
 		if req.TriggerRunMode != nil {
@@ -483,10 +496,13 @@ func (s *Server) pgGetAgent(w http.ResponseWriter, r *http.Request) {
 	if sk == nil {
 		sk = []string{}
 	}
-	// 選べる LLM 設定の一覧（id/name/model/デフォルトかどうか）。フロントの「デフォルトモデル」ドロップダウン用。現在の関連付けは agent.llm_profile_id。
+	// Selectable LLM profiles (id/name/model/is_default) for the frontend's "Default model" dropdown; the current binding is agent.llm_profile_id.
 	profs, _ := pg.ListProfiles()
 	llmProfiles := make([]map[string]any, 0, len(profs))
 	for _, p := range profs {
+		if p.Format == "jev" {
+			continue
+		}
 		llmProfiles = append(llmProfiles, map[string]any{
 			"id": p.ID, "name": p.Name, "model": p.Model, "is_default": p.IsDefault,
 		})
@@ -494,13 +510,13 @@ func (s *Server) pgGetAgent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"agent": agentDTO(a), "prompt": cur, "variables": vars, "versions": vers,
 		"visibility":   map[string]any{"mcp": mcp, "skill": sk},
-		"llm_profiles": llmProfiles, // 関連付けできる LLM 設定の候補
+		"llm_profiles": llmProfiles, // bindable LLM profile candidates
 
-		"wrapup_prompt":            a.WrapupPrompt,                  // 保存済みの締めプロンプト（空は組み込みデフォルト）
-		"wrapup_default":           agent.WrapupDefault(a.Key),      // 組み込みデフォルト（プレースホルダとデフォルト復帰用）
-		"wrapup_max_turns":         a.WrapupMaxTurns,                // 保存済みの締めターン数（0 は組み込みデフォルト）
-		"wrapup_max_turns_default": agent.WrapupTurnsDefault(a.Key), // 組み込みデフォルトのターン数（「0=デフォルトN」の表示用）
-		// タスク単位タイムアウトの締め文（組み込みデフォルトがあるのは worker/planner だけ。task_timeout_supported でフロントが表示するか決める）
+		"wrapup_prompt":            a.WrapupPrompt,                  // saved wrap-up prompt (empty = use the built-in default)
+		"wrapup_default":           agent.WrapupDefault(a.Key),      // built-in default (for the placeholder / restore default)
+		"wrapup_max_turns":         a.WrapupMaxTurns,                // saved wrap-up turn count (0 = use the built-in default)
+		"wrapup_max_turns_default": agent.WrapupTurnsDefault(a.Key), // built-in default turn count (for the "0 = default N" hint)
+		// Task-level timeout wrap-up prompt (only worker/planner have a built-in default; task_timeout_supported lets the frontend decide whether to show this section)
 		"task_timeout_wrapup_supported":         agent.TaskTimeoutWrapupDefault(a.Key) != "",
 		"task_timeout_wrapup_prompt":            a.TaskTimeoutWrapupPrompt,
 		"task_timeout_wrapup_default":           agent.TaskTimeoutWrapupDefault(a.Key),
@@ -533,7 +549,7 @@ func (s *Server) pgSavePrompt(w http.ResponseWriter, r *http.Request) {
 }
 
 // pgResetPrompt restores an agent's prompt body to the in-code built-in default
-// (段落 [A]). Only built-in agents have a code default; custom agents have none.
+// (segment [A]). Only built-in agents have a code default; custom agents have none.
 func (s *Server) pgResetPrompt(w http.ResponseWriter, r *http.Request) {
 	pg, a, ok := s.agentByKey(w, r)
 	if !ok {
@@ -541,7 +557,7 @@ func (s *Server) pgResetPrompt(w http.ResponseWriter, r *http.Request) {
 	}
 	tmpl, has := agent.BuiltinPromptSeeds()[a.Key]
 	if !has {
-		writeErr(w, 400, "この agent には組み込みのデフォルトプロンプトがないため、復元できません")
+		writeErr(w, 400, "this agent has no built-in default prompt to restore")
 		return
 	}
 	ver, err := pg.ResetPromptToDefault(a.ID, tmpl)
@@ -622,7 +638,7 @@ func (s *Server) pgSaveTaskTimeoutWrapup(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 400, err.Error())
 		return
 	}
-	turns := a.TaskTimeoutWrapupMaxTurns // 未送信なら元の値を残す
+	turns := a.TaskTimeoutWrapupMaxTurns // keep the existing value when not provided
 	if body.MaxTurns != nil {
 		turns = *body.MaxTurns
 		if turns < 0 {
@@ -738,7 +754,7 @@ func (s *Server) pgSetAgentVisibility(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// ---------- tools (組み込みツール一覧) ----------
+// ---------- tools (built-in tool catalog) ----------
 
 func (s *Server) pgListTools(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
@@ -757,7 +773,7 @@ func (s *Server) pgListTools(w http.ResponseWriter, r *http.Request) {
 	// catalog query, so agent assembly never pays for this aggregate.
 	counts, countErr := pg.ToolUsageCounts()
 	if countErr != nil {
-		log.Printf("[tools] 呼び出し統計の読み取りに失敗しました: %v", countErr)
+		log.Printf("[tools] failed to read usage stats: %v", countErr)
 	} else {
 		for _, tool := range ts {
 			tool.Calls = counts[tool.Key]
@@ -782,7 +798,7 @@ func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if cur == nil {
-		writeErr(w, 404, "ツールが存在しません: "+key)
+		writeErr(w, 404, "tool not found: "+key)
 		return
 	}
 	var body struct {
@@ -804,7 +820,7 @@ func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
 }
 
 // pgResetTool overwrites a tool row with its code-defined defaults (description,
-// schema, agent binding) and re-enables it — the explicit "デフォルトに戻す" action, since
+// schema, agent binding) and re-enables it — the explicit "Restore defaults" action, since
 // startup seeding is first-insert-only and never overwrites edits.
 func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
@@ -825,9 +841,22 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true})
 		return
 	}
-	// orchestration/platform tools (auto agent) — default-bind to "auto".
+	// orchestration tools use per-tool default bindings (auto / auto+mainagent / reporter).
+	for _, t := range s.orchestrationTools() {
+		if t.Name() != key {
+			continue
+		}
+		schema, _ := json.Marshal(t.InputSchema())
+		if err := pg.UpsertToolForce(t.Name(), t.Description(), schema, defaultOrchestrationToolBindings(t.Name())); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+		return
+	}
+	// platform tools (auto agent) — default-bind to "auto".
 	autoAgents, _ := json.Marshal([]string{"auto"})
-	for _, t := range append(s.orchestrationTools(), s.platformTools()...) {
+	for _, t := range s.platformTools() {
 		if t.Name() != key {
 			continue
 		}
@@ -839,7 +868,7 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": true})
 		return
 	}
-	writeErr(w, 404, "組み込みツールではないか、存在しません: "+key)
+	writeErr(w, 404, "not a built-in tool, or tool not found: "+key)
 }
 
 // ---------- mcp ----------
@@ -883,7 +912,7 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		m.ID = id
 		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 		if derr := s.discoverAndCacheMCP(ctx, &m); derr != nil {
-			log.Printf("[mcp] %s を追加したあとのツール検出に失敗しました: %v", m.Name, derr)
+			log.Printf("[mcp] %s tool discovery after add failed: %v", m.Name, derr)
 		}
 		cancel()
 	}
@@ -924,13 +953,13 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if target == nil {
-		writeErr(w, 404, "MCP が存在しません")
+		writeErr(w, 404, "MCP not found")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	if err := s.discoverAndCacheMCP(ctx, target); err != nil {
-		writeErr(w, 502, "ツールの検出に失敗しました："+err.Error())
+		writeErr(w, 502, "tool discovery failed: "+err.Error())
 		return
 	}
 	tools, _ := pg.MCPToolsDetailed(id)
@@ -955,7 +984,7 @@ func (s *Server) pgMCPTools(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"tools": tools})
 }
 
-// ---------- skills (ファイルシステム) ----------
+// ---------- skills (filesystem) ----------
 
 type skillFileNode struct {
 	Name          string   `json:"name"`
@@ -994,7 +1023,7 @@ func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 	if s.m.pg != nil {
 		stats, err := s.m.pg.SkillStats()
 		if err != nil {
-			log.Printf("[skills] 呼び出し統計の読み取りに失敗しました: %v", err)
+			log.Printf("[skills] failed to read usage stats: %v", err)
 		}
 		for _, st := range stats {
 			statBySkill[st.Skill] = st
@@ -1033,7 +1062,7 @@ func (s *Server) fsSkillUsage(w http.ResponseWriter, r *http.Request) {
 	}
 	name := r.PathValue("name")
 	if !validSkillName(name) {
-		writeErr(w, 400, "不正な skill 名")
+		writeErr(w, 400, "invalid skill name")
 		return
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
@@ -1277,7 +1306,7 @@ func skillNameFromFrontmatter(md []byte) string {
 		}
 		if inFM && strings.HasPrefix(t, "name:") {
 			v := strings.TrimSpace(strings.TrimPrefix(t, "name:"))
-			return strings.Trim(v, `"'`) // name: "中文技能" も認める
+			return strings.Trim(v, `"'`) // a quoted value (name: "my-skill") is accepted too
 		}
 	}
 	return ""
@@ -1293,7 +1322,7 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxSkillZipBytes)
 	file, hdr, err := r.FormFile("file")
 	if err != nil {
-		writeErr(w, 400, "アップロードするファイルがないか（フォームのフィールド file）、サイズの上限を超えています")
+		writeErr(w, 400, "missing upload file (form field file) or size limit exceeded")
 		return
 	}
 	defer file.Close()
@@ -1307,7 +1336,7 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	// entries carry UTF-8-decoded names (GBK のパッケージも読める) and exclude archiver junk.
+	// entries carry UTF-8-decoded names (GBK archives are readable too) and exclude archiver junk.
 	entriesAll := skillZipEntries(zr)
 	if err := checkSkillZipMethods(entriesAll); err != nil {
 		writeErr(w, 400, err.Error())
@@ -1326,7 +1355,7 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if skillMD == nil {
-		writeErr(w, 400, "圧縮ファイル内に SKILL.md が見つかりません")
+		writeErr(w, 400, "SKILL.md not found in the archive")
 		return
 	}
 	root := path.Dir(skillMD.name) // "." when SKILL.md is at the zip root
@@ -1338,7 +1367,7 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 	// derive + validate the skill name from the SKILL.md frontmatter.
 	md, err := readZipEntry(skillMD.f)
 	if err != nil {
-		writeErr(w, 400, "SKILL.md の読み込みに失敗しました："+err.Error())
+		writeErr(w, 400, "failed to read SKILL.md: "+err.Error())
 		return
 	}
 	name := skillNameFromFrontmatter(md)
@@ -1350,15 +1379,15 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		name = strings.TrimSuffix(base, path.Ext(base))
 	}
 	if !validSkillName(name) {
-		writeErr(w, 400, "skill 名が無効です（SKILL.md の name フィールドから取得）："+name+
-			"（64 文字以内。英字で始め、使えるのは英小文字、数字、ハイフン、または中国語などの非 ASCII 文字。空白、ドット、パス区切りは使えません）")
+		writeErr(w, 400, "invalid skill name (taken from the name field of SKILL.md): "+name+
+			" (at most 64 characters, starting with a letter, using only lowercase letters/digits/hyphens or non-ASCII letters such as Chinese; no spaces, dots or path separators)")
 		return
 	}
 
 	skillPath := filepath.Join(s.skillDir, name)
 	overwrite := r.URL.Query().Get("overwrite") == "true"
 	if _, err := os.Stat(skillPath); err == nil && !overwrite {
-		writeErr(w, 409, "skill はすでに存在します："+name+"（上書きする場合は確認してから再試行してください）")
+		writeErr(w, 409, "skill already exists: "+name+" (confirm and retry to overwrite)")
 		return
 	}
 
@@ -1386,15 +1415,15 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		}
 		clean, msg := skillRelPath(rel)
 		if msg != "" {
-			writeErr(w, 400, "圧縮ファイルに不正なパスが含まれています "+e.name+"："+msg)
+			writeErr(w, 400, "archive contains invalid path "+e.name+": "+msg)
 			return
 		}
 		if entries++; entries > maxSkillEntries {
-			writeErr(w, 400, "圧縮ファイルのファイル数が多すぎます")
+			writeErr(w, 400, "archive contains too many files")
 			return
 		}
 		if f.UncompressedSize64 > maxSkillFileBytes {
-			writeErr(w, 400, "ファイルが大きすぎます："+rel)
+			writeErr(w, 400, "file too large: "+rel)
 			return
 		}
 		dst := filepath.Join(tmp, clean)
@@ -1422,12 +1451,12 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		}
 		total += n
 		if total > maxSkillTotalBytes {
-			writeErr(w, 400, "圧縮ファイルの展開後のサイズが大きすぎます")
+			writeErr(w, 400, "archive is too large once extracted")
 			return
 		}
 	}
 	if _, err := os.Stat(filepath.Join(tmp, "SKILL.md")); err != nil {
-		writeErr(w, 400, "展開後に SKILL.md がありません")
+		writeErr(w, 400, "SKILL.md missing after extraction")
 		return
 	}
 
@@ -1435,7 +1464,7 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		_ = os.RemoveAll(skillPath)
 	}
 	if err := os.Rename(tmp, skillPath); err != nil {
-		writeErr(w, 500, "インストールに失敗しました："+err.Error())
+		writeErr(w, 500, "install failed: "+err.Error())
 		return
 	}
 	writeJSON(w, 201, map[string]any{"name": name, "files": entries})
@@ -1482,7 +1511,7 @@ func (s *Server) fsDeleteSkill(w http.ResponseWriter, r *http.Request) {
 const skillPathBlocked = `\%#?*:"<>|`
 
 // skillPathRune reports whether r may appear in a client-supplied skill path.
-// It is a blacklist over Unicode rather than an ASCII whitelist so that 中国語 (and any
+// It is a blacklist over Unicode rather than an ASCII whitelist so that Chinese (and any
 // other script) file names work, while everything that makes path validation hard is
 // still refused: control/format characters, look-alike whitespace, separators.
 func skillPathRune(r rune) bool {
@@ -1492,9 +1521,9 @@ func skillPathRune(r rune) bool {
 	case strings.ContainsRune(skillPathBlocked, r):
 		return false
 	case unicode.Is(unicode.Cf, r), unicode.Is(unicode.Co, r), unicode.Is(unicode.Cs, r):
-		return false // zero-width joiners, bidi overrides (RLO によるファイル名の偽装), private use
+		return false // zero-width joiners, bidi overrides (RLO file-name spoofing), private use
 	case r != ' ' && unicode.IsSpace(r):
-		return false // NBSP / 全角空白の類。空白に見えるが空白ではない
+		return false // NBSP / full-width space and the like: they look like a space but are not
 	}
 	return true
 }
@@ -1530,10 +1559,11 @@ func skillRelPath(file string) (string, string) {
 	if strings.HasPrefix(file, "/") || strings.Contains(file, "//") {
 		return "", "invalid path: must be relative with no empty segments"
 	}
-	// 4. Normalize and final safety re-check after Clean.
-	//    filepath.Clean removes redundant separators and resolves single dots.
-	clean := filepath.Clean(file)
-	if clean == "." || filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
+	// 4. Normalize as a URL/API path, not as a host filesystem path. API paths
+	//    always use '/', including when ARTEX runs on Windows. Filesystem calls
+	//    below accept this canonical form through filepath.Join.
+	clean := path.Clean(file)
+	if clean == "." || path.IsAbs(clean) || strings.HasPrefix(clean, "..") {
 		return "", "invalid path"
 	}
 	return clean, ""
@@ -1554,6 +1584,10 @@ func walkSkillFiles(root string) ([]string, error) {
 		if relErr != nil || rel == "." {
 			return nil
 		}
+		// The file list is an HTTP API contract consumed by a frontend that splits
+		// paths on '/'. filepath.Rel uses '\\' on Windows, so normalize before the
+		// value leaves the backend.
+		rel = filepath.ToSlash(rel)
 		if d.IsDir() {
 			entries = append(entries, rel+"/")
 		} else {
@@ -1809,9 +1843,11 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	p := body.LLMProfile
 	p.APIKey = body.APIKey
 	p.Streaming = body.Streaming == nil || *body.Streaming
-	// 出力上限。負数は無意味なので 0 にする（そのフィールドを送らない）。フィールド名のスイッチが意味を持つのは Chat Completions
-	// だけである。anthropic と openai-responses はフィールド名が決まっており、保存すると後の読み手を誤らせる。
-	// openai 以外は空にする。未知の値も空にし、DB CHECK のエラーをユーザーに返さない。
+	// Output cap: a negative value is meaningless, so reset it to zero (= do not send the
+	// field). The field-name switch only matters for Chat Completions: anthropic,
+	// openai-responses and gemini each hard-code their field name, and storing it would only
+	// mislead later readers, so it is cleared for every non-openai format. Unknown values are
+	// cleared too, to avoid throwing a DB CHECK error at the user.
 	if p.MaxTokens < 0 {
 		p.MaxTokens = 0
 	}
@@ -1820,6 +1856,10 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := pg.SaveProfile(&p)
 	if err != nil {
+		if errors.Is(err, db.ErrJevProfileJudgeOnly) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -1834,8 +1874,8 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"id": id})
 }
 
-// pgGetLLMRetryPolicy は全体の再試行方針を返す（5 層それぞれの回数と間隔）。未設定なら全ゼロ。
-// フロントはゼロを「デフォルト」と表示する。
+// pgGetLLMRetryPolicy returns the global retry policy (attempts + interval for each of
+// the five layers). Never configured → all zeros, which the frontend shows as "Default".
 func (s *Server) pgGetLLMRetryPolicy(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -1844,9 +1884,10 @@ func (s *Server) pgGetLLMRetryPolicy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, pg.LLMRetryPolicy())
 }
 
-// pgSaveLLMRetryPolicy は全体の再試行方針を保存する。エンドポイントに従う 3 層（接続、空応答、同じ
-// provider の安全な窓）は provider の構築パラメータまたは呼び出しパラメータなので、変更後はキャッシュ内の provider を
-// 作り直す。サーキットブレーカーのパラメータはプロセス単位の Registry へ直接渡す。
+// pgSaveLLMRetryPolicy saves the global retry policy. The three "endpoint-bound" layers
+// (connect / empty response / same-provider safety window) are provider construction or
+// call parameters, so after a change the cached providers must be rebuilt; the
+// circuit-breaker parameters are pushed straight to the process-level Registry.
 func (s *Server) pgSaveLLMRetryPolicy(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -1876,11 +1917,11 @@ func (s *Server) pgDeleteProfile(w http.ResponseWriter, r *http.Request) {
 	if err := pg.DeleteProfileContext(r.Context(), id); err != nil {
 		switch {
 		case errors.Is(err, db.ErrActiveLLMProfileDelete):
-			writeErr(w, 409, "現在有効な LLM 設定は削除できません。先に別の設定を有効にしてください")
+			writeErr(w, 409, "the active LLM profile cannot be deleted; activate another profile first")
 		case errors.Is(err, db.ErrLLMProfileReferencesChanged):
-			writeErr(w, 409, "LLM 設定がタスクまたはセッションによって変更されています。再試行してください")
+			writeErr(w, 409, "LLM profile is being modified by a task or conversation; please retry")
 		case errors.Is(err, context.DeadlineExceeded):
-			writeErr(w, 409, "LLM 設定への参照の解放を待機中にタイムアウトしました。再試行してください")
+			writeErr(w, 409, "timed out waiting for references to the LLM profile to be released; please retry")
 		case errors.Is(err, db.ErrLLMProfileNotFound):
 			writeErr(w, 404, err.Error())
 		default:
@@ -1930,6 +1971,14 @@ func (s *Server) pgActivateProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := pg.SetActiveProfile(body.ID); err != nil {
+		if errors.Is(err, db.ErrJevProfileJudgeOnly) {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		if errors.Is(err, db.ErrLLMProfileNotFound) {
+			writeErr(w, 404, "LLM profile not found")
+			return
+		}
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -1938,9 +1987,9 @@ func (s *Server) pgActivateProfile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// pgLLMPoolStatus reports the failover ("フェイルオーバー") switches, the resolved chain order
+// pgLLMPoolStatus reports the failover switches, the resolved chain order
 // and every profile's circuit-breaker state — what the LLM page renders as the
-// "フェイルオーバー順" strip and the per-card health badges.
+// "failover order" strip and the per-card health badges.
 func (s *Server) pgLLMPoolStatus(w http.ResponseWriter, r *http.Request) {
 	if s.pg(w) == nil {
 		return
@@ -1949,7 +1998,7 @@ func (s *Server) pgLLMPoolStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // pgLLMPoolReset clears a tripped profile's circuit breaker so the next call
-// tries it again immediately ("すぐ復帰"). id=0 clears every profile.
+// tries it again immediately ("Recover now"). id=0 clears every profile.
 func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -1973,12 +2022,13 @@ func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
 }
 
 // pgListModels fetches available models from the provider's API endpoint.
-// Supports OpenAI-format (GET /models) and Anthropic-format (GET /v1/models); for
-// Anthropic-compatible third parties (e.g. DeepSeek) whose model list lives only on
-// the OpenAI path, it falls back to the OpenAI endpoint at the stripped root.
+// Supports OpenAI-format (GET /models), Anthropic-format (GET /v1/models), and
+// Gemini-format (GET /{version}/models); for Anthropic-compatible third parties
+// (e.g. DeepSeek) whose model list lives only on the OpenAI path, it falls back
+// to the OpenAI endpoint at the stripped root.
 func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Provider  string `json:"provider"` // "openai" | "anthropic"
+		Provider  string `json:"provider"` // "openai" | "anthropic" | "openai-responses" | "gemini" | "jev"
 		BaseURL   string `json:"base_url"`
 		APIKey    string `json:"api_key"`
 		Proxy     string `json:"proxy"`
@@ -1988,6 +2038,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	provider := strings.TrimSpace(req.Provider)
 	// Resolve API key: form input > profile stored key.
 	apiKey := strings.TrimSpace(req.APIKey)
 	if apiKey == "" && req.ProfileID != nil {
@@ -1996,12 +2047,32 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if apiKey == "" {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": "API Key が指定されていません"})
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "no API key provided"})
+		return
+	}
+
+	if provider == "jev" {
+		baseURL, proxy := strings.TrimSpace(req.BaseURL), strings.TrimSpace(req.Proxy)
+		if req.ProfileID != nil {
+			if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
+				if baseURL == "" {
+					baseURL = p.BaseURL
+				}
+				if proxy == "" {
+					proxy = p.Proxy
+				}
+			}
+		}
+		models, err := (jev.Config{BaseURL: baseURL, APIKey: apiKey, Proxy: proxy}).ListModels(r.Context())
+		if err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "models": models})
 		return
 	}
 
 	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
-	provider := strings.TrimSpace(req.Provider)
 
 	// Candidate endpoints to try in order. Some Anthropic-compatible providers
 	// (e.g. DeepSeek) implement /v1/messages under an /anthropic path but expose
@@ -2022,6 +2093,11 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		h.Set("anthropic-version", "2023-06-01")
 		return h
 	}
+	geminiHdr := func() http.Header {
+		h := http.Header{}
+		h.Set("x-goog-api-key", apiKey)
+		return h
+	}
 
 	var candidates []candidate
 	switch provider {
@@ -2033,6 +2109,9 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 		b := strings.TrimRight(strings.TrimSuffix(strings.TrimSuffix(baseURL, "/chat/completions"), "/responses"), "/")
 		candidates = append(candidates, candidate{b + "/models", bearerHdr()})
+	case "gemini":
+		b := agent.GeminiBaseWithVersion(baseURL)
+		candidates = append(candidates, candidate{b + "/models?pageSize=1000", geminiHdr()})
 	default: // anthropic
 		if baseURL == "" {
 			baseURL = "https://api.anthropic.com"
@@ -2049,14 +2128,13 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Build HTTP client with optional proxy.
-	transport := &http.Transport{}
-	if p := strings.TrimSpace(req.Proxy); p != "" {
-		if pu, err := url.Parse(p); err == nil {
-			transport.Proxy = http.ProxyURL(pu)
-		}
+	// Build HTTP client with the same profile proxy semantics as LLM calls.
+	client, err := llmhttp.NewClient(req.Proxy)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
 	}
-	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
+	client.Timeout = 30 * time.Second
 
 	// Try each candidate; return the first that yields a non-empty model list.
 	var lastErr string
@@ -2064,35 +2142,51 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	for _, c := range candidates {
 		httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, c.url, nil)
 		if err != nil {
-			lastErr = "リクエストの構築に失敗しました: " + err.Error()
+			lastErr = "failed to build request: " + err.Error()
 			continue
 		}
 		httpReq.Header = c.hdr
 		resp, err := client.Do(httpReq)
 		if err != nil {
-			lastErr = "リクエストに失敗しました: " + err.Error()
+			lastErr = "request failed: " + err.Error()
 			continue
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Sprintf("API が %d を返しました: %s", resp.StatusCode, string(body[:min(len(body), 512)]))
+			lastErr = fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body[:min(len(body), 512)]))
 			continue
 		}
-		// Both OpenAI and Anthropic return {"data": [{"id": "..."},...]}.
+		// OpenAI and Anthropic return {"data": [{"id": "..."},...]};
+		// Gemini returns {"models": [{"name": "models/...", "supportedGenerationMethods": [...]}, ...]}.
 		var parsed struct {
 			Data []struct {
 				ID string `json:"id"`
 			} `json:"data"`
+			Models []struct {
+				Name                       string   `json:"name"`
+				SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
+			} `json:"models"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
-			lastErr = "レスポンスの解析に失敗しました: " + err.Error()
+			lastErr = "failed to parse response: " + err.Error()
 			continue
 		}
-		models := make([]string, 0, len(parsed.Data))
+		models := make([]string, 0, len(parsed.Data)+len(parsed.Models))
 		for _, m := range parsed.Data {
 			if m.ID != "" {
 				models = append(models, m.ID)
+			}
+		}
+		if len(models) == 0 && len(parsed.Models) > 0 {
+			for _, m := range parsed.Models {
+				if len(m.SupportedGenerationMethods) > 0 && !containsString(m.SupportedGenerationMethods, "generateContent") {
+					continue
+				}
+				id := strings.TrimPrefix(strings.TrimSpace(m.Name), "models/")
+				if id != "" {
+					models = append(models, id)
+				}
 			}
 		}
 		if len(models) > 0 {
@@ -2106,20 +2200,29 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if lastErr == "" {
-		lastErr = "モデル一覧を取得できませんでした"
+		lastErr = "no model list was returned"
 	}
 	writeJSON(w, 200, map[string]any{"ok": false, "error": lastErr})
 }
 
-// --- prompt template helpers (Go text/template + catalog の許可リスト) ---
+func containsString(list []string, target string) bool {
+	for _, s := range list {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+// --- prompt template helpers (Go text/template + catalog whitelist) ---
 
 // globalPromptVars are runtime variables available to EVERY agent (built-in and
 // custom) regardless of its per-agent catalog. Each agent's render path fills them
 // (see agent.nowStr, rendered fresh each turn), so a prompt may always reference
 // {{.Now}} — e.g. subtract it from a fixed start stamp to reason about elapsed time.
 var globalPromptVars = []db.PromptVar{
-	{Name: "Now", Description: "サーバーの現在時刻（実行のたびにリアルタイムで更新されます。固定の開始時刻との差で経過時間を判断できます）", Example: "2026-08-11 14:30:00 CST", Source: "runtime"},
-	{Name: "DataDir", Description: "サーバーのデータのルートディレクトリ（すべてのタスク/セッションの成果物のルート。各 agent が実際に書き込むのは、その下のサブディレクトリ。例 <DataDir>/<taskID>）", Example: "/app/data", Source: "runtime"},
+	{Name: "Now", Description: "Current server time (refreshed live on every run; subtract a fixed start time from it to work out the elapsed time)", Example: "2026-08-11 14:30:00 CST", Source: "runtime"},
+	{Name: "DataDir", Description: "Server data root directory (the root of all task/session artifacts; each agent actually writes to a subdirectory under it, e.g. <DataDir>/<taskID>)", Example: "/app/data", Source: "runtime"},
 }
 
 // withGlobalVars appends the universal runtime vars onto an agent's own catalog,
@@ -2147,7 +2250,7 @@ func withGlobalVars(vars []db.PromptVar) []db.PromptVar {
 func validateTemplate(tmpl string, catalog []db.PromptVar) string {
 	t, err := template.New("p").Option("missingkey=error").Parse(tmpl)
 	if err != nil {
-		return "テンプレートの文法エラー: " + err.Error()
+		return "template syntax error: " + err.Error()
 	}
 	allowed := map[string]bool{}
 	for _, v := range catalog {
@@ -2155,7 +2258,7 @@ func validateTemplate(tmpl string, catalog []db.PromptVar) string {
 	}
 	for _, name := range templateFields(t) {
 		if !allowed[name] {
-			return "変数 {{." + name + "}} はこの agent の許可リストにありません"
+			return "variable {{." + name + "}} is not in this agent's allowed list"
 		}
 	}
 	return ""

@@ -82,8 +82,8 @@ func coldDigestsRecent(store *db.ExplorationStore, cap int) (shown []map[string]
 
 // hiddenMembersFor returns a predicate telling whether a member is hidden (folded
 // into an active digest AND still cold) in the given store — so a source task's
-// overview folds exactly the way that task folds itself (§2 cross-task: "現在のタスクの
-// 表示ロジックを、関連タスクにもそのまま使う"). A revived (now hot) covered member is NOT
+// overview folds exactly the way that task folds itself (§2 cross-task: "whatever display logic the
+// current task uses, the linked task uses too"). A revived (now hot) covered member is NOT
 // hidden (§6 render-time revival check). Returns a never-hidden predicate when the
 // store has no digests.
 func hiddenMembersFor(store *db.ExplorationStore) func(int64) bool {
@@ -119,11 +119,11 @@ func (t *ToolSet) resolveDigest(id int64) (*db.Node, *db.ExplorationStore, int64
 // node's full detail.
 func (t *ToolSet) expandDigest() actool.CoreTool {
 	return t.writeExpTool("expand_digest",
-		"cold digest を展開します：それが折りたたんでいるメンバーのコンパクトな一覧(id/summary/state/confidence)を返し、概要の recent_facts/recent_done_intents と同じ形です。個別の完全な詳細/証拠は node_detail(member_id) を使います。",
+		"Expand a cold digest: returns a compact list of the members it folds (id/summary/state/confidence), in the same shape as the overview's recent_facts/recent_done_intents. For the full detail/evidence of one member use node_detail(member_id).",
 		map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"id": map[string]any{"type": "integer", "description": "digest ノードの id（概要の cold_digests から）"},
+				"id": map[string]any{"type": "integer", "description": "digest node id (from the overview's cold_digests)"},
 			},
 			"required": []any{"id"},
 		},
@@ -134,7 +134,7 @@ func (t *ToolSet) expandDigest() actool.CoreTool {
 			_ = json.Unmarshal(raw, &in)
 			n, store, srcTaskID := t.resolveDigest(in.ID)
 			if n == nil {
-				return jsonResult(map[string]any{"error": fmt.Sprintf("#%d は digest ノードではありません（このタスクにも、直接関連するタスクにも見つかりません）", in.ID)})
+				return jsonResult(map[string]any{"error": fmt.Sprintf("#%d is not a digest node (not found in this task or in any directly linked task)", in.ID)})
 			}
 			var p struct {
 				Body string `json:"body"`
@@ -144,7 +144,7 @@ func (t *ToolSet) expandDigest() actool.CoreTool {
 			list := make([]map[string]any, 0, len(members))
 			for _, m := range members {
 				entry := t.digestMemberEntry(store, m)
-				if srcTaskID > 0 { // 関連タスクのメンバー。読み取り専用で、継承マークを付ける（§2）
+				if srcTaskID > 0 { // Members from a linked task: read-only, carry the inherited marker (§2)
 					entry["inherited"] = true
 					entry["source_task_id"] = srcTaskID
 				}

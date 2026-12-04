@@ -147,7 +147,7 @@ func (t *Trace) Finish() {
 	t.mu.Unlock()
 	for _, c := range calls {
 		if c.complete != nil {
-			c.complete("unknown", "実行は終わりましたが、ツール結果を受け取っていません", false)
+			c.complete("unknown", "execution ended without receiving a tool result", false)
 		}
 	}
 }

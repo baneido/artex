@@ -7,14 +7,18 @@ import (
 
 const ellipsis = "…"
 
-// TruncateBytes は s を max バイト以下に切り、結果が正当な UTF-8 になり、文字の途中で切らないようにします。
+// TruncateBytes truncates s to at most max bytes, guaranteeing the result is valid UTF-8
+// and no character is cut in half.
 //
-// 文字境界で切る理由: 企業 WeChat グループロボットの markdown には 4096 バイトの上限があります（文字数ではありません）。
-// 中国語は 1 字 3 バイトです。バイト位置で切ると漢字が半分になり、不正な
-// UTF-8 になります。プラットフォームはメッセージ全体を拒否するか、文字化けの四角を出します。ここでは予算の位置から
-// 直前の rune 開始バイトまで戻します（utf8.RuneStart が継続バイト 0b10xxxxxx を判定します）。
+// Why it must cut on character boundaries: WeCom group-bot markdown has a hard limit of
+// 4096 **bytes** (not characters), and a CJK character takes 3 bytes. Slicing by raw bytes
+// would cut a multi-byte character in half and produce invalid UTF-8 - the platform either
+// rejects the whole message or shows garbage boxes. The approach here is to walk back from
+// the budget position to the nearest rune start byte (utf8.RuneStart detects continuation
+// bytes 0b10xxxxxx).
 //
-// max<=0 は制限なしです。切ったあとに省略記号を足します。max が省略記号より短いときは足しません。
+// max<=0 means unlimited. An ellipsis is appended after truncation, unless max is too small
+// to hold the ellipsis.
 func TruncateBytes(s string, max int) string {
 	if max <= 0 || len(s) <= max {
 		return s
@@ -22,7 +26,8 @@ func TruncateBytes(s string, max int) string {
 	budget := max - len(ellipsis)
 	suffix := ellipsis
 	if budget < 0 {
-		// max が省略記号より短いときは、省略記号を捨てて切るだけにします。結果が max を超えないようにします。
+		// max is shorter than the ellipsis: drop the ellipsis and truncate plainly, so the
+		// result does not end up exceeding max.
 		budget = max
 		suffix = ""
 	}
@@ -33,20 +38,22 @@ func TruncateBytes(s string, max int) string {
 	return s[:cut] + suffix
 }
 
-// OneLine は複数行のテキストを 1 行にします。空白をすべて畳み、文字数で切ります。
-// IM のタイトル行に使います。要約には改行が多く、そのまま表やタイトルへ入れるとレイアウトが壊れます。
-// max<=0 は長さの制限なしです。
+// OneLine collapses multi-line text into a single line: it folds all whitespace, then
+// truncates by character count. Used for the title line of IM messages - summaries often
+// contain newlines, and putting them straight into a table/title breaks the layout.
+// max<=0 means no length limit.
 func OneLine(s string, max int) string {
 	s = strings.Join(strings.Fields(s), " ")
 	return TruncateRunes(s, max)
 }
 
-// TruncateRunes は s を max 文字以下に切ります（バイトではありません）。超えたときは省略記号を足します。
-// max<=0 は制限なしです。
+// TruncateRunes truncates s to at most max characters (not bytes), appending an ellipsis
+// when it is exceeded. max<=0 means unlimited.
 //
-// TruncateBytes との違いはプラットフォームの単位です。企業 WeChat はバイト、Telegram は文字数です。
-// 単位を間違えてもエラーにはなりません。想定よりずっと短く切れるだけです（中国語は 1 字 = 3 バイトで、
-// 4096 バイトで切ると約 1365 字になります）。そのため両方の関数を残し、チャネルごとに選びます。
+// The difference from TruncateBytes is the platform's unit: WeCom limits by bytes, Telegram
+// by character count. Using the wrong unit raises no error, it only gets the message cut far
+// shorter than expected (1 CJK character = 3 bytes, so cutting 4096 by bytes leaves only
+// about 1365 characters), so both functions must stay and be chosen per channel.
 func TruncateRunes(s string, max int) string {
 	if max <= 0 {
 		return s
@@ -61,46 +68,56 @@ func TruncateRunes(s string, max int) string {
 	return string(runes[:max-1]) + ellipsis
 }
 
-// TruncateHTML は HTML 断片を文字数で切り、タグの途中を残しません。
+// TruncateHTML truncates an HTML fragment by character count and guarantees no half tag is
+// produced.
 //
-// HTML を文字数でそのまま切ると `<a href="htt` のような欠けたタグになり、プラットフォームのパーサは
-// エラーでメッセージ全体を拒否するか、その後の本文を属性値として飲み込みます。ここでは先に文字数で切り、
-// 末尾に閉じていない `<` があれば、その前まで戻します。
+// Truncating HTML by characters directly cuts out broken tags like `<a href="htt`; the
+// platform parser either errors out and rejects the whole message, or swallows the following
+// body as an attribute value. The approach here: truncate by characters first, then check
+// whether the tail has an unclosed `<`, and if so back up to before it.
 //
-// タグの対応は取りません（</b> の補完などはしません）。Telegram の HTML パーサは閉じていないタグを自動で閉じます。
-// 自分で対応を取るには、属性内の引用符、コメント、自己閉じタグを扱う必要があり、複雑さに対して得るものが小さいです。
+// No tag balancing (completing </b> and the like) is done: Telegram's HTML parser closes
+// unclosed tags automatically, while implementing balancing ourselves would mean handling
+// quotes in attributes, comments and self-closing tags - complexity out of proportion to
+// the benefit.
 func TruncateHTML(s string, max int) string {
 	if max <= 0 || len([]rune(s)) <= max {
 		return s
 	}
 	cut := TruncateRunes(s, max)
-	// 末尾が `<` で始まる断片（最後の `<` の後に `>` が無い）なら、`<` の前まで戻します。
+	// If the tail is a fragment starting with `<` (no `>` after the last `<`), back up to before the `<`.
 	if lt := strings.LastIndex(cut, "<"); lt >= 0 && !strings.Contains(cut[lt:], ">") {
 		cut = cut[:lt]
 	}
-	// 末尾が切れた HTML エンティティ（`&amp;` が `&amp` になるなど）も、同じように戻します。
-	// エンティティだけを認識するパーサでは、断片がメッセージ全体の拒否につながります。長さ上限を超える
-	// まとめメッセージは普通にあり、そのために通知全体を失う価値はありません。
+	// If the tail is a cut-off HTML entity (e.g. `&amp;` cut to `&amp`), back up as well.
+	// In a parser that only accepts whole entities, an entity fragment can get the **entire
+	// message** rejected - a digest message over the length limit is common anyway, and it
+	// is not worth losing the whole notification over this.
 	if amp := strings.LastIndex(cut, "&"); amp >= 0 && !strings.Contains(cut[amp:], ";") {
 		cut = cut[:amp]
 	}
 	return cut
 }
 
-// packItemCount は、予算内に完全な形で何件入るかを計算します。まとめメッセージを件単位で詰めるためです。
+// packItemCount computes how many items fit **in full** within the budget, so digest
+// messages can be packed by whole items.
 //
-// 件単位にする理由: 全文を描画してから切ると、後半の項目が消えます。
-// それでも配信記録は届いたことになります。メッセージを見ても配信履歴を見ても分からず、
-// 脆弱性が消えます。件単位で詰めると、入らなかった項目は保存されたまま次のバッチになり、
-// 呼び出し側が受け取る kept が、このメッセージで本当に届いた件数になります。
+// Why whole items rather than rendering everything and then truncating: truncation makes
+// the trailing items vanish into thin air while their delivery records are still marked as
+// delivered - invisible in the message, invisible in the delivery history, and the findings
+// are simply gone. With whole-item packing, the items that do not fit stay in the database
+// and become the next batch, and the kept the caller receives is the number of items this
+// message actually delivered.
 //
-// 引数: maxSize<=0 は制限なしです。reserve はメッセージの先頭と末尾に残す量です。
-// size が計量します（プラットフォームごとに単位が違います。企業 WeChat と DingTalk はバイト、Telegram は文字数です。
-// 単位を間違えてもエラーにはなりません。中国語のメッセージが上限よりずっと小さく圧縮されるだけです）。
-// render は idx 番目を実際のテキストにします。長さは内容で変わるので、見積もりでは足りません。
+// Parameters: maxSize<=0 means unlimited; reserve is the amount set aside for the message
+// head/tail; size does the measuring (platforms differ: WeCom/DingTalk by bytes, Telegram
+// by character count - the wrong unit raises no error, it only squeezes multi-byte messages
+// far below the limit); render turns item idx into its actual text - length varies with
+// content and cannot be estimated.
 //
-// 項目が残っていれば、少なくとも 1 を返します。1 件が極端に長くてもその 1 件は送り、呼び出し側の
-// 最終切り詰めで受けます。そうしないと、長い 1 件の脆弱性がバッチ全体をその場に止めます。
+// Returns at least 1 (as long as there are items). An extremely over-long single item must
+// still be sent, with the caller's final truncation as the safety net, otherwise one
+// over-long finding would keep the whole batch stuck forever.
 func packItemCount(items []Item, maxSize, reserve int, footer string, size func(string) int, render func(Item, int) string) int {
 	if maxSize <= 0 {
 		return len(items)
@@ -119,24 +136,27 @@ func packItemCount(items []Item, maxSize, reserve int, footer string, size func(
 	return len(items)
 }
 
-// byteSize / runeSize は packItemCount の 2 つの計量単位です。名前を付けると、呼び出し側に
-// 裸の func(s string) int クロージャが出ず、どちらの単位かが一目で分かります。
+// byteSize / runeSize are the two measuring units for packItemCount; they are named so call
+// sites do not carry bare func(s string) int closures, where it is hard to tell at a glance
+// which unit is in use.
 func byteSize(s string) int { return len(s) }
 func runeSize(s string) int { return utf8.RuneCountInString(s) }
 
-// assetLine は資産の一覧を 1 行の表示テキストにします。limit を超えた分は省き、総数を書きます。
-// 1 件の脆弱性が何十もの資産に紐づくことがあり、全部出すとメッセージが埋まります。
+// assetLine renders the asset list as one line of display text; beyond limit entries the
+// rest are omitted and the total is stated. A finding may be anchored to dozens of assets,
+// and listing them all would blow up the message.
 func assetLine(assets []string, limit int) string {
 	if len(assets) == 0 {
 		return ""
 	}
 	if limit <= 0 || len(assets) <= limit {
-		return strings.Join(assets, "、")
+		return strings.Join(assets, ", ")
 	}
-	return strings.Join(assets[:limit], "、") + " など " + itoa(len(assets)) + " 件"
+	return strings.Join(assets[:limit], ", ") + " and more, " + itoa(len(assets)) + " in total"
 }
 
-// itoa は strconv.Itoa の短い別名で、表示テキストの連結だけに使います。あちこちに strconv を import しないためです。
+// itoa is a short alias for strconv.Itoa, used only to assemble display text, to avoid
+// importing strconv everywhere.
 func itoa(n int) string {
 	if n == 0 {
 		return "0"

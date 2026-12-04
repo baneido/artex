@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 
 import { AlertTriangle, ShieldCheck } from "lucide-react";
+import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -15,6 +16,7 @@ import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
 
 export default function LoginPage() {
+  const { t } = useTranslation();
   const router = useRouter();
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -25,7 +27,7 @@ export default function LoginPage() {
   const [readToEnd, setReadToEnd] = useState(false);
   const termsBodyRef = useRef<HTMLDivElement>(null);
 
-  // 条項の末尾までスクロールしたとき（スクロール不要で全体が見える場合を含む）だけ「同意」を押せる。
+  // The "Agree" button is enabled only after scrolling to the bottom of the terms (including when everything fits without scrolling).
   function handleTermsScroll() {
     const el = termsBodyRef.current;
     if (!el) return;
@@ -34,18 +36,18 @@ export default function LoginPage() {
 
   useEffect(() => {
     if (!termsOpen) return;
-    // 開くときにリセットし、内容が1画面に収まりスクロールが発火しない場合も扱う。
+    // Reset when opened, and handle the case where the content is already shorter than one screen and cannot scroll.
     setReadToEnd(false);
     const el = termsBodyRef.current;
     if (el && el.scrollHeight <= el.clientHeight + 8) setReadToEnd(true);
   }, [termsOpen]);
 
   useEffect(() => {
-    // ログイン済みならメイン画面へ入る（静的エクスポートでは middleware がこの遷移を代行しない）。
+    // If already logged in, go straight to the main UI (static export has no middleware to do this redirect).
     const token = auth.getToken();
     if (token) {
-      // localStorage に資格情報が残っていても cookie は失われていることがある。先に同期してから新しいリクエストを出す。
-      // サーバー側ガードやルートキャッシュが、まだ checking のログインページへ戻さないようにする。
+      // localStorage may still hold credentials while the cookie is gone. Sync first, then issue a fresh request,
+      // so the server guard or route cache doesn't bounce the redirect back to a login page still in the checking state.
       auth.setToken(token);
       window.location.replace("/function/tasks");
       return;
@@ -55,14 +57,14 @@ export default function LoginPage() {
       .then(({ initialized }) => {
         if (!initialized) router.replace("/setup");
       })
-      .catch(() => setError("バックエンドに接続できません"))
+      .catch(() => setError("auth.backendUnavailable"))
       .finally(() => setChecking(false));
   }, [router]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!agreed) {
-      setError("先に「利用上の注意」を読んで同意してください");
+      setError("auth.agreementRequired");
       return;
     }
     setLoading(true);
@@ -72,7 +74,7 @@ export default function LoginPage() {
       auth.setToken(token);
       window.location.replace("/function/tasks");
     } catch {
-      setError("ユーザー名またはパスワードが正しくありません");
+      setError("auth.invalidCredentials");
     } finally {
       setLoading(false);
     }
@@ -81,7 +83,7 @@ export default function LoginPage() {
   if (checking) {
     return (
       <div role="status" className="flex min-h-dvh items-center justify-center text-muted-foreground">
-        ログイン状態を確認中…
+        {t("auth.checking")}
       </div>
     );
   }
@@ -103,24 +105,22 @@ export default function LoginPage() {
       <div className="flex w-full items-center justify-center bg-background p-8 lg:w-2/3">
         <div className="w-full max-w-md space-y-10 py-24 lg:py-32">
           <div className="space-y-4 text-center">
-            <h2 className="text-2xl font-medium tracking-tight">ログイン</h2>
-            <p className="mx-auto max-w-xl text-muted-foreground">
-              おかえりなさい。ARTEX を使うにはパスワードを入力してください
-            </p>
+            <h2 className="text-2xl font-medium tracking-tight">{t("auth.login")}</h2>
+            <p className="mx-auto max-w-xl text-muted-foreground">{t("auth.welcome")}</p>
           </div>
           <form onSubmit={handleSubmit} className="flex flex-col gap-4">
             <div className="space-y-1.5">
-              <Label htmlFor="username">ユーザー名</Label>
+              <Label htmlFor="username">{t("auth.username")}</Label>
               <Input id="username" value="ARTEX" readOnly className="bg-muted text-muted-foreground" />
             </div>
             <div className="space-y-1.5">
-              <Label htmlFor="password">パスワード</Label>
+              <Label htmlFor="password">{t("auth.password")}</Label>
               <Input
                 id="password"
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="パスワードを入力してください"
+                placeholder={t("auth.enterPassword")}
                 autoFocus
                 autoComplete="current-password"
               />
@@ -133,19 +133,19 @@ export default function LoginPage() {
                 className="mt-0.5"
               />
               <Label htmlFor="agree-terms" className="text-sm font-normal leading-relaxed text-muted-foreground">
-                次の内容を読み、同意します：
+                {t("auth.agreePrefix")}
                 <button
                   type="button"
                   onClick={() => setTermsOpen(true)}
                   className="mx-0.5 font-medium text-primary underline-offset-4 hover:underline"
                 >
-                  「利用上の注意」
+                  {t("auth.termsLink")}
                 </button>
               </Label>
             </div>
-            {error && <p className="text-sm text-destructive">{error}</p>}
+            {error && <p className="text-sm text-destructive">{t(error, { defaultValue: error })}</p>}
             <Button type="submit" className="w-full" disabled={loading || !password || !agreed}>
-              {loading ? "ログイン中..." : "ログイン"}
+              {loading ? t("auth.signingIn") : t("auth.login")}
             </Button>
           </form>
         </div>
@@ -158,10 +158,8 @@ export default function LoginPage() {
               <ShieldCheck className="size-5" />
             </div>
             <div className="space-y-0.5">
-              <DialogTitle className="text-base">ARTEX 利用上の注意および免責事項</DialogTitle>
-              <p className="text-xs text-muted-foreground">
-                バージョン v1.0 · 発効日 2026-09-18 · ログイン前に以下の条項をすべてお読みください
-              </p>
+              <DialogTitle className="text-base">{t("terms.title")}</DialogTitle>
+              <p className="text-xs text-muted-foreground">{t("terms.version")}</p>
             </div>
           </DialogHeader>
 
@@ -171,12 +169,8 @@ export default function LoginPage() {
             className="max-h-[60vh] space-y-5 overflow-y-auto px-6 py-5 text-sm leading-relaxed text-muted-foreground"
           >
             <p className="rounded-lg border bg-muted/40 p-3 text-foreground/80">
-              この「利用上の注意および免責事項」（以下"本規約"）は、お客様と ARTEX
-              プロジェクトの作者およびコントリビューターとの間で、本ソフトウェアの使用について取り決めるものです。使用前に各条項を慎重に読み、十分に理解してください。特に、太字や色付きで示した免責、責任の制限、禁止に関する条項にご注意ください。
-              <span className="font-medium text-foreground">
-                {" "}
-                本ソフトウェアをダウンロード、インストール、アクセス、その他の方法で使用した時点で、お客様は本規約を読み、理解し、そのすべてに拘束されることに同意したものとみなされます。
-              </span>
+              {t("terms.introduction")}
+              <span className="font-medium text-foreground"> {t("terms.acceptance")}</span>
             </p>
 
             <section className="space-y-1.5">
@@ -184,15 +178,9 @@ export default function LoginPage() {
                 <span className="flex size-5 items-center justify-center rounded-md bg-muted text-xs font-semibold text-muted-foreground">
                   1
                 </span>
-                第一条 · 定義とオープンソースライセンス
+                {t("terms.licenseTitle")}
               </h4>
-              <p className="pl-7">
-                本ソフトウェア（ARTEX）は GNU Affero General Public License
-                v3.0（AGPL-3.0）で公開されているオープンソースプログラムです。お客様は同ライセンスに従い、本ソフトウェアを自由に使用、複製、改変、配布できます。ただし、派生物（ネットワーク経由で第三者に提供するオンラインサービスを含む）も同じく
-                AGPL-3.0
-                ライセンスでオープンソースとし、対応する完全なソースコードを利用者に公開する必要があります。AGPL-3.0
-                の全文は同梱の LICENSE ファイルを正とします。
-              </p>
+              <p className="pl-7">{t("terms.license")}</p>
             </section>
 
             <section className="space-y-1.5">
@@ -200,11 +188,9 @@ export default function LoginPage() {
                 <span className="flex size-5 items-center justify-center rounded-md bg-muted text-xs font-semibold text-muted-foreground">
                   2
                 </span>
-                第二条 · 許可される使用範囲
+                {t("terms.scopeTitle")}
               </h4>
-              <p className="pl-7">
-                本ソフトウェアは、個人の学習、コードの研究、セキュリティ技術の原理の検討、およびお客様が自ら構築した隔離されたローカル環境での技術検証のためにのみ提供されます。学習、学術研究、コードレビューなど、攻撃や破壊を伴わない用途が対象です。本条で明示的に許可した場合を除き、本ソフトウェアを他の目的に使用することはできません。
-              </p>
+              <p className="pl-7">{t("terms.scope")}</p>
             </section>
 
             <section className="space-y-2">
@@ -213,23 +199,14 @@ export default function LoginPage() {
                   3
                 </span>
                 <AlertTriangle className="size-4" />
-                第三条 · 禁止行為
+                {t("terms.prohibitedTitle")}
               </h4>
               <ul className="ml-7 list-decimal space-y-1.5 rounded-lg border border-destructive/20 bg-destructive/5 p-3 pl-8 text-foreground/80 marker:text-destructive/70">
-                <li>
-                  いかなる Web
-                  サイト、オンラインサービス、他人または第三者が所有するネットワーク接続されたシステムに対しても、スキャン、探索、悪用、攻撃を行うことを固く禁じます（許可の有無や、お客様自身の資産であるかどうかを問いません）。
-                </li>
-                <li>
-                  本ソフトウェアを実際のペネトレーションテスト、攻防演習、レッドチーム/ブルーチーム演習、本番環境で使用することを固く禁じます。
-                </li>
-                <li>
-                  本ソフトウェアを不正侵入、データ窃取、恐喝、サービス拒否（DoS/DDoS）、その他の破壊的または犯罪的な活動に使用することを固く禁じます。
-                </li>
-                <li>
-                  本ソフトウェアおよびその出力に含まれる著作権、ライセンス、セキュリティに関する表示を削除、改ざん、回避することを固く禁じます。
-                </li>
-                <li>お客様の所在する国または地域の法律、法令、規制に違反する行為を固く禁じます。</li>
+                <li>{t("terms.noNetworkAttacks")}</li>
+                <li>{t("terms.noRealPentesting")}</li>
+                <li>{t("terms.noCrime")}</li>
+                <li>{t("terms.noTampering")}</li>
+                <li>{t("terms.noIllegalUse")}</li>
               </ul>
             </section>
 
@@ -238,12 +215,9 @@ export default function LoginPage() {
                 <span className="flex size-5 items-center justify-center rounded-md bg-muted text-xs font-semibold text-muted-foreground">
                   4
                 </span>
-                第四条 · 知的財産権
+                {t("terms.ipTitle")}
               </h4>
-              <p className="pl-7">
-                本ソフトウェアの著作権および関連する知的財産権は、プロジェクトの作者およびコントリビューターに帰属し、AGPL-3.0
-                ライセンスの定める範囲でお客様に相応の権利が付与されます。同ライセンスが明示的に付与する権利を除き、本規約は明示または黙示を問わず、他のいかなる権利もお客様に付与しません。
-              </p>
+              <p className="pl-7">{t("terms.ip")}</p>
             </section>
 
             <section className="space-y-1.5">
@@ -251,11 +225,9 @@ export default function LoginPage() {
                 <span className="flex size-5 items-center justify-center rounded-md bg-muted text-xs font-semibold text-muted-foreground">
                   5
                 </span>
-                第五条 · データとプライバシー
+                {t("terms.privacyTitle")}
               </h4>
-              <p className="pl-7">
-                本ソフトウェアはお客様自身でデプロイできるオープンソースプログラムです。作者は集中型のサービスを運営しておらず、お客様の利用データを収集またはアップロードしません。使用中に生成、処理、接触するすべてのデータはお客様自身が管理し、その適法性と安全性についてお客様が責任を負います。データの不適切な取り扱いから生じた結果は、お客様自身が負うものとします。
-              </p>
+              <p className="pl-7">{t("terms.privacy")}</p>
             </section>
 
             <section className="space-y-1.5">
@@ -263,14 +235,11 @@ export default function LoginPage() {
                 <span className="flex size-5 items-center justify-center rounded-md bg-muted text-xs font-semibold text-muted-foreground">
                   6
                 </span>
-                第六条 · コンプライアンスと法的責任
+                {t("terms.complianceTitle")}
               </h4>
               <p className="pl-7">
-                お客様は、所在する国または地域のサイバーセキュリティ、データセキュリティと個人情報保護、コンピューター犯罪などに関するすべての法令を自ら遵守するものとします（中国本土では「サイバーセキュリティ法」「データセキュリティ法」「個人情報保護法」および関連する司法解釈を含みますが、これらに限りません）。
-                <span className="font-medium text-foreground">
-                  {" "}
-                  お客様が上記の法令または本規約に違反したことで生じるすべての法的責任と結果は、お客様本人が単独で負うものとし、本ソフトウェアの作者およびコントリビューターは一切関係しません。
-                </span>
+                {t("terms.compliance")}
+                <span className="font-medium text-foreground"> {t("terms.responsibility")}</span>
               </p>
             </section>
 
@@ -279,12 +248,9 @@ export default function LoginPage() {
                 <span className="flex size-5 items-center justify-center rounded-md bg-muted text-xs font-semibold text-muted-foreground">
                   7
                 </span>
-                第七条 · 免責事項と責任の制限
+                {t("terms.disclaimerTitle")}
               </h4>
-              <p className="pl-7">
-                本ソフトウェアは"現状有姿（AS IS）"および"提供可能な範囲（AS
-                AVAILABLE）"で提供され、明示または黙示を問わず、いかなる保証も伴いません。これには商品性、特定目的への適合性、正確性、権利非侵害の保証を含みますが、これらに限りません。適用法が許す最大限の範囲で、本ソフトウェアの作者およびコントリビューターは、本ソフトウェアの使用または使用不能（使用方法が適切かどうかを問いません）から生じた直接的、間接的、偶発的、特別、結果的な損害について責任を負いません。これにはデータの消失、システムの損傷、業務の中断、利益の損失、法的紛争を含みますが、これらに限りません。
-              </p>
+              <p className="pl-7">{t("terms.disclaimer")}</p>
             </section>
 
             <section className="space-y-1.5">
@@ -292,18 +258,14 @@ export default function LoginPage() {
                 <span className="flex size-5 items-center justify-center rounded-md bg-muted text-xs font-semibold text-muted-foreground">
                   8
                 </span>
-                第八条 · 条項の変更と最終的な解釈
+                {t("terms.changesTitle")}
               </h4>
-              <p className="pl-7">
-                作者は、法令またはプロジェクトの発展上の必要に応じて、本規約を随時更新できます。更新後の版はプロジェクトとともに公開され、公表日から効力を生じます。本ソフトウェアの使用を続けた場合、改訂後の条項に同意したものとみなされます。法律が許す範囲で、本規約の最終的な解釈権はプロジェクトの作者に帰属します。本規約のいずれかの条項が無効と判断された場合でも、残りの条項の効力には影響しません。
-              </p>
+              <p className="pl-7">{t("terms.changes")}</p>
             </section>
           </div>
 
           <DialogFooter className="mx-0 mb-0 flex-col items-stretch gap-2 rounded-b-xl px-6 sm:flex-row sm:items-center sm:justify-between">
-            <p className="text-xs text-muted-foreground">
-              {readToEnd ? "すべての条項を確認しました" : "条項を最後までスクロールしてから確認してください"}
-            </p>
+            <p className="text-xs text-muted-foreground">{readToEnd ? t("terms.readAll") : t("terms.scrollToEnd")}</p>
             <DialogClose asChild>
               <Button
                 type="button"
@@ -313,7 +275,7 @@ export default function LoginPage() {
                   setError("");
                 }}
               >
-                すべての条項を読み、同意します
+                {t("terms.agreeAll")}
               </Button>
             </DialogClose>
           </DialogFooter>

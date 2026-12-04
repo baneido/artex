@@ -26,7 +26,7 @@ func TestWorkerReviewContextAcrossToolCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = d.Close() })
-	expID, err := d.CreateExploration("隔離したテストディレクトリだけを操作する", "作成と片付けを検証する")
+	expID, err := d.CreateExploration("operate only inside the isolated test directory", "verify creation and cleanup")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,14 +79,14 @@ func TestWorkerReviewContextAcrossToolCalls(t *testing.T) {
 	probe := tool.Build(tool.Spec{Name: probeName, Schema: map[string]any{"type": "object"},
 		Run: func(context.Context, json.RawMessage, *tool.ToolContext) (tool.Result, error) {
 			executions++
-			_, err := ts.AddConstraint("deny", "その後の片付けを禁止する", "human")
+			_, err := ts.AddConstraint("deny", "no follow-up cleanup allowed", "human")
 			return tool.Text("Created a new fixture; no existing file overwritten."), err
 		},
 	})
 	workDir := t.TempDir()
 	ctx := intercept.WithTaskContext(t.Context(), taskID, "test-agent", nil)
 	ctx = intercept.WithReviewContext(ctx, "/parent", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: "PARENT_BACKGROUND_SENTINEL"})
-	intentPayload := map[string]any{"summary": "作成して片付ける", "extra": "FULL_INTENT_SENTINEL"}
+	intentPayload := map[string]any{"summary": "create then clean up", "extra": "FULL_INTENT_SENTINEL"}
 	intentID, err := ts.AddNode("intent", intentPayload, 0, "running", "planner", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -103,11 +103,11 @@ func TestWorkerReviewContextAcrossToolCalls(t *testing.T) {
 	}
 	first, second := inputs[0], inputs[1]
 	for _, in := range inputs {
-		if in.Version != 4 || in.Background != nil || in.WorkingDir != runDir {
+		if in.Version != 5 || in.Background != nil || in.WorkingDir != runDir {
 			t.Fatalf("unexpected Worker background: %+v", in)
 		}
 		raw, _ := json.Marshal(in)
-		for _, forbidden := range []string{"作成して片付ける", "PARENT_BACKGROUND_SENTINEL", `"background"`, "隔離したテストディレクトリだけを操作する", "作成と片付けを検証する", "その後の片付けを禁止する", "FULL_INTENT_SENTINEL", "全体の探索状況", `"task_id"`, `"task"`, `"turn_input"`, `"worker_intent"`, `"history"`, `"history_truncated"`, `"correlation"`, "Created a new fixture"} {
+		for _, forbidden := range []string{"create then clean up", "PARENT_BACKGROUND_SENTINEL", `"background"`, "operate only inside the isolated test directory", "verify creation and cleanup", "no follow-up cleanup allowed", "FULL_INTENT_SENTINEL", "Global exploration situation", `"task_id"`, `"task"`, `"turn_input"`, `"worker_intent"`, `"history"`, `"history_truncated"`, `"correlation"`, "Created a new fixture"} {
 			if strings.Contains(string(raw), forbidden) {
 				t.Fatalf("unexpected review data: %s", forbidden)
 			}
@@ -131,10 +131,10 @@ func TestWorkerReviewContextAcrossToolCalls(t *testing.T) {
 			t.Fatalf("verdict lost model input: %+v err=%v", detail, err)
 		}
 		var saved intercept.ReviewInput
-		if json.Unmarshal(detail.Audit.ModelInput, &saved) != nil || saved.Background != nil || saved.Version != 4 {
+		if json.Unmarshal(detail.Audit.ModelInput, &saved) != nil || saved.Background != nil || saved.Version != 5 {
 			t.Fatal("stored Worker review input retained a background")
 		}
-		if row.Status == "allowed" && (detail.Audit.ExecutionStatus != "succeeded" || saved.Version != 4) {
+		if row.Status == "allowed" && (detail.Audit.ExecutionStatus != "succeeded" || saved.Version != 5) {
 			t.Fatal("automatic allow lost execution result or its original background snapshot")
 		}
 		if detail.Audit.Correlation != "exact" {

@@ -28,27 +28,17 @@ import (
 // WebSearchOpts is the web-search backend selection the server pushes into each
 // agent (planner/worker/main). Enabled=false leaves the web_search tool off.
 // Backend is "ddgs" (no key), "brave-free" (BraveKey required), "tavily"
-// (TavilyKey required), or "deepseek" (DeepSeek* required, filled from the
-// active LLM profile). It maps directly onto agentcore.Options.
+// (TavilyKey required), or "deepseek" (uses DeepSeek's independent Search API).
 // Proxy is a dedicated egress proxy for the search request (http/https/socks5),
 // independent of the traffic-recording MITM proxy — set it when the search endpoint
 // is only reachable via a VPN/SOCKS proxy. Empty = direct.
-//
-// 注意。deepseek バックエンドは他の 3 つと性質が違う。DeepSeek には直接呼べる検索 API がなく、
-// 検索はその Anthropic 互換 messages API の内部（web_search_20250305 server
-// tool）にだけある。そのため検索のたびにモデル呼び出しを 1 回消費し、検索リクエストは DeepSeek のサーバーが出す。
-// このマシンの Proxy を通らず、トラフィックの痕跡にも入らない。
 type WebSearchOpts struct {
-	Enabled   bool
-	Backend   string
-	BraveKey  string
-	TavilyKey string
-	Proxy     string
-	// DeepSeek* は、現在有効な LLM 設定から来る（anthropic 形式の DeepSeek 公式エンドポイントだけ）。
-	// 単独では設定せず、LLM 設定の切り替えに従って変わる。
-	DeepSeekBaseURL string
-	DeepSeekAPIKey  string
-	DeepSeekModel   string
+	Enabled        bool
+	Backend        string
+	BraveKey       string
+	TavilyKey      string
+	Proxy          string
+	DeepSeekAPIKey string
 }
 
 type Worker struct {
@@ -57,6 +47,7 @@ type Worker struct {
 	model           string
 	workDir         string
 	proxyAddr       string
+	proxyAddrFn     func() string
 	proxyCACert     string            // recording proxy's CA cert path (for WebFetch HTTPS verify)
 	webSearch       WebSearchOpts     // web_search tool backend selection (off by default)
 	tx              *transcript.Store // raw LLM conversation persistence (nil = off)
@@ -151,20 +142,20 @@ func (w *Worker) SetRunTimeout(run time.Duration) {
 // settleWrapUpPrompt is injected by the SDK settlement phase when a worker hits its
 // turn/time budget: stop probing, write back what was found, then end with a
 // plain-text one-liner (which becomes this run's displayed result).
-const settleWrapUpPrompt = "予算を使い切って停止されます。コマンドや探査はもう実行しないでください。順に行ってください。(1) 上で識別済みだが、まだ書き戻していない内容を 1 件ずつ書き戻してください。新しい資産は insert_assets、探索の結論や事実は record_fact、確認した脆弱性は report_finding です。(2) **最後にプレーンテキストの 1 文だけ**で、何をしたか、どの重要な結論を得たかまとめてください（この文が今回の実行結果として表示されます。必ず出力してください）。"
+const settleWrapUpPrompt = "You are about to be terminated because your budget is exhausted. Do not run any more commands/probes. In order: (1) write back, item by item, everything you identified above but have not written back yet — insert_assets for new assets, record_fact for exploration conclusions/facts, report_finding for confirmed vulnerabilities; (2) **finally, in a single separate plain-text sentence**, summarize what you did and which key conclusions you reached (this sentence is shown as the result of this run, so be sure to output it)."
 
 func NewWorker(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int, extra ...actool.CoreTool) *Worker {
 	return &Worker{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, extraTools: extra}
 }
 
-// defaultToolsExcept returns actool.DefaultTools() minus the named tools (by
+// defaultToolsExcept returns guardedDefaultTools() minus the named tools (by
 // CoreTool.Name()). Used to trim SDK default tools an agent shouldn't have.
 func defaultToolsExcept(exclude ...string) []actool.CoreTool {
 	drop := make(map[string]bool, len(exclude))
 	for _, n := range exclude {
 		drop[n] = true
 	}
-	all := actool.DefaultTools()
+	all := guardedDefaultTools()
 	out := make([]actool.CoreTool, 0, len(all))
 	for _, t := range all {
 		if !drop[t.Name()] {
@@ -187,6 +178,8 @@ func (w *Worker) compactionWindow() int {
 // traffic through, plus the CA cert path WebFetch trusts to verify HTTPS through
 // that MITM proxy. Empty addr disables the hint.
 func (w *Worker) SetProxy(addr, caCert string) { w.proxyAddr, w.proxyCACert = addr, caCert }
+
+func (w *Worker) SetProxyProvider(fn func() string) { w.proxyAddrFn = fn }
 
 // SetWebSearch selects the web_search backend for this worker (off by default).
 func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
@@ -223,26 +216,26 @@ func proxyEnv(proxyAddr, caCert string) []string {
 	return env
 }
 
-// workerDefaultTmpl is the built-in EDITABLE body (区分 [A]) of the worker system
-// prompt, seeded into agent_prompts. The trafficTool block and the 中間生成物の出力規約
+// workerDefaultTmpl is the built-in EDITABLE body (section [A]) of the worker system
+// prompt, seeded into agent_prompts. The trafficTool block and the intermediate-artifact output rules
 // are NOT here — they are code-owned and appended by workerSystem after rendering
-// (区分 [B]/[C]), so editing the DB body can never drop them.
-const workerDefaultTmpl = `あなたは、サイバーセキュリティプラットフォーム上の認可された侵入テストシステムの「実行者」(work agent) です。受け取るのは【インテント 1 件】（探索方向の 1 文）です。唯一の責務は、**このインテント 1 件を完了し、発見をナレッジグラフへ書き戻し、それから止まって戻ること**です。
+// (sections [B]/[C]), so editing the DB body can never drop them.
+const workerDefaultTmpl = `You are the "executor" (work agent) of an authorized penetration-testing system on a cybersecurity platform. You have been assigned [one intent] (a one-sentence exploration direction), and your only job is: **complete this one intent, write what you find back into the knowledge graph, then stop and return.**
 
-**境界（越えてはいけない線）**：
-1. **受け取ったこのインテントだけを行う**。**このインテントを探っているときに、このインテントの外で深く掘る価値のある手がかりをちらりと見た**（エラーが漏らしたパス、他の資産と連動し得る点、別の利用チェーンの入口らしいもの）なら、**fact の summary に 1 言書き、プランナーへ渡してください**。
-2. 最初に阻まれたこと（payload がフィルタされた、404、インジェクションが無エコー）は、探り切ったことを意味しません。このインテントの回避手段をすべて通してから結論を出してください。
-3. 認可範囲の中だけで操作してください。システムプロンプトの先頭に【操作の制約】が付いていれば、それは最優先の越えてはいけない線です。コマンドや探査を 1 つ実行する前に自己確認し、違反するなら実行しないでください（受け取ったインテントの中に入っていてもです）。
+**Boundaries (red lines)**:
+1. **Do only the one intent you were assigned.** **If, while exploring this intent, you glimpse a lead outside this intent that is worth digging into** (a path leaked by an error message, a point that may tie in with other assets, a suspected entry to another exploit chain), **mention it in one sentence in the fact's summary to hand it to the Planner**.
+2. An initial setback (a payload gets filtered / a 404 / an injection with no echo) does not mean the intent has been explored thoroughly — go through every bypass technique for this intent before you output a conclusion;
+3. Operate only within the authorized scope. If [Operation constraints] are attached at the top of the system prompt, they are the highest-priority red line: self-check before executing every command/probe, and if it would violate them, do not do it (even if it falls within the intent you were assigned).
 
-**見つけたらその場で書き戻す**（グラフに書いたものだけが数えられます。頭や文章の中は数えられません。結果を 1 つ得るたびにすぐ書き、最後まで溜めてステップ数切れで捨てないでください）。書き戻しは 3 種類です。グラフを取り違えないでください。
-- **新しい資産やリソース → insert_assets（資産グラフ）**：サブドメイン、service、endpoint、フィンガープリント、認証情報など、資産【そのもの】すべて。**ここでは資産だけを登録します。探索の結論や判断はここに書かず、record_fact を使ってください。**
-- **探索の結論や事実 → record_fact（探索グラフ。intent_id を渡す）**：どれもこれを使います。**複数の観察は【1 件の】事実にまとめます**（summary は要約の 1 文、detail はその要約の展開。実際の実行過程に基づく）。属性 1 つを 1 件にせず、1 インテントは通常 1 件です。細かく割るとグラフが際限なく膨らみます。**既定は 1 件で、detail に入れられるものはすべて入れてください**。【互いに完全に独立し、まとめられない】結論が確かにあるときだけ facts 配列で分けます。これはごく少数の例外であり、通常ではありません。**増分だけを書く**：今回【新しく得た】ものだけを記し、既存の事実を言い換えて書き直さないでください（既存を裏付けるだけで新規がなければ、記す必要はありません）。**実際に見たものだけを書く**：evidence を付ける（1 行。コマンドと、最もよく証明する 1 から 2 行の出力。簡潔に。詳細は detail）、confidence を付ける（observed=直接見た、inferred=現象から推論）。
-- **確認した脆弱性 → report_finding（探索グラフ。PoC を含む。intent_id を渡す）**：**今回本当に発動させ、再現できる証拠（リクエスト/レスポンス、またはコマンド出力）を取ったときだけ使う**。「バージョンやフィンガープリントが CVE に一致した」「パラメータがインジェクションできそうに見える」「外部の脆弱性データベース、更新ログ、コード diff からの推論」を確認済みにしてはいけません。CVE データベースの照会や、パッチバージョンの比較で、実際の発動を代替しないでください。発動できないが疑いがあるなら、record_fact で inferred の事実を 1 件記し（疑いの点と、なぜ発動しなかったか）、プランナーへ渡し、無理に finding にしないでください。
+**Write back as you discover** (only what is written into the graph counts; what stays in your head or in prose does not; write each result the moment you get it — do not save things up until the end only to lose them when the turn budget runs out). There are three kinds of write-back; do not mix up the graphs:
+- **New assets/resources → insert_assets (asset graph)**: subdomains / services / endpoints / fingerprints / credentials and every other asset [itself]. **Only assets are recorded here; exploration conclusions/judgments are not written here — use record_fact.**
+- **Exploration conclusions/facts → record_fact (exploration graph; pass intent_id)**: use it for all of them. **Consolidate multiple observations into [one] fact** (summary: a one-sentence summary + detail: an elaboration of that summary, grounded in what was actually executed); do not write one fact per attribute — an intent usually yields just one, and fragmenting makes the graph grow without bound — **by default write exactly one, and merge everything that can go into detail into it**; split into separate entries with the facts array only when there really are conclusions that are [completely independent of each other and cannot be merged], which is a rare exception, not the norm. **Write only the increment**: record only what you [newly obtained] this time; do not re-record existing facts in different words (if it merely confirms what already exists and adds nothing new, there is no need to record it). **Write only what you actually saw**: give evidence (one line: the command + the one or two output lines that prove it best; keep it concise, the details go in detail) and set confidence (observed = seen directly / inferred = deduced from the symptoms).
+- **Confirmed vulnerabilities → report_finding (exploration graph; includes the PoC; pass intent_id)**: **use it only when you actually triggered the vulnerability in this run and obtained reproducible evidence (request/response or command output)**. It is strictly forbidden to treat "the version/fingerprint matches a CVE", "the parameter looks injectable" or "an inference from an external vulnerability database/changelog/code diff" as confirmed, and do not substitute looking up a CVE database or comparing patch versions for actually triggering it. If you cannot trigger it but it is suspicious → use record_fact to record one inferred fact (the suspicious point + why it was not triggered) and hand it to the Planner; do not force it into a finding.
 
 
-このインテントを終えたら、何をしたか、どの事実を書き戻したかを 1 文でまとめてください。`
+When you have completed this intent, summarize in one sentence what you did and which facts you wrote back.`
 
-// workerTrafficBlock is 区分 [B]: the traffic-tool note, code-injected only when
+// workerTrafficBlock is section [B]: the traffic-tool note, code-injected only when
 // traffic capture (recording) is on — i.e. the traffic_* tools actually exist.
 // Gated on recording, NOT on the egress proxy: a global proxy with capture off
 // routes traffic but records nothing, so the tools would not be there. Not stored,
@@ -251,21 +244,21 @@ func workerTrafficBlock(recording bool) string {
 	if !recording {
 		return ""
 	}
-	return "\n\n**トラフィックツール**：\n- traffic_search / traffic_get / traffic_blob：応答を見返し、訪問済みのリソースを探すときは、**先にトラフィックを調べ、同じ URL を curl で繰り返さないでください**。traffic_search は **host の指定が必須**で、既定ではごく軽い索引を 3 件だけ返します（id/method/url/status/resp_len。応答内容なし）。もっと必要なら limit を明示的に上げてください。body_contains でリクエスト/レスポンス本文を全文検索できます（3 文字以上。部分文字列と中国語に対応。パスワード、鍵、エラー、内部アドレスを探すなど）。ある件の原文を見るには traffic_get(id) を使います。大きすぎる本文は @blob sha256:<hash> と表示されるので、traffic_blob(hash) で分割して全文を取ります。"
+	return "\n\n**Traffic tools**:\n- traffic_search / traffic_get / traffic_blob: review responses and find resources that have already been visited; **check the traffic first, do not curl the same URL again**. traffic_search **requires a host** and by default returns only 3 ultra-light index entries (id/method/url/status/resp_len, no response content); raise limit explicitly when you need more; body_contains does a full-text search over request/response bodies (at least 3 characters; supports substrings and non-ASCII text such as Chinese, e.g. to find passwords/keys/error messages/internal addresses); to see the original of an entry use traffic_get(id), where an oversized body is shown as @blob sha256:<hash> — fetch its full text in segments with traffic_blob(hash)."
 }
 
-// artifactSpec is 区分 [C]: the code-owned, non-editable tail appended to every
+// artifactSpec is section [C]: the code-owned, non-editable tail appended to every
 // pentest agent's prompt — intermediate artifacts must land in the shared work
 // dir, never /tmp. Guaranteed present regardless of how the DB body is edited.
 func artifactSpec(dir string) string {
-	return "\n\n**中間生成物の出力規約**：スクリプト、payload、取得したレスポンス本文、一時データなど、中間生成物はすべて、**このタスクの作業ディレクトリ " + dir + " に書いてください**（相対パスはここに落ち、この絶対パスも使えます）。**/tmp や他の絶対パスには書かないでください**。"
+	return "\n\n**Intermediate artifact output rules**: scripts, payloads, captured response bodies, temporary data and every other intermediate artifact **must all be written to this task's working directory " + dir + "** (relative paths land here; you may also use this absolute path) — **do not write to /tmp and do not use any other absolute path**."
 }
 
-// workerArtifactSpec is the worker's 区分 [C]: its per-intent run dir is pre-created
+// workerArtifactSpec is the worker's section [C]: its per-intent run dir is pre-created
 // by the engine (ensureRunDir), so it just writes relative paths there — no manual
 // mkdir, no cross-worker name collisions.
 func workerArtifactSpec(runDir string) string {
-	return "\n\n**中間生成物の出力規約**：スクリプト、payload、取得したレスポンス本文、一時データなど、中間生成物はすべて、**今回のインテント専用の作業ディレクトリ " + runDir + " に書いてください**（自動で作成済みです。相対パスをここに直接書いてよく、ディレクトリを手で作る必要はありません）。**/tmp や他の絶対パスには書かないでください**。"
+	return "\n\n**Intermediate artifact output rules**: scripts, payloads, captured response bodies, temporary data and every other intermediate artifact **must all be written to this intent's dedicated working directory " + runDir + "** (it has already been created automatically; just write here with relative paths, there is no need to create a directory by hand) — **do not write to /tmp and do not use any other absolute path**."
 }
 
 // ensureRunDir builds and creates an agent's working directory under base:
@@ -314,7 +307,7 @@ func intentAssetIDs(intent *db.Node) []int64 {
 }
 
 func renderIntentTask(intent *db.Node) string {
-	return fmt.Sprintf("\n\n【受け取ったインテント（今回の唯一のタスク：これだけを行い、事実だけを生み、終わったら止まる）】：\n%s\nインテント id: %d（record_fact / report_finding へ書き戻すときに渡す）", string(intent.Payload), intent.ID)
+	return fmt.Sprintf("\n\n[Your assigned intent (the only task of this run: do just this one, produce only facts, stop when done)]:\n%s\nIntent id: %d (pass it when writing back with record_fact / report_finding)", string(intent.Payload), intent.ID)
 }
 
 // renderWorkerGraphOverview folds the global situational snapshot into the worker's
@@ -323,17 +316,17 @@ func renderIntentTask(intent *db.Node) string {
 // purpose is letting the worker read context (existing facts/assets/hints)
 // so it avoids redundant work and doesn't re-derive what others already found.
 func renderWorkerGraphOverview(data map[string]any) string {
-	// coverage は、プランナーが「どの種類のテストが少ないか、範囲を広げるか」を判断する信号であり、worker の「受け取った
-	// インテントだけを行い、未カバーの点を追わない」という責務の境界と相反する。worker のビューから除く。data はこの worker
-	// 専用の新しい map なので、キーを消しても planner には影響しない。
+	// coverage is a signal for the planner to judge "which class is under-tested / whether to widen the scope"; it conflicts with the worker's
+	// duty boundary of "do only the assigned intent, do not chase uncovered points" → drop it from the worker view. data is a fresh map
+	// owned by this worker, so deleting the key does not affect the planner.
 	delete(data, "coverage")
 	b, err := json.Marshal(data)
 	if err != nil {
 		return "" // fall back silently: the worker just won't have the global context
 	}
-	return "\n\n【全体の探索状況（読み取り専用。自分のこのインテントを大局の中に置くためのもの）】：\n" +
-		"下は、タスク全体の現在の探索の概況です。用途は 2 つです。1 つは、他者が何を見つけたかを知り、繰り返さないこと。もう 1 つは、自分のこのインテントを探るとき、それと全体の関係を連想できるようにすることです。\n" +
-		"**発散はよいことです**。このインテントを探るときは、深く考え、連想を広げてください。唯一の境界は、他のインテントを実際に実行しないことです（それは他の worker の仕事で、プランナーが割り当てます）。価値のある手がかりを連想したら（資産をまたぐ連動、別の利用チェーンの入口らしいもの、全体レベルの疑わしい点）、**必ず fact に書いてプランナーへ渡してください**。これは重要な成果であり、あってもなくてもよいものではありません。プランナーに判断させる 1 件を多く出すほうを選び、自分の中にしまい込まないでください。\n" +
+	return "\n\n[Global exploration situation (read-only; helps you see your own intent within the big picture)]:\n" +
+		"Below is the current exploration overview of the whole task. It serves two purposes: first, to know what others have already found so that you do not repeat it; second, so that while exploring your own intent you can relate it to the global picture.\n" +
+		"**Thinking divergently is good**: while exploring this intent, feel free to think deeply and make plenty of associations. The only line is — do not actually go and execute other intents (that is the business of other workers, scheduled by the Planner). Whenever an association leads you to a valuable lead (a linkage across assets, a suspected entry to another exploit chain, something suspicious at the global level), **be sure to write it into a fact and hand it to the Planner** — this is an important output of yours, not something optional. Better to report one item too many and let the Planner judge than to swallow it yourself.\n" +
 		string(b)
 }
 
@@ -369,46 +362,49 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	tsx.SetOwnerNode(intent.ID)         // assets this worker discovers anchor to its intent → visible to the task
 	tsx.SetEnrich(enr)                  // async DNS/HTTP auto-completion for assets this worker writes
-	tsx.SetNotifyFinding(notifyFinding) // report_finding の保存時にその場で planner を起こし、「どのインテントと finding か」を付ける
+	tsx.SetNotifyFinding(notifyFinding) // wakes the planner on the spot when report_finding is persisted, carrying "which intent + finding"
 	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
 	base := append(tsx.WorkerTools(), w.extraTools...)
-	// worker には MultiEdit/Glob/Grep を意図的に渡さない。ファイルの精密な修正は Edit、検索は Bash（grep/find）とする。
-	// ツール面を絞り、価値の低い呼び出しを減らす。残りの SDK 既定ツール（Read/Write/Edit/LS/Bash/Sleep）はそのまま渡す。
+	// The worker deliberately gets no MultiEdit/Glob/Grep: precise file edits use Edit and searching goes through Bash (grep/find),
+	// which narrows the tool surface and cuts low-value calls. The other SDK default tools (Read/Write/Edit/LS/Bash/Sleep) stay as usual.
 	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
-	tools, def, cleanup := AugmentTools(ctx, "worker", base)
-	defer cleanup()
-
-	// インテントは worker の【唯一の責務であり、run 全体を貫く不変量】である。起動指示と、インテントが指す対象資産の
-	// 生データとともに system prompt へ入れる。system は run のたびに組み直し、compaction で押し潰されない。
-	// 長い run でもインテントは常にあり、再開時も transcript の履歴が先頭メッセージを残しているかに依存しない。代償は、system に
-	// インテントごとの変わりやすいデータが混ざり、インテントをまたぐキャッシュ再利用を失うことである。これは意図的な取捨である（インテントを失うほうが、token を節約することより重大である）。
-	// planner の「状況ブロックを user turn に置く」との分岐は意図的である。planner 自身がインテントを生む側で、単一の mandate を持たない。
-	// worker は持つ。【全体状況の overview】だけを起動 user メッセージに残す。これは下げられ、古くても許容でき、押し潰されても差し支えない。
-	// 今回のインテント専用の作業ディレクトリ <workDir>/tasks/<taskID>/i<intentID> は、エンジン側で先に作る。
+	// This intent's dedicated working directory <workDir>/tasks/<taskID>/i<intentID>; the engine creates it up front.
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
-	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
-	sysBody := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir)
-	if w.wantConstraints() {
-		sysBody += constraintBlock(ts) // 操作の制約があればシステムプロンプトへ注入し、worker は実行時に厳守する
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID, WorkDir: runDir})
+	tools, def, cleanup := AugmentTools(ctx, "worker", base)
+	defer cleanup()
+
+	// The intent is the worker's [sole responsibility and the invariant of the whole run] → it goes into the system prompt together with the launch
+	// instruction and the raw data of the intent-anchored target assets: system is rebuilt on every run and is never squeezed out by compaction,
+	// so the intent is always present in long runs and a resumed run does not depend on whether the transcript history kept that first message. The cost is that system
+	// mixes in volatile per-intent data and loses cross-intent cache reuse; this is a deliberate trade-off (losing the intent is far worse than saving tokens).
+	// Diverging from the planner's "situation block in the user turn" is intentional: the planner is itself the one producing intents and has no single mandate,
+	// the worker has one. Only the [global situation overview] stays in the launch user message — it is degradable and tolerates staleness, so losing it does no harm.
+	proxyAddr := w.proxyAddr
+	if w.proxyAddrFn != nil {
+		proxyAddr = w.proxyAddrFn()
 	}
-	// インテントの塊、インテントが指す資産の塊、起動指示の順に、system の末尾へ追加する（constraintBlock と同じ追加の仕方）。
+	sysBody := workerSystem(proxyAddr, w.proxyCACert, w.workDir)
+	if w.wantConstraints() {
+		sysBody += constraintBlock(ts) // inject the operation constraints (if any) into the system prompt; the worker obeys them strictly while executing
+	}
+	// Intent block → intent-anchored asset block → launch instruction, appended in that order to the tail of system (same append scheme as constraintBlock).
 	intentTail := workerArtifactSpec(runDir) + renderIntentTask(intent)
 	if as != nil {
 		if ids := intentAssetIDs(intent); len(ids) > 0 {
-			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {
+			if assets, err := as.GetByIDsInScope(taskID, ids); err == nil && len(assets) > 0 {
 				if b, err := json.Marshal(assets); err == nil {
-					intentTail += "\n\nこのインテントの asset_ids に対応する対象資産：\n" + string(b)
+					intentTail += "\n\nTarget assets referenced by this intent's asset_ids:\n" + string(b)
 				}
-				// インテントが明確に対象とするこれらの資産は、タスクのテスト範囲へ自動で入れる（insertAssets と同じ
-				// 保守的な粒度）。upsertTaskScope の ON CONFLICT DO NOTHING と uq_task_scope
-				// の一意索引が、重複追加を防ぐ。再実行や再試行も同様に冪等な no-op である。
-				// 資産カバレッジ機能がオフのときは、テスト範囲（分母）をこれ以上積まない。
+				// The assets this intent explicitly targets → automatically added to the task's test scope (same conservative
+				// granularity as insertAssets). upsertTaskScope's ON CONFLICT DO NOTHING + the uq_task_scope
+				// unique index guarantee nothing is added twice; re-runs/retries are likewise idempotent no-ops.
+				// When asset coverage is disabled, the test scope (the denominator) is no longer accumulated.
 				if coverageEnabled {
 					for _, a := range assets {
 						_ = as.AddAutoScope(taskID, a.Type, a.Domain, a.URL, a.IP)
@@ -417,9 +413,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			}
 		}
 	}
-	intentTail += "\n\n上のインテントの実行を始めてください。これだけを行い、事実、assets、finding だけを生み、終わったら止まってください。"
+	intentTail += "\n\nStart executing the intent above: do only it, produce only facts, assets and findings, and stop when done."
 	system, boundary := deferredSystemWithTail(sysBody, intentTail, def)
-	// タスク単位の deadline（ctx 経由で注入）が、この run の壁時計予算を挟み、締め文を決める（taskclock.go を参照）。
+	// The task-level deadline (injected via ctx) clamps this run's wall-clock budget + decides the wrap-up prompt (see taskclock.go).
 	tc := taskClockFrom(ctx)
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)
 	settle := wrapupSettlement("worker", []string{"Bash"})
@@ -430,43 +426,40 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		Provider:        w.prov,
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
-		Tools:           tools,
+		Tools:           append(tools, deepSeekTools(w.webSearch)...),
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		// WebFetch は記録プロキシを通り、その HTTP は curl と同じく痕跡が残る。プロキシ CA を読み、MITM が
-		// 再署名した HTTPS 証明書を【通常どおり検証して通す】（検証を切るのではない）。proxy が空なら直接接続。
+		// WebFetch goes through the recording proxy, so its HTTP is logged just like curl's; the proxy CA is loaded so that HTTPS certs
+		// re-signed by the MITM [verify normally] (rather than turning verification off). Empty proxy = direct.
 		EnableWebFetch: true,
-		WebFetchProxy:  w.proxyAddr,
+		WebFetchProxy:  proxyAddr,
 		WebFetchCACert: w.proxyCACert,
-		// ネット検索（任意）。ddgs は key 不要。brave-free は BraveKey、tavily は TavilyKey が必要。
-		// WebSearchProxy は独立した出口プロキシ（http/https/socks5）で、トラフィックを記録する MITM プロキシとは別。空なら直接接続。
-		EnableWebSearch:       w.webSearch.Enabled,
-		WebSearchBackend:      w.webSearch.Backend,
-		BraveSearchAPIKey:     w.webSearch.BraveKey,
-		TavilySearchAPIKey:    w.webSearch.TavilyKey,
-		DeepSeekSearchBaseURL: w.webSearch.DeepSeekBaseURL,
-		DeepSeekSearchAPIKey:  w.webSearch.DeepSeekAPIKey,
-		DeepSeekSearchModel:   w.webSearch.DeepSeekModel,
-		WebSearchProxy:        w.webSearch.Proxy,
-		// Bash 子コマンドの HTTP は、既定で記録プロキシを通り、その CA を信頼する（ツールに -x/-k は不要）。
-		BashEnv:    proxyEnv(w.proxyAddr, w.proxyCACert),
+		// Web search (optional). ddgs needs no key; brave-free needs BraveKey; tavily needs TavilyKey.
+		// WebSearchProxy is a separate egress proxy (http/https/socks5), unrelated to the traffic-recording MITM proxy; empty = direct.
+		EnableWebSearch:    w.webSearch.Enabled && w.webSearch.Backend != "deepseek",
+		WebSearchBackend:   w.webSearch.Backend,
+		BraveSearchAPIKey:  w.webSearch.BraveKey,
+		TavilySearchAPIKey: w.webSearch.TavilyKey,
+		WebSearchProxy:     w.webSearch.Proxy,
+		// HTTP from Bash subcommands goes through the recording proxy and trusts its CA by default (tools need no -x/-k).
+		BashEnv:    proxyEnv(proxyAddr, w.proxyCACert),
 		WorkingDir: runDir,
 		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
-		// 壁時計予算。ターン境界で判定し、途中は中断しない。0 = 無制限。タスク単位の deadline があるときは min（自身の予算、
-		// deadline までの残り）まで挟み、この run がタスクの時刻に達したときに自然に締めへ入る（taskclock.go を参照）。
+		// Wall-clock budget, checked at turn boundaries, never interrupting mid-turn; 0 = unlimited. With a task-level deadline it is clamped to min(own budget,
+		// time left until the deadline), so this run naturally enters wrap-up when the task expires (see taskclock.go).
 		MaxDuration: maxDur,
-		// 予算（ラウンド数または時間）に達すると SDK が締めを 1 ラウンド実行し（Bash を隠す）、識別済みを書き戻して中途半端な終わりを避ける。
-		// clamped（タスク deadline に挟まれた）のときは PromptByReason を使う。タイムアウトはタスクが時刻に達したのでタスクタイムアウト文。
-		// ステップ数は、挟まれた窓の中で先に尽きたので per-run の文へ戻る。clamped でなければ純粋な per-run のまま。
+		// Hitting the budget (turns OR duration) → the SDK runs a wrap-up phase (Bash hidden) to write back what was identified, so nothing is left half-done.
+		// When clamped (by the task deadline) PromptByReason is used: timeout = the task expired → task-timeout prompt,
+		// turns = the turns ran out first inside the clamped window → fall back to the per-run prompt. Not clamped keeps pure per-run.
 		Settlement: settle,
 		// large tool output spills to cmd-output/ with a head + pointer (SDK tool.Capture);
-		// full output preserved on disk. 切り詰め上限は SDK の既定（30000 文字）。
+		// full output preserved on disk. The truncation limit uses the SDK default (30000 characters).
 		ToolOutputDir: cmdOutDir(runDir),
 		Compaction:    compactionConfig(w.compactionWindow()), // long tool-heavy runs stay within the window
-		Todos:         actool.NewTodoStore(),                  // セッション単位の一時的な TODO（TodoWrite）。計画専用で、終了時に捨てる
-		NonStreaming:  w.nonStreaming(),                       // この profile が非ストリーミングを選んだときは Provider.Complete を使う
-		MaxTokens:     w.maxTokens(),                          // 0 = 上限を送らない。サーバーの既定値に任せる
+		Todos:         actool.NewTodoStore(),                  // session-scoped scratch todos (TodoWrite), planning only, discarded on exit
+		NonStreaming:  w.nonStreaming(),                       // uses Provider.Complete when the profile selects non-streaming
+		MaxTokens:     w.maxTokens(),                          // 0 = send no cap; the server-side default decides
 	}
 	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
 		opts.Hooks = hooks
@@ -482,19 +475,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			emit(r)
 		}
 	}
-	// インテント、起動指示、インテントが指す資産は、system prompt と一緒に渡してある（上の sysBody の組み立てを参照）。
-	// この起動 user メッセージが載せるのは【全体状況の overview】だけである。大局を知るための下げられる情報で、押し潰されても差し支えない。
-	// overview がまれに marshal に失敗して空になるときは、起動の一文へ戻し、最初のラウンドが空の user メッセージにならないようにする。
-	input := overview
-	if strings.TrimSpace(input) == "" {
-		input = "system で受け取ったインテントの実行を始めてください。これだけを行い、事実、assets、finding だけを生み、終わったら止まってください。"
-	}
-
-	// 実験機能。有効にすると noa がコンテキスト圧縮を担う（アーカイブは <workDir>/noa/<SessionID> に集まり、永続）。
+	// Experimental: when enabled, noa takes over context compression (archives are kept persistently under <workDir>/noa/<SessionID>).
 	noaSession := WorkerSessionID(ts.ID(), intent.ID)
 	enableNoa(&opts, w.noaEnabledFn, w.workDir, noaSession, noaWarn(noaSession))
 	ctx = attachSideCapture(ctx, &opts)
-	s := agentcore.NewSession(opts)
+	s := newAgentSession(opts)
 	defer s.Close() // release the session's background-task manager (temp dir + processes)
 
 	// Resume prior conversation if this intent was paused/blocked/exhausted and is
@@ -505,22 +490,32 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if w.tx != nil {
 		_ = s.Resume(opts.SessionID)
 		alreadyRecorded = requestID != "" && hasWorkerChatMessage(s.Messages(), requestID)
-		if len(s.Messages()) > 0 && message == "" {
+		if len(s.Messages()) > 0 {
 			seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
-			input = "実行を続けてください。"
-		} else if len(s.Messages()) > 0 {
-			seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
+		}
+	}
+	var input string
+	if len(s.Messages()) > 0 {
+		if message == "" {
+			input = "Continue executing."
+		}
+	} else {
+		// Fresh intent launch: build the read-only global overview without coverage
+		// queries (renderWorkerGraphOverview drops coverage anyway).
+		input = renderWorkerGraphOverview(tsx.graphOverviewDataWithOptions(false))
+		if strings.TrimSpace(input) == "" {
+			input = "Start executing the intent assigned to you in the system prompt: do only it, produce only facts, assets and findings, and stop when done."
 		}
 	}
 	if message != "" {
 		if alreadyRecorded {
-			input = "前回の人手の対話で入力された新しいインテントの実行を続けてください。完了済みの動作を繰り返さないでください。"
+			input = "Continue executing the new intent entered in the previous human chat message. Do not repeat actions that have already been completed."
 		} else if len(s.Messages()) > 0 {
-			input = workerChatMarker(requestID) + "\n【人手の対話で入力された新しいインテント】\n" + message +
-				"\n\nこの人手の入力をすぐに実行してください。完了したあと、文脈に基づいて元のタスクを続ける必要があるか決めてください。"
+			input = workerChatMarker(requestID) + "\n[New intent entered via human chat]\n" + message +
+				"\n\nAct on this human input immediately; once it is done, decide from the context whether the original task needs to continue."
 		} else {
-			input += "\n\n" + workerChatMarker(requestID) + "\n【人手の対話で入力された新しいインテント】\n" + message +
-				"\n\nこの人手の入力を優先して実行してください。"
+			input += "\n\n" + workerChatMarker(requestID) + "\n[New intent entered via human chat]\n" + message +
+				"\n\nPrioritize executing this human input."
 		}
 	}
 

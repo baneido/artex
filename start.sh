@@ -1,27 +1,30 @@
 #!/bin/sh
-# ARTEX 常駐起動スクリプト（Linux / macOS / Docker ENTRYPOINT）
+# ARTEX supervisor startup script (Linux / macOS / Docker ENTRYPOINT)
 #
-# 使い方:
-#   ./start.sh                       フォアグラウンドで実行する（Ctrl-C で停止）
-#   nohup ./start.sh >artex.log 2>&1 &   バックグラウンドで常駐する
-#   ./start.sh -addr :9000           追加の引数はそのまま artex に渡す
+# Usage:
+#   ./start.sh                        Run in the foreground (Ctrl-C to stop)
+#   nohup ./start.sh >artex.log 2>&1 &    Run in the background
+#   ./start.sh -addr :9000            Extra arguments are passed through to artex
 #
-# やることは一つだけである。artex を起動し、終了コードで再起動するかどうかを決める。
+# It does one thing only: run artex, then decide from the exit code whether to
+# start it again.
 #
-#   0      ユーザーが正常に停止した   → ループを抜ける
-#   75     プログラムが再起動を要求した → すぐに再実行する（画面で「ワンクリックアップデート」または「ロールバック」を押した）
-#   その他 クラッシュした             → 待ってから再実行する（1→2→4…最大 60 秒）
+#   0      User stopped normally  → exit the loop
+#   75     Program requested restart → rerun immediately (page clicked "Update" or "Rollback")
+#   other  Crash                  → back off and rerun (1→2→4… up to 60 seconds)
 #
-# ダウンロード、SHA256 の検証、バイナリの入れ替えは、ここでは意図的にしない。
-# その処理を sh と bat の両方に書くと二系統になり、しかもそこが最も間違えてはいけない箇所である。
-# 起動できないバイナリに入れ替わると、このスクリプトは律儀にそれを繰り返し起動し、ユーザーはマシンに入って手で直すしかない。
-# そのため検証と入れ替えはすべて Go（selfupdate パッケージ）に残し、artex 自身が起動時に完了する。スクリプトは単純なままにする。
+# Deliberately no download, SHA256 verification, or binary swap here: those
+# would have to be written twice (sh and bat), and they are exactly the step
+# that must never go wrong—if a broken binary were swapped in, this script would
+# faithfully keep restarting it and the user would have to rescue the machine by
+# hand. So verification/swapping all stays in Go (the selfupdate package), done
+# by artex itself at startup; the script stays simple.
 set -u
 
 cd "$(dirname "$0")" || exit 1
 
 BIN=./artex
-[ -x "$BIN" ] || { echo "[artex] 実行ファイル $BIN が見つかりません" >&2; exit 1; }
+[ -x "$BIN" ] || { echo "[artex] executable not found: $BIN" >&2; exit 1; }
 
 RESTART_CODE=75
 MAX_DELAY=60
@@ -29,11 +32,12 @@ MAX_DELAY=60
 child=0
 stopping=0
 
-# 停止シグナルを artex 本体へ転送する。
+# Forward the stop signal to artex itself.
 #
-# Docker ではこれが必須である。docker stop は SIGTERM を PID 1（このスクリプト）にだけ送り、
-# 子プロセスには送らない。転送しないと artex はシグナルを受け取れず、猶予のある終了ができない。
-# 10 秒後に SIGKILL で強制終了され、実行中のタスクが途中で切れる。
+# This is required under Docker: docker stop only sends SIGTERM to PID 1 (this
+# script), not to the child process. Without forwarding, artex never receives
+# the signal and cannot shut down gracefully; it is SIGKILLed after 10 seconds
+# and running tasks are cut off mid-flight.
 forward() {
 	stopping=1
 	if [ "$child" -ne 0 ]; then
@@ -62,27 +66,28 @@ while [ "$stopping" -eq 0 ]; do
 	"$BIN" "$@" &
 	child=$!
 
-	# シグナルは wait を中断し、128 より大きい値を返させる。このとき子プロセスはまだ猶予のある終了の途中なので、
-	# 本当の終了コードを得るにはもう一度 wait する必要がある。
+	# The signal interrupts wait and makes it return >128. The child is still
+	# shutting down gracefully at that point, so wait once more to get its real
+	# exit code.
 	wait_for_child
 
 	if [ "$stopping" -eq 1 ]; then
-		echo "[artex] 停止しました"
+		echo "[artex] stopped"
 		exit 0
 	fi
 
 	case "$code" in
 		0)
-			echo "[artex] 正常に終了しました"
+			echo "[artex] exited normally"
 			exit 0
 			;;
 		"$RESTART_CODE")
-			# アップデートまたはロールバックの準備ができている。再実行後、artex は起動時に入れ替えを完了する（selfupdate.Bootstrap を参照）。
-			echo "[artex] 再起動を要求しました（新しいバージョンを適用します）…"
+			# Update/rollback is ready: on rerun artex completes the swap at startup (see selfupdate.Bootstrap).
+			echo "[artex] restart requested (applying new version)…"
 			delay=1
 			;;
 		*)
-			echo "[artex] 異常終了しました (code=$code)。${delay} 秒後に再起動します" >&2
+			echo "[artex] exited abnormally (code=$code), restarting in ${delay}s" >&2
 			sleep "$delay" &
 			child=$!
 			wait_for_child
@@ -91,5 +96,5 @@ while [ "$stopping" -eq 0 ]; do
 			;;
 	esac
 done
-echo "[artex] 停止しました"
+echo "[artex] stopped"
 exit 0
