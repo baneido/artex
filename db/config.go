@@ -16,7 +16,7 @@ type LLMProfile struct {
 	Name          string  `json:"name"`
 	Format        string  `json:"format"`
 	BaseURL       string  `json:"base_url,omitempty"`
-	Proxy         string  `json:"proxy,omitempty"` // LLM の外向きプロキシ（http/https/socks5）。空は環境変数を使う
+	Proxy         string  `json:"proxy,omitempty"` // LLM outbound proxy (http/https/socks5); empty = use environment variables
 	Model         string  `json:"model"`
 	APIKey        string  `json:"-"` // never serialized to UI
 	APIKeyHint    string  `json:"api_key_hint,omitempty"`
@@ -25,11 +25,11 @@ type LLMProfile struct {
 	// ContextWindowK is the model's context window in K tokens, used to size
 	// compaction thresholds. 0 = use a 200K default; capped at 1000 (1M).
 	ContextWindowK int `json:"context_window_k"`
-	// ThinkingType は思考の「スイッチ」を独立して制御する（thinking.type）。"" は送らない（既定）。
-	// "disabled" は明示的に閉じる。"enabled" は開く。ReasoningEffort とは分ける。
+	// ThinkingType independently controls the thinking "switch" (thinking.type): "" = not sent (default);
+	// "disabled" = explicitly off; "enabled" = on. Decoupled from ReasoningEffort.
 	ThinkingType string `json:"thinking_type"`
-	// ReasoningEffort は思考の「強さ」を独立して制御する。"" は送らない（既定）。
-	// "low"/"medium"/"high"/"xhigh"/"max" は対応する強さ。agent.Config.NewProvider を参照。
+	// ReasoningEffort independently controls the thinking "effort": "" = not sent (default);
+	// "low"/"medium"/"high"/"xhigh"/"max" = the corresponding effort. See agent.Config.NewProvider.
 	ReasoningEffort string `json:"reasoning_effort"`
 	IsDefault       bool   `json:"is_default"`
 	// Priority orders the failover chain: higher goes first. The ACTIVE profile
@@ -52,8 +52,8 @@ type LLMProfile struct {
 	// MaxTokensField picks the request key carrying MaxTokens, for format
 	// "openai" only: "" = max_tokens (default); "max_completion_tokens" = the
 	// newer key, which OpenAI's reasoning models require and whose budget covers
-	// reasoning tokens plus visible output. Ignored by anthropic and
-	// openai-responses, which name the field themselves.
+	// reasoning tokens plus visible output. Ignored by anthropic,
+	// openai-responses, and gemini, which name the field themselves.
 	MaxTokensField string `json:"max_tokens_field"`
 	// SessionHeaderKey, when non-empty, names a custom HTTP header sent on every
 	// request built from this profile; its value is the current run's session id
@@ -68,7 +68,7 @@ type LLMProfile struct {
 }
 
 // RetryOverride is one profile's optional override of the three retry layers
-// that are per-endpoint: 建連（connect） / 空応答（empty） / 同じ provider の安全窓
+// that are per-endpoint: connection (connect) / empty response (empty) / same-provider safe window
 // (stream). Each rule's zero value means "inherit the global policy"; see
 // RetryRule for the -1 / 0 / >0 semantics.
 type RetryOverride struct {
@@ -139,7 +139,7 @@ func (d *DB) ProfileByID(id int64) (*LLMProfile, error) {
 // walk the slice front to back.
 func (d *DB) PoolProfiles() ([]*LLMProfile, error) {
 	rows, err := d.Query(`SELECT ` + profileColsKey + ` FROM llm_profiles
-WHERE COALESCE(api_key,'') <> '' AND (is_default OR NOT pool_exclude)
+WHERE format <> 'jev' AND COALESCE(api_key,'') <> '' AND (is_default OR NOT pool_exclude)
 ORDER BY is_default DESC, priority DESC, id ASC`)
 	if err != nil {
 		return nil, err
@@ -158,6 +158,15 @@ ORDER BY is_default DESC, priority DESC, id ASC`)
 
 // SaveProfile inserts (id==0) or updates a profile. Empty apiKey on update keeps existing.
 func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
+	if p.Format == "jev" && p.IsDefault {
+		return 0, ErrJevProfileJudgeOnly
+	}
+	if p.Format == "jev" && p.ID != 0 {
+		var active bool
+		if err := d.QueryRow(`SELECT is_default FROM llm_profiles WHERE id=$1`, p.ID).Scan(&active); err == nil && active {
+			return 0, ErrJevProfileJudgeOnly
+		}
+	}
 	hint := p.APIKeyHint
 	if len(p.APIKey) >= 4 {
 		hint = "…" + p.APIKey[len(p.APIKey)-4:]
@@ -187,6 +196,7 @@ var (
 	ErrActiveLLMProfileDelete      = errors.New("cannot delete the active LLM profile; activate another profile first")
 	ErrLLMProfileReferencesChanged = errors.New("LLM profile references changed while deleting; retry the request")
 	ErrLLMProfileNotFound          = errors.New("LLM profile not found")
+	ErrJevProfileJudgeOnly         = errors.New("Jev System One profiles can only be used as the intercept verdict model, not for chat or tasks")
 )
 
 func (d *DB) DeleteProfile(id int64) error {
@@ -422,6 +432,16 @@ func (d *DB) SetActiveProfile(id int64) error {
 		return err
 	}
 	defer tx.Rollback()
+	var format string
+	if err := tx.QueryRow(`SELECT format FROM llm_profiles WHERE id=$1 FOR KEY SHARE`, id).Scan(&format); err != nil {
+		if err == sql.ErrNoRows {
+			return ErrLLMProfileNotFound
+		}
+		return err
+	}
+	if format == "jev" {
+		return ErrJevProfileJudgeOnly
+	}
 	if _, err := tx.Exec(`UPDATE llm_profiles SET is_default=false WHERE is_default`); err != nil {
 		return err
 	}
@@ -445,20 +465,20 @@ type Agent struct {
 	Role             string `json:"role"`
 	Builtin          bool   `json:"builtin"`
 	Enabled          bool   `json:"enabled"`
-	LLMProfileID     *int64 `json:"llm_profile_id"`    // 関連付ける LLM 設定。nil はタスクまたはセッションの pin に従い、その後グローバルな有効設定へ戻る
-	MaxTurns         int    `json:"max_turns"`         // 1 回の実行の最大ターン数。0 は制限なし
-	RunSecs          int    `json:"run_seconds"`       // worker の 1 回の実行の壁時計上限（秒）。0 は制限なし
-	WebSearch        bool   `json:"web_search"`        // ネットワーク検索を有効にするか（システムの全体スイッチで門を掛ける）
-	InteractiveShell bool   `json:"interactive_shell"` // 対話式 shell を有効にするか（永続 PTY のセッションツール群）
-	WrapupPrompt     string `json:"wrapup_prompt"`     // 締めのプロンプト（タイムアウトやステップ枯渇時の settlement の案内）。空はコード内の組み込み既定を使う
-	WrapupMaxTurns   int    `json:"wrapup_max_turns"`  // 締めの段階自身のターン数の予算。0 はコード内の組み込み既定を使う（agent ごと）
-	// タスク単位のタイムアウトの締めの文言（per-run とは別の 2 系統。worker と planner だけが使う）。空または 0 はコード内の組み込み既定を使う。
+	LLMProfileID     *int64 `json:"llm_profile_id"`    // bound LLM profile; nil = follow the task/conversation pin, then fall back to the globally active one
+	MaxTurns         int    `json:"max_turns"`         // max turns per run; 0 = unlimited
+	RunSecs          int    `json:"run_seconds"`       // worker per-run wall-clock cap (seconds); 0 = unlimited
+	WebSearch        bool   `json:"web_search"`        // whether web search is enabled (gated by the system-wide switch)
+	InteractiveShell bool   `json:"interactive_shell"` // whether the interactive shell is enabled (persistent PTY session tool family)
+	WrapupPrompt     string `json:"wrapup_prompt"`     // wrap-up prompt (the settlement prompt on timeout / turn exhaustion); empty = use the code's built-in default
+	WrapupMaxTurns   int    `json:"wrapup_max_turns"`  // the wrap-up phase's own turn budget; 0 = use the code's built-in default (per agent)
+	// Task-level timeout wrap-up prompt (separate from the per-run one; worker/planner only); empty/0 = use the code's built-in default.
 	TaskTimeoutWrapupPrompt   string `json:"task_timeout_wrapup_prompt"`
 	TaskTimeoutWrapupMaxTurns int    `json:"task_timeout_wrapup_max_turns"`
-	// P3 のトリガー後処理の方針（カスタム agent だけに意味がある）。
-	// TriggerRunMode  serial|parallel。直列で待つ / トリガーのたびにセッションを並行で 1 つ開く
-	// TriggerMergeMode by_task|all|none。serial だけが使う。同じタスクをまとめる / すべてまとめる / まとめない
-	// TriggerMaxParallel。parallel だけが使う、agent ごとの並行上限。0 は制限なし
+	// P3 trigger post-processing policy (only meaningful for custom agents):
+	// TriggerRunMode  serial|parallel — queue serially / each trigger runs its own concurrent session
+	// TriggerMergeMode by_task|all|none — serial only: merge within the same task / merge all / no merge
+	// TriggerMaxParallel — parallel only: per-agent concurrency cap; 0 = unlimited
 	TriggerRunMode     string `json:"trigger_run_mode"`
 	TriggerMergeMode   string `json:"trigger_merge_mode"`
 	TriggerMaxParallel int    `json:"trigger_max_parallel"`
@@ -468,7 +488,7 @@ const agentCols = `id,key,name,COALESCE(description,''),role,builtin,enabled,COA
 
 func scanAgent(sc interface{ Scan(...any) error }) (*Agent, error) {
 	var a Agent
-	var prof sql.NullInt64 // llm_profile_id は空を許す。未関連付けのときは NULL
+	var prof sql.NullInt64 // llm_profile_id is nullable: NULL when unbound
 	err := sc.Scan(&a.ID, &a.Key, &a.Name, &a.Description, &a.Role, &a.Builtin, &a.Enabled, &a.MaxTurns, &a.RunSecs, &a.WebSearch, &a.InteractiveShell, &a.WrapupPrompt, &a.WrapupMaxTurns, &a.TaskTimeoutWrapupPrompt, &a.TaskTimeoutWrapupMaxTurns, &a.TriggerRunMode, &a.TriggerMergeMode, &a.TriggerMaxParallel, &prof)
 	if err == nil && prof.Valid {
 		v := prof.Int64
@@ -508,7 +528,7 @@ func (d *DB) GetAgentByKey(key string) (*Agent, error) {
 // AgentBindingCounts returns per-agent binding counts in a few grouped queries
 // (NO N+1): visible MCP servers and skills keyed by agent id, and bound tools
 // keyed by agent key (tools.agents is a JSONB array of agent keys). Missing keys
-// mean zero. Used to show "MCP N · Skill N · ツール N" on the agent cards.
+// mean zero. Used to show "MCP N · Skill N · Tools N" on the agent cards.
 func (d *DB) AgentBindingCounts() (mcp map[int64]int, skill map[int64]int, tools map[string]int, err error) {
 	mcp, skill, tools = map[int64]int{}, map[int64]int{}, map[string]int{}
 	byID := func(q string, into map[int64]int) error {
@@ -613,6 +633,15 @@ func (d *DB) SetAgentLLMProfile(key string, id *int64) error {
 	if err := lockLLMProfileForReference(tx, id); err != nil {
 		return err
 	}
+	if id != nil {
+		var format string
+		if err := tx.QueryRow(`SELECT format FROM llm_profiles WHERE id=$1`, *id).Scan(&format); err != nil {
+			return err
+		}
+		if format == "jev" {
+			return ErrJevProfileJudgeOnly
+		}
+	}
 	if _, err := tx.Exec(`UPDATE agents SET llm_profile_id=$1 WHERE id=$2`, id, agentID); err != nil {
 		return err
 	}
@@ -643,7 +672,7 @@ func (d *DB) SetAgentWebSearch(key string, on bool) error {
 }
 
 // SetAgentInteractiveShell toggles whether an agent gets the interactive shell
-// （永続 PTY セッション） tool family + Bash のプロンプト連動（docs/交互式shell设计.md §14.2 を参照）。
+// (persistent PTY session) tool family + the linked Bash prompt wording (see the interactive shell design doc §14.2).
 func (d *DB) SetAgentInteractiveShell(key string, on bool) error {
 	_, err := d.Exec(`UPDATE agents SET interactive_shell=$1 WHERE key=$2`, on, key)
 	return err
@@ -680,9 +709,9 @@ func (d *DB) SetAgentRunSeconds(key string, runSecs int) error {
 	return err
 }
 
-// SetAgentTriggerBehavior stores an agent's P3 trigger post-processing の方針。
-// runMode（serial|parallel） / mergeMode（by_task|all|none） / maxParallel（parallel で使う。0 は制限なし）。
-// 列挙は許可リストで検証する。不正な値は既定へ戻し、汚れたデータがスケジューラの pump をずらさないようにする。
+// SetAgentTriggerBehavior stores an agent's P3 trigger post-processing policy:
+// runMode(serial|parallel) / mergeMode(by_task|all|none) / maxParallel (parallel only, 0 = unlimited).
+// Enums are validated against a whitelist and invalid values fall back to the default, so dirty data cannot derail the scheduling pump.
 func (d *DB) SetAgentTriggerBehavior(key, runMode, mergeMode string, maxParallel int) error {
 	switch runMode {
 	case "serial", "parallel":
@@ -748,14 +777,14 @@ func (d *DB) SeedPromptIfEmpty(agentID int64, tmpl string) error {
 	if cur.Valid {
 		return nil // already seeded or user-edited → leave it
 	}
-	_, err := d.SavePrompt(agentID, tmpl, "組み込み既定", "system")
+	_, err := d.SavePrompt(agentID, tmpl, "Built-in default", "system")
 	return err
 }
 
 // ResetPromptToDefault appends the code-default template as a new version and
-// points current at it — the explicit "組み込み既定へ戻す" action.
+// points current at it — the explicit "Restore built-in default" action.
 func (d *DB) ResetPromptToDefault(agentID int64, tmpl string) (int, error) {
-	return d.SavePrompt(agentID, tmpl, "組み込み既定へ戻しました", "system")
+	return d.SavePrompt(agentID, tmpl, "Restored to built-in default", "system")
 }
 
 // SavePrompt appends a new version and points current_prompt_id at it.
@@ -815,7 +844,7 @@ type MCPServer struct {
 	Env       json.RawMessage `json:"env"`
 	URL       string          `json:"url,omitempty"`
 	Enabled   bool            `json:"enabled"`
-	Insecure  bool            `json:"insecure"` // http: skip TLS cert verification (self-signed servers, issue #108)
+	Insecure  bool            `json:"insecure"`        // http: skip TLS cert verification (self-signed servers, issue #108)
 	Tools     []string        `json:"tools,omitempty"` // cached tool names (mcp_tools_cache)
 }
 

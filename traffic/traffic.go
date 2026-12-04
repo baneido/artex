@@ -31,6 +31,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/replay"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
@@ -131,7 +132,7 @@ const (
 // TrafficSearchDescription is persisted into the tool catalog for new and
 // upgraded installations. Keep it in the traffic package so the runtime tool
 // and the catalog migration cannot drift apart.
-const TrafficSearchDescription = "記録プロキシがキャプチャした対象のトラフィックを検索します（host の指定が必須。ホスト名のみ、ホスト:ポート、完全な URL に対応し、URL の部分文字列や本文のキーワードでさらに絞り込めます）。ポートを指定すると、そのサービスのトラフィックだけを返し、同じ IP の別ポートのトラフィックが混ざるのを避けます。body_contains は、キャプチャしたリクエスト/レスポンスのヘッダーと本文を全文検索し、任意の部分文字列と中国語に対応します（3 文字以上）。返すのは非常に軽量な索引(id/method/url/status/resp_len)だけで、レスポンスの内容は含みません。結果が空でないときは、必ず traffic_get で 1 件ずつリクエスト/レスポンスを確認し、現在の脆弱性を本当に裏付ける ID だけを bind_finding_traffic に渡します。デフォルトは 3 件だけを返し、1 ページは最大 10 件です。結果が多いときは page でページを送ります。"
+const TrafficSearchDescription = "Query target traffic captured by the recording proxy (host is required; accepts a bare host, host:port, or a full URL, and can be further filtered by URL substring or body keyword). When a port is specified, only that service's traffic is returned, so different ports on the same IP are not mixed up. body_contains runs a full-text search over captured request/response headers and bodies, supporting arbitrary substrings and CJK text (at least 3 characters). Returns only an ultra-light index (id/method/url/status/resp_len) with no response content; once the result is non-empty you must verify each request/response with traffic_get, then hand the IDs that really support the current finding to bind_finding_traffic. Returns only 3 entries by default, at most 10 per page; use page to paginate when there are many results."
 
 // Traffic runs the recording proxy and owns the file tree + index.
 type Traffic struct {
@@ -169,7 +170,9 @@ type Traffic struct {
 	// through (nil = dial targets directly). Both the intercepted and the
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
 	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
-	upstream atomic.Pointer[url.URL]
+	upstream        atomic.Pointer[url.URL]
+	upstreamMu      sync.RWMutex
+	upstreamFailure func(error)
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -189,7 +192,7 @@ func Open(dir, addr string) (*Traffic, error) {
 	index := filepath.Join(dir, "_index", "index.sqlite")
 	dsn := index
 	if !strings.ContainsRune(index, '?') {
-		dsn = "file:" + index + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+		dsn = "file:" + index + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -256,7 +259,7 @@ func (t *Traffic) initIndex() error {
 	// Re-applied rather than left to the DSN so the bare-DSN fallback in Open is
 	// still correct: journal_mode persists in the file header, which is what every
 	// later connection reads.
-	for _, p := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=5000`} {
+	for _, p := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, `PRAGMA busy_timeout=5000`} {
 		if _, err := conn.ExecContext(ctx, p); err != nil {
 			return err
 		}
@@ -278,13 +281,13 @@ func (t *Traffic) initIndex() error {
 	}
 	t.incrementalVacuum = mode == autoVacuumIncremental
 	if !t.incrementalVacuum {
-		log.Printf("[traffic] インデックス DB で増分回収が有効ではありません（auto_vacuum=%d）。トラフィックを削除しても index.sqlite は縮みません。変換にはストレージ圧縮を 1 回実行してください", mode)
+		log.Printf("[traffic] index database does not have incremental reclamation enabled (auto_vacuum=%d): deleting traffic will not shrink index.sqlite; run a storage compaction once to convert it", mode)
 	}
 	if _, err := conn.ExecContext(ctx, indexSchema); err != nil {
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, ftsSchema); err != nil {
-		log.Printf("[traffic] 全文インデックスを利用できないので、本文検索は無効になります（メタデータ検索には影響しません）: %v", err)
+		log.Printf("[traffic] full-text index unavailable; body search will be disabled (metadata search is unaffected): %v", err)
 		return nil
 	}
 	t.fts = true
@@ -327,6 +330,27 @@ func (t *Traffic) SetUpstreamProxy(raw string) error {
 	return nil
 }
 
+// SetUpstreamFailureHandler observes failures from the configured global
+// upstream proxy. The callback is intentionally best-effort and must not block
+// the MITM request path.
+func (t *Traffic) SetUpstreamFailureHandler(fn func(error)) {
+	t.upstreamMu.Lock()
+	t.upstreamFailure = fn
+	t.upstreamMu.Unlock()
+}
+
+func (t *Traffic) reportUpstreamFailure(err error) {
+	if err == nil || t.upstream.Load() == nil {
+		return
+	}
+	t.upstreamMu.RLock()
+	fn := t.upstreamFailure
+	t.upstreamMu.RUnlock()
+	if fn != nil {
+		go fn(err)
+	}
+}
+
 // ValidateProxyURL parses and checks a proxy URL (http/https/socks5, optional
 // user:pass), returning the parsed URL. Exposed so callers can validate a global
 // proxy before persisting it even when the traffic proxy itself is disabled.
@@ -334,17 +358,17 @@ func ValidateProxyURL(raw string) (*url.URL, error) {
 	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
 	if err != nil {
-		return nil, fmt.Errorf("プロキシアドレス %q を解析できませんでした: %w", raw, err)
+		return nil, fmt.Errorf("parse proxy address %q: %w", raw, err)
 	}
 	switch u.Scheme {
 	case "http", "https", "socks5":
 	case "":
-		return nil, fmt.Errorf("プロキシ %q にスキームがありません（http://、https://、socks5:// を使ってください）", raw)
+		return nil, fmt.Errorf("proxy %q is missing a scheme (use http://, https:// or socks5://)", raw)
 	default:
-		return nil, fmt.Errorf("プロキシのスキーム %q には対応していません（http、https、socks5 を使ってください）", u.Scheme)
+		return nil, fmt.Errorf("unsupported proxy scheme %q (use http, https or socks5)", u.Scheme)
 	}
 	if u.Host == "" {
-		return nil, fmt.Errorf("プロキシ %q にホストアドレスがありません", raw)
+		return nil, fmt.Errorf("proxy %q is missing a host", raw)
 	}
 	return u, nil
 }
@@ -353,6 +377,14 @@ func ValidateProxyURL(raw string) (*url.URL, error) {
 // the MITM proxy (go-mitmproxy writes it here on first start).
 func (t *Traffic) CACertPath() string {
 	return filepath.Join(t.dir, "_ca", "mitmproxy-ca-cert.pem")
+}
+
+// SnapshotIndex writes a transactionally consistent copy of the live SQLite
+// index to dest (which must not exist). Copying index.sqlite directly would miss
+// pages still in the WAL and could capture a half-applied write.
+func (t *Traffic) SnapshotIndex(dest string) error {
+	_, err := t.db.Exec(`VACUUM INTO ?`, dest)
+	return err
 }
 
 // Start runs the proxy (blocking); run in a goroutine.
@@ -389,6 +421,20 @@ type sink struct {
 	t *Traffic
 }
 
+// Preserve an absent User-Agent when go-mitmproxy creates its outbound Go
+// request. An explicit empty value suppresses net/http's automatic default.
+func (s *sink) Requestheaders(f *mproxy.Flow) {
+	if f.Request == nil {
+		return
+	}
+	if f.Request.Header == nil {
+		f.Request.Header = make(http.Header)
+	}
+	if _, present := f.Request.Header["User-Agent"]; !present {
+		f.Request.Header.Set("User-Agent", "")
+	}
+}
+
 func (s *sink) Response(f *mproxy.Flow) {
 	if f.Request == nil || f.Response == nil {
 		return
@@ -400,7 +446,14 @@ func (s *sink) Response(f *mproxy.Flow) {
 // the failure looks proxy/protocol-caused (h2 quirks, HEAD-with-body, protocol
 // errors) — not a plain target-unreachable error — we flag the host for
 // transparent passthrough so future requests to it succeed instead of dying.
-func (s *sink) RequestError(f *mproxy.Flow, err error) { s.t.maybePassthrough(f, err) }
+func (s *sink) RequestError(f *mproxy.Flow, err error) {
+	s.t.reportUpstreamFailure(err)
+	s.t.maybePassthrough(f, err)
+}
+
+func (s *sink) HTTPConnectError(_ *mproxy.Flow, err error) {
+	s.t.reportUpstreamFailure(err)
+}
 
 // maybePassthrough marks a host to be tunneled transparently on the next
 // connection, but only for errors the proxy itself caused — a target that is
@@ -414,7 +467,7 @@ func (t *Traffic) maybePassthrough(f *mproxy.Flow, err error) {
 		return
 	}
 	if _, loaded := t.pass.LoadOrStore(host, struct{}{}); !loaded {
-		log.Printf("[traffic] %s との MITM でエラーになりました。透過に切り替えます（この host は以降、対象へ直接つなぎ、記録しません。リクエスト自体は続きます）: %v", host, err)
+		log.Printf("[traffic] MITM with %s failed; switching to passthrough (later requests to this host go straight to the target and are no longer recorded, but still work): %v", host, err)
 	}
 }
 
@@ -456,7 +509,7 @@ func (t *Traffic) record(f *mproxy.Flow) {
 
 	tx, err := t.db.Begin()
 	if err != nil {
-		log.Printf("[traffic] %s の記録に失敗しました（トランザクション開始）: %v", url, err)
+		log.Printf("[traffic] failed to record %s (begin transaction): %v", url, err)
 		return
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
@@ -468,19 +521,19 @@ VALUES(?,?,?,?,?,?,?,?,?,?,'')`,
 		id, now.Unix(), host, method, tmpl, url, f.Response.StatusCode, ct,
 		len(f.Request.Body), len(f.Response.Body))
 	if err != nil {
-		log.Printf("[traffic] %s の記録に失敗しました（インデックス書き込み）: %v", url, err)
+		log.Printf("[traffic] failed to record %s (write index): %v", url, err)
 		return
 	}
 	rowid, err := res.LastInsertId()
 	if err != nil {
-		log.Printf("[traffic] %s の記録に失敗しました（rowid の取得）: %v", url, err)
+		log.Printf("[traffic] failed to record %s (get rowid): %v", url, err)
 		return
 	}
 
 	if _, err := tx.Exec(`INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
 VALUES(?,?,?,?,?,?,?)`,
 		id, reqHead, reqB.inline, nullIfEmpty(reqB.hash), respHead, respB.inline, nullIfEmpty(respB.hash)); err != nil {
-		log.Printf("[traffic] %s の記録に失敗しました（本文の書き込み）: %v", url, err)
+		log.Printf("[traffic] failed to record %s (write bodies): %v", url, err)
 		return
 	}
 
@@ -489,7 +542,7 @@ VALUES(?,?,?,?,?,?,?)`,
 			continue
 		}
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, h, id); err != nil {
-			log.Printf("[traffic] %s の記録に失敗しました（blob 参照の登録）: %v", url, err)
+			log.Printf("[traffic] failed to record %s (register blob reference): %v", url, err)
 			return
 		}
 	}
@@ -499,13 +552,13 @@ VALUES(?,?,?,?,?,?,?)`,
 		// fully searchable even though only its preview is stored inline.
 		idx := strings.Join([]string{url, reqHead, reqB.index, respHead, respB.index}, "\n")
 		if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
-			log.Printf("[traffic] %s の記録に失敗しました（全文インデックスの書き込み）: %v", url, err)
+			log.Printf("[traffic] failed to record %s (write full-text index): %v", url, err)
 			return
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		log.Printf("[traffic] %s の記録に失敗しました（コミット）: %v", url, err)
+		log.Printf("[traffic] failed to record %s (commit): %v", url, err)
 	}
 }
 
@@ -544,13 +597,13 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 	// the store only ever holds bodies above maxInlineBody, deduplicated by hash.
 	blobDir := filepath.Join(t.dir, "_blobs", "sha256", h[:2])
 	if err := os.MkdirAll(blobDir, 0o755); err != nil {
-		log.Printf("[traffic] blob ディレクトリを作成できませんでした: %v", err)
+		log.Printf("[traffic] failed to create blob directory: %v", err)
 		return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
 	}
 	blobPath := filepath.Join(blobDir, h+".bin")
 	if _, err := os.Stat(blobPath); os.IsNotExist(err) {
 		if err := os.WriteFile(blobPath, body, 0o644); err != nil {
-			log.Printf("[traffic] blob %s を書き込めませんでした: %v", h, err)
+			log.Printf("[traffic] failed to write blob %s: %v", h, err)
 			return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
 		}
 	}
@@ -653,6 +706,9 @@ func headerLines(h map[string][]string) string {
 func requestHeaderLines(req *mproxy.Request) string {
 	headers := req.Header.Clone()
 	headers.Del("Host")
+	if headers.Get("User-Agent") == "" {
+		headers.Del("User-Agent") // Empty suppression value is not sent on the wire.
+	}
 	host := req.URL.Host
 	if raw := req.Raw(); raw != nil && strings.TrimSpace(raw.Host) != "" {
 		host = raw.Host
@@ -689,7 +745,7 @@ func (t *Traffic) blobPath(hash string) (string, error) {
 	// Validated as pure hex before touching the filesystem, so a crafted hash can
 	// never traverse out of the blob directory.
 	if !blobHashRe.MatchString(hash) {
-		return "", fmt.Errorf("blob hash が不正です")
+		return "", fmt.Errorf("invalid blob hash")
 	}
 	for _, p := range []string{
 		filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash+".bin"),
@@ -699,7 +755,7 @@ func (t *Traffic) blobPath(hash string) (string, error) {
 			return p, nil
 		}
 	}
-	return "", fmt.Errorf("blob %s は存在しません", hash)
+	return "", fmt.Errorf("blob %s not found", hash)
 }
 
 // Blob opens a spilled body for streaming; the caller must close the file.
@@ -815,16 +871,51 @@ func ftsQuote(s string) string {
 // of -1 skip the response-size bounds. An empty Sort/Order defaults to
 // newest-first by timestamp.
 type PageQuery struct {
-	Host    string // host substring
-	Method  string // exact method (case-insensitive)
-	Query   string // broad search box: metadata columns OR captured text
-	Body    string // content box: captured request/response text only (full-text)
-	Path    string // url_template substring — the vulnerability's path
-	Status  string // exact code ("404") or class bucket ("4xx")
-	RespMin int64  // minimum resp_len, or -1 when unset
-	RespMax int64  // maximum resp_len, or -1 when unset
-	Sort    string // ts | status | resp_len (default ts)
-	Order   string // asc | desc (default desc)
+	Host    string   // host substring
+	Hosts   []string // task-scoped host candidates (exact host or host:port)
+	Method  string   // exact method (case-insensitive)
+	Query   string   // broad search box: metadata columns OR captured text
+	Body    string   // content box: captured request/response text only (full-text)
+	Path    string   // url_template substring — the vulnerability's path
+	Status  string   // exact code ("404") or class bucket ("4xx")
+	RespMin int64    // minimum resp_len, or -1 when unset
+	RespMax int64    // maximum resp_len, or -1 when unset
+	Sort    string   // ts | status | resp_len (default ts)
+	Order   string   // asc | desc (default desc)
+}
+
+// hostScopeClause limits traffic to the hosts attached to a task. Captures
+// store the request Host header, which may include a port, while asset rows
+// store normalized hostnames; match both forms without widening to subdomains.
+func hostScopeClause(hosts []string) (string, []any) {
+	conditions := make([]string, 0, len(hosts))
+	args := make([]any, 0, len(hosts)*2)
+	seen := make(map[string]struct{}, len(hosts))
+	for _, raw := range hosts {
+		host := strings.ToLower(strings.TrimSpace(raw))
+		if host == "" {
+			continue
+		}
+		if _, ok := seen[host]; ok {
+			continue
+		}
+		seen[host] = struct{}{}
+		if strings.HasPrefix(host, "*.") {
+			base := strings.TrimPrefix(host, "*.")
+			if base == "" {
+				continue
+			}
+			conditions = append(conditions, "(host=? OR host LIKE ? OR host LIKE ?)")
+			args = append(args, base, base+":%", "%."+base)
+			continue
+		}
+		conditions = append(conditions, "(host=? OR host LIKE ?)")
+		args = append(args, host, host+":%")
+	}
+	if len(conditions) == 0 {
+		return "", nil
+	}
+	return "(" + strings.Join(conditions, " OR ") + ")", args
 }
 
 // sortColumns whitelists the columns Page may order by, so the caller-supplied
@@ -877,6 +968,9 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 	if h := strings.TrimSpace(f.Host); h != "" {
 		add("host LIKE ?", "%"+h+"%")
 	}
+	if cond, scopeArgs := hostScopeClause(f.Hosts); cond != "" {
+		add(cond, scopeArgs...)
+	}
 	if m := strings.TrimSpace(f.Method); m != "" {
 		add("method=?", strings.ToUpper(m))
 	}
@@ -894,13 +988,13 @@ func (t *Traffic) Page(f PageQuery, page, size int) (rows []ExchangeMeta, total 
 	}
 	if s := strings.TrimSpace(f.Query); s != "" {
 		like := "%" + s + "%"
-		const meta = "host LIKE ? OR url LIKE ? OR url_template LIKE ? OR method LIKE ? OR content_type LIKE ? OR CAST(status AS TEXT) LIKE ?"
+		const meta = "id LIKE ? OR host LIKE ? OR url LIKE ? OR url_template LIKE ? OR method LIKE ? OR content_type LIKE ? OR CAST(status AS TEXT) LIKE ?"
 		// Metadata match OR full-text match: one search box, widest recall. Terms
 		// too short for trigram silently fall back to metadata only.
 		if cond, arg, ok := t.ftsFilter(s); ok {
-			add("(("+meta+") OR "+cond+")", like, like, like, like, like, like, arg)
+			add("(("+meta+") OR "+cond+")", like, like, like, like, like, like, like, arg)
 		} else {
-			add("("+meta+")", like, like, like, like, like, like)
+			add("("+meta+")", like, like, like, like, like, like, like)
 		}
 	}
 	// Body is the dedicated content box: it only searches captured request/response
@@ -967,7 +1061,7 @@ FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
 		return "", "", err
 	}
 	if strings.TrimSpace(rel) == "" {
-		return "", "", fmt.Errorf("exchange %s に本文の記録がありません", id)
+		return "", "", fmt.Errorf("exchange %s has no body record", id)
 	}
 	rb, _ := os.ReadFile(filepath.Join(t.dir, rel, "request.http"))
 	pb, _ := os.ReadFile(filepath.Join(t.dir, rel, "response.http"))
@@ -998,6 +1092,30 @@ type HostCount struct {
 // activity first — powers the page's target picker.
 func (t *Traffic) Hosts() ([]HostCount, error) {
 	rows, err := t.db.Query(`SELECT host, COUNT(*) AS n, MAX(ts) AS last FROM exchanges GROUP BY host ORDER BY last DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []HostCount
+	for rows.Next() {
+		var h HostCount
+		var last int64
+		if err := rows.Scan(&h.Host, &h.Count, &last); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+// HostsForScope returns recorded hosts that belong to a task's normalized host
+// scope. It is used by the task HTTP history picker and never mutates traffic.
+func (t *Traffic) HostsForScope(scope []string) ([]HostCount, error) {
+	cond, args := hostScopeClause(scope)
+	if cond == "" {
+		return []HostCount{}, nil
+	}
+	rows, err := t.db.Query(`SELECT host, COUNT(*) AS n, MAX(ts) AS last FROM exchanges WHERE `+cond+` GROUP BY host ORDER BY last DESC`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1054,7 +1172,7 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 		return 0, errors.Join(err, restoreTrees(stageDir, moves))
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, errors.Join(fmt.Errorf("トラフィックインデックスの削除をコミットできませんでした: %w", err), restoreTrees(stageDir, moves))
+		return 0, errors.Join(fmt.Errorf("commit traffic index deletion: %w", err), restoreTrees(stageDir, moves))
 	}
 	t.reapStage(stageDir)
 	if n > 0 {
@@ -1103,7 +1221,7 @@ func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 		return 0, 0, errors.Join(err, restoreTrees(stageDir, moves))
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, 0, errors.Join(fmt.Errorf("トラフィックインデックスの削除をコミットできませんでした: %w", err), restoreTrees(stageDir, moves))
+		return 0, 0, errors.Join(fmt.Errorf("commit traffic index deletion: %w", err), restoreTrees(stageDir, moves))
 	}
 	t.reapStage(stageDir)
 	if err := t.gcBlobs(); err != nil {
@@ -1112,7 +1230,7 @@ func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
 	if err := t.compactIndex(); err != nil {
 		// The deletion is already durable; compaction is disk space, not
 		// correctness, so it must not turn a completed purge into a failed one.
-		log.Printf("[traffic] インデックスの圧縮に失敗しました: %v", err)
+		log.Printf("[traffic] failed to compact index: %v", err)
 		return deleted, 0, nil
 	}
 	return deleted, before - t.indexBytes(), nil
@@ -1154,14 +1272,14 @@ func (t *Traffic) compactIndex() error {
 		// A full merge, not the bounded one reclaim uses: with the index emptied
 		// there is nothing left to merge, so this only discards the tombstones.
 		if _, err := conn.ExecContext(ctx, `INSERT INTO ex_fts(ex_fts) VALUES('optimize')`); err != nil {
-			return fmt.Errorf("全文インデックスをマージできませんでした: %w", err)
+			return fmt.Errorf("merge full-text index: %w", err)
 		}
 	}
 	if _, err := conn.ExecContext(ctx, `PRAGMA auto_vacuum=incremental`); err != nil {
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, `VACUUM`); err != nil {
-		return fmt.Errorf("インデックスを圧縮できませんでした: %w", err)
+		return fmt.Errorf("compact index: %w", err)
 	}
 	var mode int
 	if err := conn.QueryRowContext(ctx, `PRAGMA auto_vacuum`).Scan(&mode); err != nil {
@@ -1171,7 +1289,7 @@ func (t *Traffic) compactIndex() error {
 	// space on their own instead of waiting for another purge.
 	t.incrementalVacuum = mode == autoVacuumIncremental
 	if _, err := conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-		return fmt.Errorf("WAL を切り詰められませんでした: %w", err)
+		return fmt.Errorf("truncate WAL: %w", err)
 	}
 	return nil
 }
@@ -1183,18 +1301,18 @@ func (t *Traffic) deleteWhere(tx *sql.Tx, where string, args ...any) (int64, err
 	if t.fts {
 		// ex_fts is contentless and addressed by rowid, hence the rowid sub-select.
 		if _, err := tx.Exec(`DELETE FROM ex_fts WHERE rowid IN (SELECT rowid FROM exchanges WHERE `+where+`)`, args...); err != nil {
-			return 0, fmt.Errorf("全文インデックスを削除できませんでした: %w", err)
+			return 0, fmt.Errorf("delete full-text index: %w", err)
 		}
 	}
 	if _, err := tx.Exec(`DELETE FROM exchange_bodies WHERE id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
-		return 0, fmt.Errorf("本文を削除できませんでした: %w", err)
+		return 0, fmt.Errorf("delete bodies: %w", err)
 	}
 	if _, err := tx.Exec(`DELETE FROM blob_refs WHERE exchange_id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
-		return 0, fmt.Errorf("blob 参照を削除できませんでした: %w", err)
+		return 0, fmt.Errorf("delete blob references: %w", err)
 	}
 	res, err := tx.Exec(`DELETE FROM exchanges WHERE `+where, args...)
 	if err != nil {
-		return 0, fmt.Errorf("インデックス行を削除できませんでした: %w", err)
+		return 0, fmt.Errorf("delete index rows: %w", err)
 	}
 	n, _ := res.RowsAffected()
 	return n, nil
@@ -1265,24 +1383,26 @@ func (t *Traffic) stageTreesForArchive(dirs, hosts []string, archiveID, taskID i
 			if os.IsNotExist(err) {
 				continue
 			}
-			return stageDir, moves, fmt.Errorf("過去のトラフィックディレクトリ %s を確認できませんでした: %w", source, err)
+			return stageDir, moves, fmt.Errorf("check legacy traffic directory %s: %w", source, err)
 		}
 		planned = append(planned, stagedTrafficPath{source: source})
 	}
-	// アーカイブ経路は、過去の host ディレクトリが 1 つも無くても（新規導入のトラフィックは SQLite と _blobs だけに落ちる）、
-	// journal を残す。クラッシュ点が PostgreSQL のコミットと SQLite のコミットのあいだなら、再起動後に
-	// SQLite トランザクションはロールバックされ、この journal だけが復旧時に host 行の削除を補える。これが無いと、
-	// コールドへ移したタスク専用のトラフィックが、ホット側に永久に残る。
+	// The archive path must leave a journal even when there is not a single legacy
+	// host directory (a fresh install's traffic lives only in SQLite + _blobs): if the
+	// crash lands between the PostgreSQL commit and the SQLite commit, the SQLite
+	// transaction is rolled back on restart and only this journal lets recovery redo
+	// the deletion of the host rows. Without it, traffic exclusive to a task that has
+	// gone cold would stay in the hot store forever.
 	uniqueHosts := uniqueArchiveHosts(hosts)
 	if len(planned) == 0 && len(uniqueHosts) == 0 {
 		return "", nil, nil
 	}
 	parent := filepath.Join(t.dir, "_delete_staging")
 	if err := os.MkdirAll(parent, 0o700); err != nil {
-		return "", nil, fmt.Errorf("トラフィックの一時ディレクトリを作成できませんでした: %w", err)
+		return "", nil, fmt.Errorf("create traffic staging directory: %w", err)
 	}
 	if stageDir, err = os.MkdirTemp(parent, "hosts-"); err != nil {
-		return "", nil, fmt.Errorf("トラフィックの一時ディレクトリを作成できませんでした: %w", err)
+		return "", nil, fmt.Errorf("create traffic staging directory: %w", err)
 	}
 	journal := hostDeleteStageJournal{Version: 1, ArchiveID: archiveID, TaskID: taskID, Hosts: uniqueHosts}
 	for i := range planned {
@@ -1296,7 +1416,7 @@ func (t *Traffic) stageTreesForArchive(dirs, hosts []string, archiveID, taskID i
 	for _, move := range planned {
 		source, staged := move.source, move.staged
 		if err := os.Rename(source, staged); err != nil {
-			return stageDir, moves, fmt.Errorf("過去のトラフィックディレクトリ %s を移動できませんでした: %w", source, err)
+			return stageDir, moves, fmt.Errorf("move out legacy traffic directory %s: %w", source, err)
 		}
 		moves = append(moves, stagedTrafficPath{source: source, staged: staged})
 	}
@@ -1360,7 +1480,7 @@ func (t *Traffic) reapStage(stageDir string) {
 	}
 	t.reaping.Go(func() {
 		if err := os.RemoveAll(stageDir); err != nil {
-			log.Printf("[traffic] 過去のトラフィックディレクトリ %s を片付けられませんでした: %v", stageDir, err)
+			log.Printf("[traffic] failed to clean up legacy traffic directory %s: %v", stageDir, err)
 		}
 	})
 }
@@ -1426,7 +1546,7 @@ func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64)
 	stage := &HostDeleteStage{traffic: t}
 	fail := func(cause error) (*HostDeleteStage, error) {
 		if rollbackErr := stage.rollbackLocked(); rollbackErr != nil {
-			return nil, errors.Join(cause, fmt.Errorf("トラフィック削除をロールバックできませんでした: %w", rollbackErr))
+			return nil, errors.Join(cause, fmt.Errorf("roll back traffic deletion: %w", rollbackErr))
 		}
 		return nil, cause
 	}
@@ -1510,17 +1630,17 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 		}
 		var journal hostDeleteStageJournal
 		if err := json.Unmarshal(raw, &journal); err != nil {
-			errs = append(errs, fmt.Errorf("トラフィック一時ログ %s を読み取れませんでした: %w", stageDir, err))
+			errs = append(errs, fmt.Errorf("read traffic staging journal %s: %w", stageDir, err))
 			continue
 		}
 		if journal.Version != 1 {
-			errs = append(errs, fmt.Errorf("トラフィック一時ログ %s のバージョン %d には対応していません", stageDir, journal.Version))
+			errs = append(errs, fmt.Errorf("traffic staging journal %s has unsupported version %d", stageDir, journal.Version))
 			continue
 		}
 		moves := make([]stagedTrafficPath, 0, len(journal.Moves))
 		for _, move := range journal.Moves {
 			if !pathWithin(t.dir, move.Source) || !pathWithin(stageDir, move.Staged) {
-				errs = append(errs, fmt.Errorf("トラフィック一時ログに範囲外のパスが含まれています: %s", stageDir))
+				errs = append(errs, fmt.Errorf("traffic staging journal contains an out-of-bounds path: %s", stageDir))
 				moves = nil
 				break
 			}
@@ -1538,7 +1658,7 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 		committed := false
 		if journal.ArchiveID > 0 {
 			if archiveCommitted == nil {
-				errs = append(errs, fmt.Errorf("トラフィックアーカイブ %d に状態の解析器がありません", journal.ArchiveID))
+				errs = append(errs, fmt.Errorf("traffic archive %d has no state resolver", journal.ArchiveID))
 				continue
 			}
 			committed, err = archiveCommitted(journal.ArchiveID, journal.TaskID)
@@ -1633,7 +1753,7 @@ func (s *HostDeleteStage) rollbackLocked() error {
 	var errs []error
 	if s.tx != nil {
 		if err := s.tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
-			errs = append(errs, fmt.Errorf("トラフィックインデックスをロールバックできませんでした: %w", err))
+			errs = append(errs, fmt.Errorf("roll back traffic index: %w", err))
 		}
 	}
 	if err := restoreTrees(s.stageDir, s.moves); err != nil {
@@ -1656,7 +1776,7 @@ func (s *HostDeleteStage) Commit() error {
 		restoreErr := restoreTrees(s.stageDir, s.moves)
 		s.done = true
 		s.traffic.wmu.Unlock()
-		return errors.Join(fmt.Errorf("トラフィックインデックスの削除をコミットできませんでした: %w", err), restoreErr)
+		return errors.Join(fmt.Errorf("commit traffic index deletion: %w", err), restoreErr)
 	}
 	// Unlinking the staged trees is what used to hold the write lock for hours;
 	// it now runs in the background, while collection below only needs them to be
@@ -1665,7 +1785,7 @@ func (s *HostDeleteStage) Commit() error {
 	s.traffic.reclaim()
 	var errs []error
 	if err := s.traffic.gcBlobs(); err != nil {
-		errs = append(errs, fmt.Errorf("トラフィック blob を回収できませんでした: %w", err))
+		errs = append(errs, fmt.Errorf("reclaim traffic blobs: %w", err))
 	}
 	s.done = true
 	s.traffic.wmu.Unlock()
@@ -1714,7 +1834,7 @@ func (t *Traffic) reclaim() {
 		ctx := context.Background()
 		conn, err := t.db.Conn(ctx)
 		if err != nil {
-			log.Printf("[traffic] インデックス領域の回収に失敗しました（接続の取得）: %v", err)
+			log.Printf("[traffic] failed to reclaim index space (acquire connection): %v", err)
 			return
 		}
 		defer conn.Close()
@@ -1725,7 +1845,7 @@ func (t *Traffic) reclaim() {
 			progressed, err := t.reclaimChunk(ctx, conn, &merges)
 			t.wmu.Unlock()
 			if err != nil {
-				log.Printf("[traffic] インデックス領域の回収に失敗しました: %v", err)
+				log.Printf("[traffic] failed to reclaim index space: %v", err)
 				return
 			}
 			if !progressed {
@@ -1735,11 +1855,11 @@ func (t *Traffic) reclaim() {
 				return // shutdown must not wait out the remaining budget
 			}
 			if step+1 >= reclaimMaxSteps {
-				log.Printf("[traffic] インデックス領域の回収は終わりませんでした（%d ステップの上限を使い切りました）。次の削除で続けます", reclaimMaxSteps)
+				log.Printf("[traffic] index space reclamation did not finish (the %d-step limit was used up); it will continue on the next deletion", reclaimMaxSteps)
 				return
 			}
 			if time.Now().After(deadline) {
-				log.Printf("[traffic] インデックス領域の回収は終わりませんでした（%s の予算を使い切りました）。次の削除で続けます", reclaimBudget)
+				log.Printf("[traffic] index space reclamation did not finish (the %s budget was used up); it will continue on the next deletion", reclaimBudget)
 				return
 			}
 		}
@@ -1749,7 +1869,7 @@ func (t *Traffic) reclaim() {
 		t.wmu.Lock()
 		defer t.wmu.Unlock()
 		if _, err := conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-			log.Printf("[traffic] WAL の切り詰めに失敗しました: %v", err)
+			log.Printf("[traffic] failed to truncate WAL: %v", err)
 		}
 	})
 }
@@ -1762,7 +1882,7 @@ func (t *Traffic) reclaimChunk(ctx context.Context, conn *sql.Conn, merges *int)
 	if t.fts && *merges > 0 {
 		// A negative rank is fts5's page budget for one incremental merge.
 		if _, err := conn.ExecContext(ctx, `INSERT INTO ex_fts(ex_fts, rank) VALUES('merge', ?)`, -reclaimMergePages); err != nil {
-			return false, fmt.Errorf("全文インデックスをマージできませんでした: %w", err)
+			return false, fmt.Errorf("merge full-text index: %w", err)
 		}
 		*merges--
 		progressed = true
@@ -1782,7 +1902,7 @@ func (t *Traffic) reclaimChunk(ctx context.Context, conn *sql.Conn, merges *int)
 	}
 	// The budget is a constant and PRAGMA arguments cannot be bound as parameters.
 	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, reclaimChunkPages)); err != nil {
-		return false, fmt.Errorf("インデックスの空きページを回収できませんでした: %w", err)
+		return false, fmt.Errorf("reclaim free index pages: %w", err)
 	}
 	if err := conn.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&after); err != nil {
 		return false, err
@@ -1934,9 +2054,9 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 		cond, arg, ok := t.ftsFilter(b)
 		if !ok {
 			if !t.fts {
-				return nil, fmt.Errorf("このインスタンスでは全文インデックスが有効ではないので、本文では検索できません")
+				return nil, fmt.Errorf("full-text index is not enabled on this instance; cannot search by body")
 			}
-			return nil, fmt.Errorf("本文検索のキーワードは %d 文字以上必要です（現在 %d 文字）", minTrigram, utf8.RuneCountInString(b))
+			return nil, fmt.Errorf("body search keyword needs at least %d characters (currently %d)", minTrigram, utf8.RuneCountInString(b))
 		}
 		q += ` AND ` + cond
 		args = append(args, arg)
@@ -1966,12 +2086,12 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 func normalizeSearchHost(raw string) (host, port string, err error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return "", "", errors.New("host は必須パラメータです")
+		return "", "", errors.New("host is a required parameter")
 	}
 	if strings.Contains(raw, "://") {
 		u, parseErr := url.Parse(raw)
 		if parseErr != nil || u.Host == "" {
-			return "", "", fmt.Errorf("host を解析できません: %q", raw)
+			return "", "", fmt.Errorf("cannot parse host: %q", raw)
 		}
 		host, port = u.Hostname(), u.Port()
 	} else if h, p, splitErr := net.SplitHostPort(raw); splitErr == nil {
@@ -1983,12 +2103,12 @@ func normalizeSearchHost(raw string) (host, port string, err error) {
 	}
 	host = strings.Trim(strings.TrimSpace(host), "[]")
 	if host == "" {
-		return "", "", fmt.Errorf("host を解析できません: %q", raw)
+		return "", "", fmt.Errorf("cannot parse host: %q", raw)
 	}
 	if port != "" {
 		p, parseErr := strconv.Atoi(port)
 		if parseErr != nil || p < 1 || p > 65535 {
-			return "", "", fmt.Errorf("ポートが無効です: %q", port)
+			return "", "", fmt.Errorf("invalid port: %q", port)
 		}
 		port = strconv.Itoa(p)
 	}
@@ -2009,11 +2129,11 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"host":          map[string]any{"type": "string", "description": "ホストで絞り込み（必須。例 '107.172.96.177'、'107.172.96.177:8082'、'http://107.172.96.177:8082/path'）"},
-				"contains":      map[string]any{"type": "string", "description": "URL の部分文字列で絞り込み（任意。例 'api' / 'login'）"},
-				"body_contains": map[string]any{"type": "string", "description": "本文の全文検索（任意。3 文字以上）。リクエスト/レスポンスのヘッダーと本文に一致します。例 'password' / 'root:x:0' / '内网测试'"},
-				"limit":         map[string]any{"type": "integer", "description": "1 ページあたりの件数。デフォルト 3、最大 10"},
-				"page":          map[string]any{"type": "integer", "description": "ページ番号。0 から始まり、デフォルト 0（ts の降順でページ分割）"},
+				"host":          map[string]any{"type": "string", "description": "Filter by host (required; e.g. '107.172.96.177', '107.172.96.177:8082' or 'http://107.172.96.177:8082/path')"},
+				"contains":      map[string]any{"type": "string", "description": "URL substring filter (optional, e.g. 'api' / 'login')"},
+				"body_contains": map[string]any{"type": "string", "description": "Full-text body search (optional, at least 3 characters), matching request/response headers and bodies, e.g. 'password' / 'root:x:0' / 'internal test'"},
+				"limit":         map[string]any{"type": "integer", "description": "Entries per page, default 3, max 10"},
+				"page":          map[string]any{"type": "integer", "description": "Page number, starting at 0, default 0 (paginated by ts descending)"},
 			},
 			"required": []any{"host"},
 		},
@@ -2028,16 +2148,16 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			}
 			_ = json.Unmarshal(in, &a)
 			if strings.TrimSpace(a.Host) == "" {
-				return actool.Errorf("host は必須パラメータです。ホスト名、ホスト:ポート、または完全な URL を指定してください。データベース全体の走査を避けるためです。"), nil
+				return actool.Errorf("host is a required parameter: specify a bare host, host:port, or a full URL to avoid scanning the whole store."), nil
 			}
 			rows, err := t.query(a.Host, a.Contains, a.BodyContains, a.Page, a.Limit)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			if len(rows) == 0 {
-				return actool.Text("一致するトラフィックはありません。"), nil
+				return actool.Text("No matching traffic."), nil
 			}
-			// 最小のインデックスに絞る。位置を特定するフィールドと、応答コード、長さだけを残し、応答内容は一切付けない。
+			// Reduced to a minimal index: only the fields needed to locate an exchange + status code/length, with no response content.
 			type liteRow struct {
 				ID      string `json:"id"`
 				Method  string `json:"method"`
@@ -2056,10 +2176,10 @@ func (t *Traffic) Tools() []actool.CoreTool {
 
 	get := actool.Build(actool.Spec{
 		Name:        "traffic_get",
-		Description: "id で、キャプチャ済みのトラフィック 1 件のリクエスト/レスポンスの原文を取得します（大きすぎる場合は切り詰められます）。traffic_search と組み合わせて使い、curl の重複実行を避けます。",
+		Description: "Fetch the raw request/response of one captured exchange by id (truncated when too large). The id is the same as the traffic ID shown on the traffic page and the id returned by traffic_search; keep it complete, it is not a list row number. When the ID is already known, read it directly without searching again or re-requesting the target.",
 		Schema: map[string]any{
 			"type":       "object",
-			"properties": map[string]any{"id": map[string]any{"type": "string", "description": "traffic_search が返した id"}},
+			"properties": map[string]any{"id": map[string]any{"type": "string", "description": "The complete traffic ID from the traffic page or returned by traffic_search (not a list row number)"}},
 			"required":   []any{"id"},
 		},
 		ReadOnly:    ro,
@@ -2077,13 +2197,13 @@ func (t *Traffic) Tools() []actool.CoreTool {
 
 	blob := actool.Build(actool.Spec{
 		Name:        "traffic_blob",
-		Description: "非常に大きなリクエスト/レスポンス本文の原文を分割して読み取ります。traffic_get で '…[truncated] @blob sha256:<hash>' と表示された部分はここに保存されているため、その hash を渡せば完全な内容を取得できます。1 回の返却は最大 8KB で、offset を使って続きを読みます（戻り値に全体の長さが含まれます）。バックアップファイル、ソースコードの漏えい、大きな JSON のエクスポートなど、インライン表示のしきい値を超えるレスポンスの確認に向いています。",
+		Description: "Read the raw content of an oversized request/response body in segments. The part shown in traffic_get as '…[truncated] @blob sha256:<hash>' is stored here; pass that hash in to fetch the full content. Returns at most 8KB per call; use offset to keep reading (the result reports the total length). Suited to browsing backup files, source-code leaks, large JSON exports and other responses above the inline threshold.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"hash":   map[string]any{"type": "string", "description": "traffic_get の @blob sha256: に続く 64 桁の 16 進数の値"},
-				"offset": map[string]any{"type": "integer", "description": "開始バイトのオフセット。デフォルト 0"},
-				"length": map[string]any{"type": "integer", "description": "今回読み取るバイト数。デフォルトかつ最大は 8192"},
+				"hash":   map[string]any{"type": "string", "description": "The 64-character hex value after @blob sha256: in traffic_get"},
+				"offset": map[string]any{"type": "integer", "description": "Starting byte offset, default 0"},
+				"length": map[string]any{"type": "integer", "description": "Number of bytes to read in this call, default and maximum 8192"},
 			},
 			"required": []any{"hash"},
 		},
@@ -2104,17 +2224,80 @@ func (t *Traffic) Tools() []actool.CoreTool {
 				return actool.Errorf(err.Error()), nil
 			}
 			if len(data) == 0 {
-				return actool.Text(fmt.Sprintf("オフセット %d は内容の長さを超えています（全長 %d バイト）。", a.Offset, total)), nil
+				return actool.Text(fmt.Sprintf("Offset %d is beyond the content length (total %d bytes).", a.Offset, total)), nil
 			}
-			head := fmt.Sprintf("[offset=%d 今回=%d 全長=%d]\n", a.Offset, len(data), total)
+			head := fmt.Sprintf("[offset=%d read=%d total=%d]\n", a.Offset, len(data), total)
 			if isBinaryBody("", data) {
-				return actool.Text(head + "バイナリです。先頭 512 バイトを 16 進で示します:\n" + hex.EncodeToString(clipBytes(data, 512))), nil
+				return actool.Text(head + "Binary content; first 512 bytes shown as hex:\n" + hex.EncodeToString(clipBytes(data, 512))), nil
 			}
 			return actool.Text(head + truncateUTF8(data, len(data))), nil
 		},
 	})
 
-	return []actool.CoreTool{search, get, blob}
+	diffIdentity := actool.Build(actool.Spec{
+		Name: "diff_identity",
+		Description: "Compare two ALREADY-RECORDED exchanges for the same endpoint captured under different identities " +
+			"(baseline vs comparison) and classify the authorization outcome deterministically: shared, candidate_bola, " +
+			"enforced, session_expired, not_comparable or inconclusive. Read-only: it never sends a new request, so it " +
+			"cannot mutate target state. Use traffic_search to find both IDs. Request credentials, cookies and response " +
+			"headers are never included in the result.",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"baseline_id":   map[string]any{"type": "string", "description": "traffic ID recorded under the baseline (original) identity"},
+				"comparison_id": map[string]any{"type": "string", "description": "traffic ID recorded under the other identity"},
+				"note":          map[string]any{"type": "string", "description": "optional analyst note describing the two identities or the suspected object"},
+			},
+			"required": []any{"baseline_id", "comparison_id"},
+		},
+		ReadOnly:    ro,
+		Permissions: allow,
+		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			var a struct {
+				BaselineID   string `json:"baseline_id"`
+				ComparisonID string `json:"comparison_id"`
+				Note         string `json:"note"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf(fmt.Sprintf("decode arguments: %v", err)), nil
+			}
+			a.BaselineID = strings.TrimSpace(a.BaselineID)
+			a.ComparisonID = strings.TrimSpace(a.ComparisonID)
+			if a.BaselineID == "" || a.ComparisonID == "" {
+				return actool.Errorf("baseline_id and comparison_id are required"), nil
+			}
+			if a.BaselineID == a.ComparisonID {
+				return actool.Errorf("baseline_id and comparison_id must be different exchanges"), nil
+			}
+			baselineReq, baselineResp, err := t.Get(a.BaselineID)
+			if err != nil {
+				return actool.Errorf(fmt.Sprintf("read baseline exchange: %v", err)), nil
+			}
+			comparisonReq, comparisonResp, err := t.Get(a.ComparisonID)
+			if err != nil {
+				return actool.Errorf(fmt.Sprintf("read comparison exchange: %v", err)), nil
+			}
+			baseline, err := replay.ParseRaw(a.BaselineID, baselineReq, baselineResp)
+			if err != nil {
+				return actool.Errorf(fmt.Sprintf("parse baseline exchange: %v", err)), nil
+			}
+			comparison, err := replay.ParseRaw(a.ComparisonID, comparisonReq, comparisonResp)
+			if err != nil {
+				return actool.Errorf(fmt.Sprintf("parse comparison exchange: %v", err)), nil
+			}
+			result := replay.Compare(baseline, comparison)
+			if note := strings.TrimSpace(a.Note); note != "" {
+				result.Notes = append(result.Notes, "analyst note: "+note)
+			}
+			b, err := json.Marshal(result)
+			if err != nil {
+				return actool.Errorf(fmt.Sprintf("encode result: %v", err)), nil
+			}
+			return actool.Text(string(b)), nil
+		},
+	})
+
+	return []actool.CoreTool{search, get, blob, diffIdentity}
 }
 
 // SeedToolMetas returns the traffic tools built on a ZERO receiver, for seeding the
@@ -2126,5 +2309,5 @@ func clip(s string, max int) string {
 	if len(s) <= max {
 		return s
 	}
-	return s[:max] + fmt.Sprintf("\n... [切り詰めました。全 %d バイト。完全な内容はトラフィックのファイルツリーにあります] ...", len(s))
+	return s[:max] + fmt.Sprintf("\n... [truncated, %d bytes total; full content is in the traffic file tree] ...", len(s))
 }

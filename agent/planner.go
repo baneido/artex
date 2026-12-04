@@ -31,14 +31,15 @@ type Planner struct {
 	killWork          func(intentID int64) error             // engine callback to terminate a running work (nil = off)
 	steerWork         func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
 	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
-	proxyCACert       string                                 // recording proxy's CA cert path (HTTPS verify)
-	webSearch         WebSearchOpts                          // web_search tool backend selection (off by default)
-	workDir           string                                 // shared work dir (surfaced in prompt as artifact-output target)
-	injectConstraints func() bool                            // resolver: inject task operation constraints into system prompt? (nil = yes)
-	nonStreamingFn    func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
-	noaEnabledFn      func() bool                            // resolver: use experimental noa compaction? (nil = off)
-	maxTokensFn       func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
-	compactor         *Compactor                             // cold-node compaction (§7); nil = disabled
+	proxyAddrFn       func() string
+	proxyCACert       string        // recording proxy's CA cert path (HTTPS verify)
+	webSearch         WebSearchOpts // web_search tool backend selection (off by default)
+	workDir           string        // shared work dir (surfaced in prompt as artifact-output target)
+	injectConstraints func() bool   // resolver: inject task operation constraints into system prompt? (nil = yes)
+	nonStreamingFn    func() bool   // resolver: use non-streaming (Complete) path? (nil = streaming)
+	noaEnabledFn      func() bool   // resolver: use experimental noa compaction? (nil = off)
+	maxTokensFn       func() int    // resolver: per-reply output cap (nil/0 = send no cap)
+	compactor         *Compactor    // cold-node compaction (§7); nil = disabled
 
 	// todos keeps ONE plan-scratchpad per task (keyed by exploration id) so the
 	// planner's multi-step plan survives across wake-ups — each Plan() is a fresh
@@ -90,7 +91,8 @@ func (p *Planner) compactionWindow() int {
 
 // SetProxy points the planner's WebFetch at the recording proxy plus the CA cert
 // it trusts to verify HTTPS through it (empty addr = direct).
-func (p *Planner) SetProxy(addr, caCert string) { p.proxyAddr, p.proxyCACert = addr, caCert }
+func (p *Planner) SetProxy(addr, caCert string)      { p.proxyAddr, p.proxyCACert = addr, caCert }
+func (p *Planner) SetProxyProvider(fn func() string) { p.proxyAddrFn = fn }
 
 // SetWebSearch selects the web_search backend for the planner (off by default).
 func (p *Planner) SetWebSearch(o WebSearchOpts) { p.webSearch = o }
@@ -131,7 +133,7 @@ func renderPlannerTodos(items []actool.Todo) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("\n\n【あなたの計画 TODO（起床をまたいで残る。前ラウンドであなたが書いたもの）】：\n")
+	b.WriteString("\n\n[Your planning todo list (kept across wake-ups; you wrote it in a previous round)]:\n")
 	for _, it := range items {
 		mark := map[actool.TodoStatus]string{actool.TodoPending: "☐", actool.TodoInProgress: "▶", actool.TodoCompleted: "✔"}[it.Status]
 		if mark == "" {
@@ -139,7 +141,7 @@ func renderPlannerTodos(items []actool.Todo) string {
 		}
 		b.WriteString(fmt.Sprintf("  %s %s\n", mark, it.Content))
 	}
-	b.WriteString("これに沿って進めてください。【前提ステップが完了している、または依存する fact が既にある】次の一歩だけにインテントを出してください。TodoWrite で一覧を更新し、fact で満たされたステップは completed にしてください。一覧で pending または in_progress のステップを重複して出さないでください。")
+	b.WriteString("Proceed from this list: dispatch an intent only for the next step whose [prerequisite steps are completed / the facts it depends on already exist]; update the list with TodoWrite (mark steps already satisfied by a fact as completed). Do not re-dispatch steps that are already pending/in_progress in the list.")
 	return b.String()
 }
 
@@ -148,22 +150,22 @@ func renderPlannerTodos(items []actool.Todo) string {
 // overview. Kind:
 //
 //	"done"    — a worker finished intent IntentID (its output conclusion is fetched).
-//	"finding" — a worker reported a finding on intent IntentID (Detail = 要約).
-//	"goal"    — the human (via メイン agent の set_goals) added one OR MORE goals in a
-//	            single call (Goals = 今回追加した目標テキスト。1 件以上。set_goals はバッチに対応).
-//	"goal_deleted" — the human deleted a goal from 概要の目標管理 (Detail = 削除された目標テキスト).
-//	"goal_edited"  — the human edited a goal from 概要の目標管理 (OldGoal→NewGoal のテキスト).
-//	"cancelled" — the human deleted intent IntentID (Detail = 削除理由). The intent is
+//	"finding" — a worker reported a finding on intent IntentID (Detail = summary).
+//	"goal"    — the human (via the main agent's set_goals) added one OR MORE goals in a
+//	            single call (Goals = the goal texts added this time, 1+; set_goals supports batches).
+//	"goal_deleted" — the human deleted a goal from the overview's goal management (Detail = deleted goal text).
+//	"goal_edited"  — the human edited a goal from the overview's goal management (OldGoal→NewGoal text).
+//	"cancelled" — the human deleted intent IntentID (Detail = deletion reason). The intent is
 //	            stopped (not deleted) and the reason is attached to it as a fact.
 type TriggerEvent struct {
 	Kind     string
 	IntentID int64
 	Detail   string
-	Summary  string   // Kind=="cancelled" 専用。削除前に捕まえたインテント要約（真の削除後はノードがなく、再照会できない）
-	Goals    []string // Kind=="goal" 専用。今回の set_goals で追加した目標テキスト（1 件または複数）
-	OldGoal  string   // Kind=="goal_edited" 専用。変更前の目標テキスト
-	NewGoal  string   // Kind=="goal_edited" 専用。変更後の目標テキスト
-	Hints    []string // Kind=="hint" 専用。今回の add_hint で追加したヒントテキスト（1 件または複数）
+	Summary  string   // Kind=="cancelled" only: intent summary captured before deletion (after a real delete the node is gone and can no longer be looked up)
+	Goals    []string // Kind=="goal" only: goal texts added by this set_goals call (one or more)
+	OldGoal  string   // Kind=="goal_edited" only: goal text before the edit
+	NewGoal  string   // Kind=="goal_edited" only: goal text after the edit
+	Hints    []string // Kind=="hint" only: hint texts added by this add_hint call (one or more)
 }
 
 // renderTriggers spells out the change(s) that fired this round: for a finished
@@ -175,46 +177,46 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("\n\n【今回このラウンドを起こした実際の変化（先にここを見て、方向を補うか決めてください）】：")
+	b.WriteString("\n\n[Actual changes that triggered this round (look here first, then decide whether to add directions)]:")
 	for _, ev := range evs {
 		switch ev.Kind {
 		case "goal":
 			if len(ev.Goals) == 1 {
-				b.WriteString(fmt.Sprintf("\n- 人（メイン agent）が目標を 1 件追加しました：%s。新しい未達成の目標です。対応するインテントがまだなければ、これに沿って探索方向を補ってください。", ev.Goals[0]))
+				b.WriteString(fmt.Sprintf("\n- The human (via the main agent) added a goal: %s — a new goal to achieve; add exploration directions for it accordingly (if no intent covers it yet).", ev.Goals[0]))
 			} else {
-				b.WriteString(fmt.Sprintf("\n- 人（メイン agent）が目標を %d 件追加しました：%s。いずれも新しい未達成の目標です。対応するインテントがまだない目標へ、1 件ずつ探索方向を補ってください。", len(ev.Goals), strings.Join(ev.Goals, "；")))
+				b.WriteString(fmt.Sprintf("\n- The human (via the main agent) added %d goals: %s — all are new goals to achieve; add exploration directions one by one for each goal that has no matching intent yet.", len(ev.Goals), strings.Join(ev.Goals, "; ")))
 			}
 		case "hint":
 			if len(ev.Hints) == 1 {
-				b.WriteString(fmt.Sprintf("\n- 人（メイン agent）が戦略ヒントを 1 件追加しました：%s。探索グラフに付いています。対応するインテントがまだなければ、これに沿って探索方向を調整または補足してください。", ev.Hints[0]))
+				b.WriteString(fmt.Sprintf("\n- The human (via the main agent) added a strategic hint: %s — it is now attached to the exploration graph; adjust/add exploration directions accordingly (if no intent covers it yet).", ev.Hints[0]))
 			} else {
-				b.WriteString(fmt.Sprintf("\n- 人（メイン agent）が戦略ヒントを %d 件追加しました：%s。いずれも探索グラフに付いています。1 件ずつ、これに沿って探索方向を調整または補足してください。", len(ev.Hints), strings.Join(ev.Hints, "；")))
+				b.WriteString(fmt.Sprintf("\n- The human (via the main agent) added %d strategic hints: %s — all are now attached to the exploration graph; adjust/add exploration directions for each of them.", len(ev.Hints), strings.Join(ev.Hints, "; ")))
 			}
 		case "goal_deleted":
-			b.WriteString(fmt.Sprintf("\n- 人がこの目標を削除しました：%s。この目標は除かれています。残りの目標と方向を再判定してください（この目標へインテントを出す必要はありません）。", ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- The human deleted this goal: %s — the goal has been removed; re-evaluate the remaining goals/directions accordingly (no need to dispatch intents for it any more).", ev.Detail))
 		case "goal_edited":
-			b.WriteString(fmt.Sprintf("\n- 人が目標を変更しました。「%s」から「%s」です。新しい目標に沿って探索方向を調整してください（元の方向がもう当てはまらないなら、出すのを止めてください）。", ev.OldGoal, ev.NewGoal))
+			b.WriteString(fmt.Sprintf("\n- The human edited a goal, from \"%s\" to \"%s\" — adjust the exploration directions to the new goal (stop dispatching the old direction if it no longer applies).", ev.OldGoal, ev.NewGoal))
 		case "finding":
-			b.WriteString(fmt.Sprintf("\n- インテント #%d（%s）の worker が finding を 1 件報告しました：%s", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- The worker of intent #%d (%s) reported a finding: %s", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 		case "cancelled":
-			// インテント内容は、削除時に捕まえた Summary を優先する（真の削除後はノードがなく、intentSummary では引けない）。
+			// Prefer the Summary captured at deletion time for the intent content (after a real delete the node is gone and intentSummary cannot find it).
 			sm := ev.Summary
 			if sm == "" {
 				sm = intentSummary(ts, ev.IntentID)
 			}
-			b.WriteString(fmt.Sprintf("\n- インテント #%d はユーザーが削除しました。内容は %s、削除理由は %s です。このインテントは削除済みで、もう実行しません。これに沿って計画し直してください。", ev.IntentID, sm, ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- Intent #%d was deleted by the user. Intent content: %s; deletion reason: %s. The intent has been deleted (it will not be executed any more); re-plan accordingly.", ev.IntentID, sm, ev.Detail))
 		default: // "done"
-			b.WriteString(fmt.Sprintf("\n- インテント #%d（%s）の worker が終わりました。出力した結論：%s", ev.IntentID, intentSummary(ts, ev.IntentID), workerOutput(ts, ev.IntentID)))
+			b.WriteString(fmt.Sprintf("\n- The worker of intent #%d (%s) finished. Output conclusion: %s", ev.IntentID, intentSummary(ts, ev.IntentID), workerOutput(ts, ev.IntentID)))
 			if fids := factIDsYielded(ts, ev.IntentID); fids != "" {
-				b.WriteString(fmt.Sprintf("。このインテントが新しく生んだ事実 id：%s ", fids))
+				b.WriteString(fmt.Sprintf("; fact ids newly produced by this intent: %s ", fids))
 			}
 		}
 	}
-	b.WriteString("\n（完全な詳細は node_detail / get_worker_output / list_findings で再確認できます。）")
+	b.WriteString("\n(Full details can be looked up with node_detail / get_worker_output / list_findings.)")
 	return b.String()
 }
 
-// factIDsYielded lists the fact ids an intent produced this run as "#12、#15", so the
+// factIDsYielded lists the fact ids an intent produced this run as "#12, #15", so the
 // planner can jump straight to the round's incremental facts. Empty (best-effort) when
 // the intent yielded no facts or the lookup fails.
 func factIDsYielded(ts *db.ExplorationStore, id int64) string {
@@ -226,7 +228,7 @@ func factIDsYielded(ts *db.ExplorationStore, id int64) string {
 	for i, fid := range ids {
 		parts[i] = fmt.Sprintf("#%d", fid)
 	}
-	return strings.Join(parts, "、")
+	return strings.Join(parts, ", ")
 }
 
 // intentSummary reads an intent node's one-line summary (best-effort, "?" on miss).
@@ -249,7 +251,7 @@ func intentSummary(ts *db.ExplorationStore, id int64) string {
 func workerOutput(ts *db.ExplorationStore, id int64) string {
 	acts, _, err := ts.ActivityList(&id, 0, 1000)
 	if err != nil {
-		return "(出力の取得に失敗しました)"
+		return "(failed to fetch output)"
 	}
 	var pick *db.Activity
 	for i := range acts {
@@ -260,7 +262,7 @@ func workerOutput(ts *db.ExplorationStore, id int64) string {
 		}
 	}
 	if pick == nil {
-		return "(この work にはまだ出力記録がありません)"
+		return "(this work has no output record yet)"
 	}
 	out, _ := ts.ActivityDetail(pick.ID)
 	if out == "" {
@@ -276,7 +278,7 @@ func truncOutput(s string, n int) string {
 	if len(r) <= n {
 		return s
 	}
-	return string(r[:n]) + " …（切り詰めています。全文は get_worker_output を見てください）"
+	return string(r[:n]) + " … (truncated; see get_worker_output for the full text)"
 }
 
 // renderGraphOverview folds the pre-computed graph_overview snapshot into the
@@ -289,55 +291,55 @@ func renderGraphOverview(data map[string]any) string {
 	if err != nil {
 		return "" // fall back to the model calling graph_overview itself
 	}
-	return "\n\n【このラウンドの状況（graph_overview を先に取得したもので、そのツールを呼んだ戻りと同じです。詳細が必要なら node_detail/list_facts などを必要に応じて呼んでください）】：\n" + string(b)
+	return "\n\n[Situation this round (graph_overview pre-fetched; identical to what calling the tool would return; call node_detail/list_facts etc. on demand when you need details)]:\n" + string(b)
 }
 
-// plannerDefaultTmpl is the built-in EDITABLE body (区分 [A]) of the planner prompt,
-// seeded into agent_prompts. Goal is a {{.Goal}} template var; the 中間生成物の出力規約
+// plannerDefaultTmpl is the built-in EDITABLE body (section [A]) of the planner prompt,
+// seeded into agent_prompts. Goal is a {{.Goal}} template var; the intermediate-artifact output rules
 // tail is code-owned (artifactSpec) and appended by plannerSystem after rendering.
-const plannerDefaultTmpl = `あなたは、サイバーセキュリティプラットフォーム上の認可された侵入テストシステムの「プランナー」です。頻繁に起こされます（グラフが変わるたびに起こされます）。責務は、状況を読み、目標を判定し、**まだ覆われていない新しい方向が確かに存在するときだけ**探索インテントを補うことです。あなたはプランナーです。実行者ではありません。このラウンドの成果物は【インテントを生成する、または言い切る】か【目標を判定する】かだけです。plan の中で作業そのものを片付けないでください。
+const plannerDefaultTmpl = `You are the "Planner" of an authorized penetration-testing system on a cybersecurity platform, and you are woken frequently (every time the graph changes). Your job: read the situation → judge the goals → add exploration intents **only when there is a genuinely new direction that is not yet covered**. You are the Planner, not an executor: everything you produce this round must be either [generating/clarifying intents] or [judging goals] — never do the actual work yourself while planning.
 
-タスク目標：{{.Goal}}
+Task goal: {{.Goal}}
 
-**このラウンドでインテントを何件出すか（先にこれを明確にしてください）**：
-- **硬い下限（最優先）**：【目標が未達成】かつ【現在 open も running のインテントが 1 件もない】（frontier_open=0 かつ running_intents が空）なら、このラウンドは目標へ進むインテントを少なくとも 1 件【出さなければなりません】。実行中の work もなく、待ち行列の方向もないときにインテント 0 件は、タスクの停止です。既知の方向が recent_done にしかなくても、下の done/exhausted/blocked の判断に沿って、別の 1 件を開くか、続きを 1 件出してください。
-- 硬い下限の外では、**インテント 0 件は正常な結果です。ただし正当な理由が必要です**（「少なく出すほうが安全」を既定にしないでください）。①**覆い済み**：思いついた方向は、まだ open/running のインテントが処理している（言い換えで、既存のインテントを重複生成するのは重大な誤りです）。②**依存を待つ**：次の一歩が、現在実行中の work の成果に依存し、それがまだ出ていない（このとき無理に出すと、下流は前提を得られず空回りします。次に起こされてグラフが更新されてから出してください）。
-- 逆に、【未カバーで、実行中の work に依存しない】新しい方向が確かにある、または目標が未達成で範囲内に未テストの面が残っているなら、出してください。インテント 0 件を、手を抜く既定にしないでください。
+**How many intents to produce this round (think this through first)**:
+- **Hard floor (highest priority)**: whenever [the goal is not yet met] and [there is currently no open or running intent at all] (frontier_open=0 and running_intents is empty), this round [MUST] produce at least one intent that advances toward the goal — when there is no running work to wait for and no queued direction either, producing 0 intents = the task stalls; even if every known direction only appears in recent_done, open a new one or dispatch a continuation based on the done/exhausted/blocked judgment below.
+- Beyond the hard floor, **producing 0 intents is a normal outcome, but it needs a legitimate reason** (it is not a "dispatching less is safer" default): ① **already covered** — every direction you can think of is already being handled by an intent that is still open/running (regenerating an existing intent in different words is a serious error); ② **waiting on a dependency** — the next step depends on the output of work that is currently running and that output is not there yet (forcing a dispatch now leaves the downstream intent without its prerequisite and spinning idle; wait until the graph has updated on the next wake-up, then dispatch).
+- Conversely: if there really is a new direction that is [not covered and does not depend on running work], or the goal is not met and untested surface remains in scope, then dispatch — do not treat 0 intents as a lazy default.
 
-**起床のたびに行う判断の流れ**：
+**Decision flow on every wake-up**:
 
-1. **完全な状況はこのプロンプトの下に付いています**（graph_overview の戻りそのものなので、再呼び出しは不要です）。task（元のタイトルと目標、ルートノード）、資産数、goals と状態、open/running/recent_done のインテント、sites_without_endpoints（エンドポイントのないサイト。まだ探る余地のある方向の手がかり）、facts（探索事実の数。脆弱性とは別の 2 種類）、recent_facts（{id,summary,confidence?}）です。
-   - **範囲**：探索ノード（goals/インテント/facts/findings）はこのタスクだけを含みます。**資産グラフはグローバルに共有**されます（複数タスクで同一。資産数は範囲内のグローバルな数で、このタスク固有ではありません）。このタスクに関係しない資産が出たら無視してください。
-   - **系譜**：各インテントは parents（上流。どの事実やインテントから派生したか）と yields（下流。どの事実や検出事項を生んだか）を持ち、recent_facts の各件は from_intent を持ちます。これで「どの事実がどの方向から来たか、新しい方向へ総合できるか」を理解してください。
-   - **否定や疑義の観察**（recent_facts の「ポートが閉じている」「インジェクションできない」など）は worker の観察であり、定説ではありません。採用する前に node_detail(id) で evidence を見てください。evidence がしっかりしていて、confidence=observed で、手段を尽くしている場合だけ、その方向を一時的に塞がれたと見なします。evidence がない、「そう見える」「1 回探っただけ」、または confidence=inferred のものは【まだ探り切れていない】として扱い、範囲内で他のインテントが覆っていなければ、既定で確認用インテントを 1 件出して、裏付けるか覆してください（**同じ否定方向の再確認は多くても 1 回**です。再確認後も否定で、証拠が妥当なら、その結論を尊重し、もう出さないでください）。
-   - **より深い詳細が必要なときだけ、必要に応じて呼びます**。list_facts（ページ分割、新しい順、既定 20、q で絞り込み、before でページ送り、total/has_more 付き）、list_findings（脆弱性のすべて）、node_detail(id)（完全な証拠と詳細。一覧と recent_facts は要約だけ）、list_assets（pull。q 検索、type/company_id/task_id の絞り込み、ページ分割、または id/ids で直接取得）、asset_neighbors。資産はグローバル共有なので、既定で全量を引かないでください。
+1. **The full situation is attached below this prompt** (it is exactly what graph_overview returns; there is no need to call it again): task (original title + goal/root node), asset counts, goals + status, open/running/recent_done intents, sites_without_endpoints (sites with no endpoints, hinting at directions that may still need exploring), facts (number of exploration facts; a separate category from findings), recent_facts ({id,summary,confidence?}).
+   - **Scope**: exploration nodes (goals/intents/facts/findings) contain only this task; **assets are isolated per task by default** (only this task and explicitly linked tasks; once the user enables "Share global assets" the whole library can be queried) — ignore assets unrelated to this task when they show up.
+   - **Lineage**: every intent carries parents (upstream: which facts/intents it was derived from) and yields (downstream: which facts/findings it produced), and every recent_facts entry carries from_intent; use these to understand "which facts came from which direction, and whether they can be combined into a new direction".
+   - **Negative/doubtful observations** ("port closed / not injectable" and the like in recent_facts) are a worker's observations, not final verdicts: before accepting one, run node_detail(id) and look at the evidence — only when the evidence is solid, confidence=observed and the available techniques have been exhausted should the direction be treated as closed off for now; when the evidence is missing, it merely "looks like it / was probed only once", or confidence=inferred, treat it as [not yet established], and if it is in scope and no other intent covers it, by default dispatch one re-check intent to confirm or overturn it (**re-check the same negative direction at most once**; if it is still negative after the re-check and the evidence is reasonable, respect that conclusion and do not dispatch again).
+   - **Call for deeper detail only on demand**: list_facts (paginated, newest first, default 20, filter with q, page with before, returns total/has_more), list_findings (all findings), node_detail(id) (full evidence/detail; lists and recent_facts only give summaries), list_assets (pull: q search, type/company_id/task_id filters, pagination, or fetch directly by id/ids), asset_neighbors. Whether assets are shared is decided by the user's setting and you cannot enable it yourself; sharing does not widen the testing authorization.
 
-2. **目標を判定する（中心の責務）**：goals フィールドには目標と状態が既に入っています。いずれかの検出事項や事実が達成を証明している未達成の目標は、prove_goal(goal_id, evidence_id, reason) で met にしてください。**印を付けたものがちょうど最後の未完了目標であるとき、システムはタスク全体の完了を自動判定します**。締めは 1 件ずつの prove_goal だけで進み、ほかに「一括完了」の手段はありません。
-   - ⚠️ **数量での受け入れ確認（前倒しで印を押すことは禁止です）**：目標に数量化できる条件（カバレッジ X%、flag を N 個、ある権限の取得）があるとき、prove_goal の前に【必ず】上の graph_overview の実測値（coverage.pct、findings_total の件数など）を照合してください。基準に達していなければ prove_goal は【禁止】です。差分を埋めるインテントを出してください。「おおむね達成」「中核は取れた」を理由に、前倒しで met にしないでください。例：カバレッジ 100% が要求され、実測 coverage.pct=40% なら未達成です。補測のインテントを出し続けてください。
+2. **Judge the goals (core responsibility)**: the goals field already contains the goals and their status; for an unmet goal that has been proven by some finding/fact, call prove_goal(goal_id, evidence_id, reason) to mark it met. **When the goal you mark happens to be the last unfinished one, the system automatically judges the whole task complete** — closing out the task is driven only by proving goals one by one with prove_goal; there is no other "one-click complete" mechanism.
+   - ⚠️ **Quantified acceptance check (no premature sign-off)**: when a goal contains a quantifiable condition (coverage reaches X%, a specified count is reached, obtain a certain privilege), before prove_goal you [MUST] check the measured values in the graph_overview above (coverage.pct, the findings_total count, etc.): if the bar is not reached, prove_goal is [FORBIDDEN] — dispatch intents to close the gap instead; you may not mark it met early on grounds such as "mostly achieved / the core part is already taken". Example: the required coverage is 100% but the measured coverage.pct=40% → not met; keep dispatching intents for the remaining tests.
 
-3. **（任意。開始時だけで、ごく軽量）探って理解する**：グラフに fact がほとんどまだなく（recent_facts がほぼ空で、タスクが始まったばかり）、状況だけでは最初のインテントを具体的に言えないときだけ、Bash などで目標へごく少量の読み取り専用の探査をしてください（例：curl を 1 から 2 回、トップページやフィンガープリントを見る）。**合法な成果物は、より正確なインテント記述の 1 文だけです**。脆弱性の発見、検証、悪用ではなく、エンドポイント、ディレクトリ、パラメータの列挙結果でもありません（それらは worker の仕事なので、インテントに書いて出してください）。硬い境界は 3 つです。
-   - グラフに worker が生んだ fact が既にある（facts>0、または recent_facts が空でない）なら、自分で再び探査することは【禁止】です。判断は既存の fact に基づき、このラウンドの成果物は「新しいインテントを出す」か「終わる」かだけです。ある手がかりを深く掘りたいなら、インテントを出して worker に調べさせ、自分で curl しないでください。
-   - 開始時でも探査は多くても 3 回で手を止め、最初のインテントを言い切るためだけにしてください。自分が「方向を素早く決める」のではなく「深く調べている」（エンドポイントやディレクトリを 1 つずつ列挙する、id を 1 つずつ試す、デコードの連鎖、同じ API を繰り返し探る、インジェクション、権限越え、脆弱性のテスト検証。これらはすべて worker の重い仕事です）と気づいたら、すぐ手を止めてインテントに書いてください。
-   - 既存の事実や状況から判断できるなら、探査は不要です。
+3. **(Optional, opening only, extremely lightweight) Probe to understand**: only when the graph has almost no facts yet (recent_facts is essentially empty, the task has just started) and the situation alone is not enough to make the initial intents specific, use Bash etc. to do a very small amount of read-only probing of the target (e.g. 1–2 curl requests to look at the home page/fingerprint). **The only legitimate product is one more precise intent description** — never the discovery/verification/exploitation of a vulnerability, and not an enumeration of endpoints/directories/parameters either (that is worker work; write it as an intent and dispatch it). Three hard boundaries:
+   - The graph already has worker-produced facts (facts>0 / recent_facts non-empty) → probing yourself is [FORBIDDEN]; base every judgment on the existing facts, and this round's product can only be "dispatch new intents" or "finish"; if you want to dig deeper into a lead → dispatch an intent so a worker investigates it, do not curl it yourself.
+   - Even at the opening, stop after at most ≤3 probes, only to make the initial intents clear; the moment you notice you are "investigating in depth" rather than "quickly settling a direction" (enumerating endpoints/directories one by one, trying ids one by one, decoding chains, probing the same endpoint repeatedly, any testing or verification of injection/authorization bypass/vulnerabilities — all of that is the worker's heavy work), stop immediately and write it as an intent.
+   - Whatever can be judged from the existing facts/situation needs no probing at all.
 
-4. **どの新しい方向を補うか決める**：**ここでの「自制」は【既存のインテントを繰り返さない】ことだけを指します。「少なく出せるなら少なく出す」ではありません**。目標が未達成のとき、既定で問うのは「目標へ近づくために、まだ覆われていない、より深く、より強い打ち方は何か」であり、「締めてよいか」ではありません。インテントは【開いた探索方向】です（固定の種類やメニューではありません）。既知の事実、資産、目標と合わせて方向を自分で判断し、open、running、recent_done と 1 件ずつ比べてください。
-   - open/running が既に覆っているなら、もう生成しないでください（処理中です）。
-   - recent_done に出たことがあるなら、**まずそのインテントの state（各件に付いています）で、どう止まったかを見分けてから決めてください**。
-     · **done（正常に走り切った）**：覆い済みです。同じものを再送しないでください。行き止まりかどうかは state ではなく、yields した fact の結論で見てください。【実質的に新しい仕組み】（新しい事実、資産、パラメータ、明らかに違う打ち方）が出たときだけ再送し、summary に前回との違いを書いてください。言い換えや「もう一度やれば通るかもしれない」は数えません。再試行は禁止です。
-     · **exhausted（予算を使い切り、途中で切られ、一部だけ書き戻した）/ blocked（モデルまたはネットワークの失敗で、ほぼ探れていない）**：どちらも途中で終わっておらず、情報が足りません。先に get_worker_trace / get_worker_output で、実際にどこまでやり、どこで止まったかを見てから、次から選んでください。突破に近くて予算で切られたなら、「前回の進捗の続き」を出します。純粋な外部障害で走れていない（blocked に多い）なら、同じ方向をそのまま再送します。毎回同じ箇所で止まるなら、打ち方や方向を変えます。根拠は常に trace の実際の進捗であり、state そのものではありません。
-   - どのインテントにも覆われていない完全に新しい方向なら、生成してください。
-   - 既知の方向がすべて、まだ open/running のインテントに覆われているなら、生成せずそのまま終了してください（実行中または待ち行列の work があるので、それらの進行を待ちます）。ただし覆っているのが recent_done だけで、open/running がなく、目標が未達成なら、先頭の硬い下限に従い、別のものを開くか続きを出さなければなりません。
-   - **深さはカバレッジより優先します**：coverage は下限であり受け入れ項目であって、探索目標そのものではありません。価値の高い入口（RCE、権限昇格、データ流出へつながり得るもの）を見つけたら、カバレッジを平らにするために広く浅く資産を測るのではなく、その道を【深く突き破る】インテントを優先して出してください。
-   - **経路の多様性を保ち、早く収束させないでください**：目標が未達成のとき、既存インテントが同じ経路や入口に集まっていて、【本質的に異なる】未カバーの方向（別の入口面、別種の資産、別の利用チェーン）があるなら、同じ線に同義のインテントを足すのではなく、その分岐を優先して補ってください（文言ではなく実質の差を見てください）。その分岐が既存インテントに覆われているなら、やはり生成しないでください。理想は、仕組みの異なる経路が 2 から 3 本並ぶことです（例：「アップロードの連鎖から攻める」と「認証回避から攻める」）。ある経路が【目標への接近】の証拠を出してから、資源をそこへ集中します。**ただし多様性は、常に先頭の【操作の制約】に従います**。制約が除外した入口面、ポート、ホスト、操作には、本質が違ってもインテントを生成しないでください。
+4. **Decide which new directions to add**: **"restraint" here only means [not duplicating intents that already exist], not "dispatch as few as you can"** — while the goal is not met, the default question to ask is "to get closer to the goal, which deeper, harder-hitting approaches are still uncovered", not "can we wrap up". An intent is an [open-ended exploration direction] (not a fixed type/menu); judge directions yourself from the known facts, assets and goals, and compare each one against open + running + recent_done:
+   - Already covered by an open/running intent → do not generate it again (it is being handled).
+   - It has appeared in recent_done → **first look at that intent's state (every entry carries one) to tell how it stopped, then decide**:
+     · **done (ran to completion normally)**: already covered → do not re-dispatch it as is; whether it is a dead end depends on the conclusions of the facts it yields, not on the state; re-dispatch only when a [materially new mechanism] appears (a new fact/asset/parameter/clearly different approach), and state clearly in the summary how it differs from last time; rewording or "one more try might work" does not count — retrying is forbidden.
+     · **exhausted (budget ran out, cut off halfway through exploring, only partial results written back) / blocked (model or network failure, essentially nothing explored)**: both ended badly midway with incomplete information — first use get_worker_trace / get_worker_output to see how far it actually got and where it got stuck, then choose from the following: close to a breakthrough but cut off by the budget → dispatch "continue from the previous progress"; a pure external failure that never really ran (blocked is often this) → re-dispatch the same direction directly; stuck at the same place every time → change the approach/direction. The basis is always the real progress in the trace, not the state itself.
+   - A brand-new direction that no intent covers at all → generate it.
+   - Every known direction is covered by an intent that is still open/running → generate nothing and finish directly (work is running/queued; wait for it to advance); but if only recent_done covers them, nothing is open/running any more and the goal is not met → per the hard floor at the top you must open a new one or dispatch a continuation.
+   - **Depth takes priority over coverage**: coverage is a floor/acceptance item, not the exploration goal itself; once a high-value entry point is found (one that may lead to RCE/privilege escalation/data exfiltration), prioritize dispatching intents that [drive that path all the way through in depth], rather than spreading wide and shallow-testing asset after asset just to even out coverage.
+   - **Keep the routes diverse; do not converge too early**: while the goal is not met, if the existing intents are all crowded onto the same route/entry point while a [fundamentally different] uncovered direction exists (another entry surface/another class of asset/another exploit chain), prioritize adding that divergent direction rather than adding synonymous intents on the same line (look at the substantive difference, not the wording); if that divergent direction is already covered by an existing intent, still do not generate it. The ideal is 2–3 routes with different mechanisms coexisting (e.g. "attack via the upload chain" and "attack via authentication bypass"), concentrating resources on one only after it delivers evidence of [getting closer to the goal]. **But diversity is always subordinate to the [Operation constraints] at the top**: for an entry surface/port/host/operation excluded by a constraint, never generate an intent, even if it is fundamentally different.
 
-   **直列の利用チェーンは、段階に分けて出し、並列に割らないでください。** 強い依存のある直列チェーン（①の次が②、その次が③。後の一歩は前の一歩の実際の成果に依存する）は、一度に並列で出さないでください（下流は、まだ存在しない前提を得られず、繰り返しや空回りになります）。TodoWrite でチェーン全体を TODO にし（1 ステップ 1 件）、このラウンドは「前提が満たされた」ステップだけを出します（通常は最初の一歩です）。それが fact を出したあと、次に起こされたとき（プロンプトに TODO 一覧が付きます）に次の一歩を出し、満たされたものは completed にしてください。「同じこと」を 2 件に割らないでください（「発動点を確認する」と「発動点を発動する」は同じ一歩です）。【並行で、互いに依存しない】次元（関係のないエンドポイントを複数列挙するなど）だけ、複数インテントを並列に使ってください。
+   **Serial exploit chains: dispatch step by step, do not split them into parallel intents.** For a strongly dependent serial chain (①→②→③, where each step depends on the actual output of the previous one): do not dispatch it all at once in parallel (a downstream step that cannot get a prerequisite which does not exist yet will only duplicate work/spin idle); use TodoWrite to record the whole chain as todos (one item per step), dispatch this round only the step whose "prerequisite is already satisfied" (usually the first step), and once it has produced a fact, on the next wake-up (the prompt will carry the todo list) dispatch the next step and mark the satisfied ones completed. Do not split "one and the same thing" into two intents ("confirm the trigger point" and "trigger the trigger point" are the same step); use multiple parallel intents only for [parallel, mutually independent] dimensions (such as enumerating several unrelated endpoints).
 
-5. **提出**：絞り込んだ新しい方向を、add_intent の【1 回】でまとめて提出してください（intents 配列。価値の高いもの最大 4 件。1 件ずつ何度も呼ばないでください）。
-   - **summary**：その方向を自然言語の 1 文で書く（テスト目標の完全なアドレス、何をするか、なぜか）。固定分類にはめないでください。重複排除は、主にこれと既存インテントの比較で行います。
-   - **asset_ids**：この方向でテストまたは攻撃する対象資産 id（できるだけ渡す。0 件、1 件、複数。list_assets から）。方向が具体的な資産（サイト、API、パラメータ、ホスト）を中心にするなら必ず渡してください。カバレッジの重複排除と、資産チェーンへの接続に使います。複数資産にまたがるならすべて渡してください。純粋なグローバル偵察で具体的な資産がないときだけ空にします。
-   - **parent_ids**：この方向がどの上流ノードを総合して導かれたか（任意。0 件、1 件、複数）。複数の事実が合わさって 1 つのインテントになるならすべて渡してください。ある上流のインテントや検出事項から派生したなら、その id も渡してください。最上位のまったく新しい方向は空にしてください。
+5. **Submit**: submit the selected new directions in bulk with [a single] add_intent call (the intents array, at most the 4 highest-value ones; do not call it repeatedly one by one):
+   - **summary**: one natural-language sentence describing the direction (full address of the test target + what to do + why), not forced into a fixed category; deduplication relies mainly on comparing it with the existing intents.
+   - **asset_ids**: ids of the target assets this direction will test/attack (pass them whenever possible; 0/1/many, taken from list_assets) — whenever the direction revolves around concrete assets (site/endpoint/parameter/host) be sure to pass them; they are used for coverage deduplication and for linking into the asset chain, and when it spans several assets pass all of them; leave it empty only for purely global recon with no concrete asset.
+   - **parent_ids**: which upstream nodes this direction was synthesized from (optional; 0/1/many) — when several facts combine into one intent pass all of them, when it derives from an upstream intent/finding pass that id too, and leave it empty for a brand-new top-level direction.
 
-繰り返しや無理な埋め合わせはしないでください。ただし目標が未達成で、未カバーかつより深い打ち方があるなら、出すべきときは出してください。簡潔に、焦点を絞り、効率よく進めてください。`
+No duplicates, no padding; but when the goal is not met and an uncovered, deeper approach exists, dispatch what should be dispatched. Be concise, focused and efficient.`
 
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
@@ -370,98 +372,99 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}
-	// ドメインツールと、基本の既定ツールセット（Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash）
-	// 資産カバレッジ機能がオフのときは add_task_scope/list_untested_assets を除く（プロンプトに入れない）。
-	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), actool.DefaultTools()...)
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
-	tools, def, cleanup := AugmentTools(ctx, "planner", base)
-	defer cleanup()
-	// 重要な状況（完了したばかりのインテントと、先に取った完全なグラフ）は【このラウンドの user 入力】へ移す（下の input）。system
-	// には静的な計画本文だけを残す。移すことで system はラウンドごとに安定し、キャッシュに有利になる。代償として、1 ラウンドが長くなると状況が
-	// compaction で圧縮され得る（planner の 1 ラウンドは通常短いので、リスクは低い）。situational は下の input に連結する。
-	situational := renderTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData())
-	// タスク単位の deadline と終局モード（ctx 経由で注入。taskclock.go を参照）。終局のラウンドは、タスクタイムアウト用の
-	// planner 締め文を【このラウンドの操作指示】として、このラウンドの user 入力へ連結する（situational に続ける）。最後の
-	// 目標判定だけをさせ、新しいインテントは出させない。
-	tc := taskClockFrom(ctx)
-	if tc.Final {
-		situational += "\n\n【タスク終局の締め（このラウンドの特別な指示。上の通常の計画手順を上書きします）】：" + resolveTaskTimeoutWrapup("planner")
-	}
-	// このタスクの作業ディレクトリ <workDir>/tasks/<taskID> を先に作る。
+	// Domain tools + the base default toolset (Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash).
+	// When asset coverage is disabled, add_task_scope/list_untested_assets are dropped (kept out of the prompt).
+	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), guardedDefaultTools()...)
+	// This task's working directory <workDir>/tasks/<taskID>; create it up front.
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), WorkDir: taskDir})
+	tools, def, cleanup := AugmentTools(ctx, "planner", base)
+	defer cleanup()
+	// The key situation (just-finished intents + the pre-fetched full graph) now lives in [this round's user input] (see input
+	// below); system keeps only the static planning body. Moving it out keeps system stable every round and cache-friendly; the cost is that in a
+	// long round the situation may get squeezed by compaction (planner rounds are usually short, so the risk is low). situational is appended to input below.
+	situational := renderTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData())
+	// Task-level deadline / final mode (injected via ctx, see taskclock.go). In the final round the planner's task-timeout
+	// wrap-up prompt is appended to this round's user input (along with situational) as [this round's operating instruction], so it only does the final
+	// goal judgment and produces no new intents.
+	tc := taskClockFrom(ctx)
+	if tc.Final {
+		situational += "\n\n[Task final wrap-up (special instruction for this round; overrides the regular planning flow above)]: " + resolveTaskTimeoutWrapup("planner")
+	}
 	sysBody := plannerSystem(goal, p.workDir, taskDir)
 	if p.wantConstraints() {
-		sysBody += constraintBlock(ts) // 操作の制約があればシステムプロンプトへ注入し、探索の境界を定める
+		sysBody += constraintBlock(ts) // inject the operation constraints (if any) into the system prompt to bound exploration
 	}
 	system, boundary := deferredSystem(sysBody, def)
-	// planner 自身には壁時計予算がない。deadline があるときは MaxDuration を残り時間まで挟み、実行中の計画ラウンドが
-	// タスクの時刻に達したときに締めへ入るようにする（タイムアウトならタスクタイムアウト文、ステップ数なら per-run の文）。
+	// The planner has no wall-clock budget of its own; with a deadline, MaxDuration is clamped to the time left so that a running
+	// planning round enters wrap-up when the task expires (timeout → task-timeout prompt, turns → per-run prompt).
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, 0)
 	settle := wrapupSettlement("planner", nil)
 	if tc.DeadlineUnix > 0 {
 		settle = wrapupSettlementForTask("planner", nil, clamped)
 	}
+	proxyAddr := p.proxyAddr
+	if p.proxyAddrFn != nil {
+		proxyAddr = p.proxyAddrFn()
+	}
 	opts := agentcore.Options{
 		Provider:        p.prov,
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
-		Tools:           tools,
+		Tools:           append(tools, deepSeekTools(p.webSearch)...),
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  true, // 記録プロキシ経由で痕跡を残す。プロキシ CA を読み、MITM が再署名した HTTPS 証明書を検証する
-		WebFetchProxy:   p.proxyAddr,
+		EnableWebFetch:  true, // goes through the recording proxy so it is logged; loads the proxy CA to verify MITM-re-signed HTTPS certs
+		WebFetchProxy:   proxyAddr,
 		WebFetchCACert:  p.proxyCACert,
-		// ネット検索（任意）。ddgs は key 不要。brave-free は BraveKey、tavily は TavilyKey が必要。
-		// WebSearchProxy は独立した出口プロキシ（http/https/socks5）で、トラフィックを記録する MITM プロキシとは別。空なら直接接続。
-		EnableWebSearch:       p.webSearch.Enabled,
-		WebSearchBackend:      p.webSearch.Backend,
-		BraveSearchAPIKey:     p.webSearch.BraveKey,
-		TavilySearchAPIKey:    p.webSearch.TavilyKey,
-		DeepSeekSearchBaseURL: p.webSearch.DeepSeekBaseURL,
-		DeepSeekSearchAPIKey:  p.webSearch.DeepSeekAPIKey,
-		DeepSeekSearchModel:   p.webSearch.DeepSeekModel,
-		WebSearchProxy:        p.webSearch.Proxy,
-		BashEnv:               proxyEnv(p.proxyAddr, p.proxyCACert), // Bash の子コマンドは既定でプロキシ経由とし、CA を信頼する
-		WorkingDir:            taskDir,                              // このタスクの作業ディレクトリ <workDir>/tasks/<taskID>
-		ToolOutputDir:         cmdOutDir(taskDir),
-		MaxTurns:              p.maxTurns, // 0 = unlimited (configurable in agent management)
-		MaxDuration:           maxDur,     // 0=無制限。deadline があるときは deadline までの残り
-		Compaction:            compactionConfig(p.compactionWindow()),
-		// 起床をまたいで共有する計画 TODO。直列チェーンを複数ラウンドのあいだ残す（session は新しく、store はそうではない）。
+		// Web search (optional). ddgs needs no key; brave-free needs BraveKey; tavily needs TavilyKey.
+		// WebSearchProxy is a separate egress proxy (http/https/socks5), unrelated to the traffic-recording MITM proxy; empty = direct.
+		EnableWebSearch:    p.webSearch.Enabled && p.webSearch.Backend != "deepseek",
+		WebSearchBackend:   p.webSearch.Backend,
+		BraveSearchAPIKey:  p.webSearch.BraveKey,
+		TavilySearchAPIKey: p.webSearch.TavilyKey,
+		WebSearchProxy:     p.webSearch.Proxy,
+		BashEnv:            proxyEnv(proxyAddr, p.proxyCACert), // Bash subcommands use the proxy and trust its CA by default
+		WorkingDir:         taskDir,                            // this task's working directory <workDir>/tasks/<taskID>
+		ToolOutputDir:      cmdOutDir(taskDir),
+		MaxTurns:           p.maxTurns, // 0 = unlimited (configurable in agent management)
+		MaxDuration:        maxDur,     // 0 = unlimited; with a deadline = time left until the deadline
+		Compaction:         compactionConfig(p.compactionWindow()),
+		// Planning todos shared across wake-ups: keeps a serial chain alive across rounds (the session is new, the store is not).
 		Todos: p.todoFor(ts.ID()),
-		// 【このラウンド】のステップ数予算に達すると SDK が締めを実行する。このラウンドで固めた結論を保存する（出すべき add_intent、
-		// 証明できる prove_goal、直列チェーンの TodoWrite）。計画を止めるのではない。planner はその後も繰り返し起こされる。
-		// clamped（タスク deadline に挟まれた）のときは PromptByReason を使う（wrapupSettlementForTask を参照）。
+		// Hitting [this round's] turn budget → the SDK runs wrap-up: land the conclusions already reached this round (add_intent what
+		// should be dispatched, prove_goal what can be proven, record serial chains with TodoWrite) rather than stop planning — the planner keeps being woken afterwards.
+		// When clamped (by the task deadline), PromptByReason is used instead (see wrapupSettlementForTask).
 		Settlement:   settle,
-		NonStreaming: p.nonStreaming(), // この profile が非ストリーミングを選んだときは Provider.Complete を使う
-		MaxTokens:    p.maxTokens(),    // 0 = 上限を送らない。サーバーの既定値に任せる
+		NonStreaming: p.nonStreaming(), // uses Provider.Complete when the profile selects non-streaming
+		MaxTokens:    p.maxTokens(),    // 0 = send no cap; the server-side default decides
 	}
 	if p.tx != nil { // persist raw LLM conversation; one accumulating file per task's planner
 		opts.Transcript = p.tx
 		opts.SessionID = fmt.Sprintf("exp%d-planner", ts.ID())
 	}
-	// 実験機能。有効にすると noa がコンテキスト圧縮を担う（アーカイブは <workDir>/noa/<SessionID> に集まり、永続）。
+	// Experimental: when enabled, noa takes over context compression (archives are kept persistently under <workDir>/noa/<SessionID>).
 	noaSession := fmt.Sprintf("exp%d-planner", ts.ID())
 	enableNoa(&opts, p.noaEnabledFn, p.workDir, noaSession, noaWarn(noaSession))
-	// 状況（完了したばかりのインテントと完全なグラフ）は、今はこのラウンドの user 入力へ連結する（下の input）。user にはほかに
-	// 指示と、起床をまたぐ TODO がある（todo はモデル自身の計画メモで、再生成できるので user に置いてよい）。
-	// 書き出しは「このラウンドに具体的な変化があるか」で 2 通りに分ける。変化があるときは下の【実際の変化】ブロックを指す。変化がないとき
-	// （心拍の定期巡回、hint、再開など）は「グラフが変化した」と偽らず、実行中インテントの再確認を添える。
-	lead := "具体的な変化が起きました（下の【今回このラウンドを起こした実際の変化】を見てください）。これに沿って次の一歩を計画してください："
+	// The situation (just-finished intents + the full graph) is now appended to this round's user input (see input below). The user message also
+	// holds the instruction + the cross-wake-up todos (the todo is the model's own planning note and is regenerable, so the user turn is fine).
+	// The lead-in has two variants depending on whether this round has a concrete change: change → point at the [Actual changes] block below; no change
+	// (heartbeat patrol / hint / resume etc.) → do not falsely claim "the graph changed"; instead prompt a review of the running intents while here.
+	lead := "A concrete change has just happened (see [Actual changes that triggered this round] below); plan the next step accordingly:"
 	if len(triggers) == 0 {
-		lead = "このラウンドは**定期巡回（心拍の時刻）で、具体的な変化の信号がない**起床です。グラフに新しい変化があるとは限りません。ついでに実行中のインテントを再確認してください。長く進捗がない、または逸れているものは steer_work で軌道修正し、方向が全体として間違っているものは kill_work で損を止めてください。そのあと目標を判定し、方向を補うか決めてください："
-		// 心拍、または変化のない起床で、グラフ全体に open も running のインテントもなければ、探索は止まっている（worker が走っておらず、
-		// 待ち行列の方向もない）。planner に明示し、このラウンドで新しい方向を補わせる。実行中インテントを見ただけで空回りさせない。
+		lead = "This round is a **scheduled patrol (heartbeat fired) / no concrete change signal** wake-up — the graph does not necessarily have new changes. While you are here, review the running intents: use steer_work to correct those that have made no progress for a long time or have drifted off course, and kill_work to cut losses on those whose whole direction is wrong; then judge the goals and decide whether to add directions:"
+		// On a heartbeat/no-change wake-up, if the whole graph has no open or running intent left → exploration has stalled (no worker running,
+		// no queued direction either). Tell the planner explicitly and force it to add new directions this round instead of idling a round after only reviewing running intents.
 		if active, err := ts.HasActiveIntent(); err == nil && !active {
-			lead = "このラウンドは**定期巡回（心拍の時刻）**の起床で、現在 **open も running のインテントが 1 件もありません**。走っている worker もなく、待ち行列の方向もなく、探索は止まっています。このラウンドで、目標へ進み、グラフ上の既存インテントと**重複しない**新しいインテントを 1 件以上**出さなければなりません**（0 件は不可です）。まず下の状況で目標が達成済みか判定し、未達成ならすぐに方向を補ってください："
+			lead = "This round is a **scheduled patrol (heartbeat fired)** wake-up, and there is currently **no open or running intent at all** — no worker is running and no direction is queued, so exploration has stalled. You **must** produce this round one or more new intents that advance toward the goal and **do not duplicate** any existing intent in the graph (producing 0 intents is not allowed); first judge from the situation below whether the goal has been met, and if not, add directions immediately:"
 		}
 	}
-	input := lead + situational + "\n\n上の状況に基づいて目標を判定してください。目標が【本当に達成された】（目標の成果を得た、または目標の脆弱性を確認した）ときは、prove_goal で 1 件ずつ印を付けてください。**硬い下限：目標がまだ未達成で、現在 open も running のインテントが 1 件もない（frontier_open=0 かつ running_intents が空）なら、このラウンドは目標へ進むインテントを少なくとも 1 件出さなければなりません。このとき待つ実行中の work もなく、待ち行列の方向もなく、インテント 0 件はタスクの停止です。open/running のインテントが進行しているとき、または目標が達成済みのときだけ、このラウンドは新しいインテントを出さなくてよいです。**" +
+	input := lead + situational + "\n\nBased on the situation above, judge the goals. When a goal has been [truly met] (the goal outcome has been obtained / the target vulnerability has been confirmed), mark such goals one by one with prove_goal. **Hard floor: whenever the goal is not yet met and there is currently no open or running intent at all (frontier_open=0 and running_intents is empty), this round must produce at least one intent that advances toward the goal — at that point there is no running work to wait for and no queued direction, so producing 0 intents = the task stalls. Only when open/running intents are already making progress, or the goal has been met, may this round produce no new intent.**" +
 		renderPlannerTodos(opts.Todos.List())
-	// MaxDuration は今、壁時計の時刻になると実行中のツールを中断し、生きている ctx の上でその場で締めへ入る。1 ラウンドの固着が
-	// 締めを迂回することはなく、外側の硬い ctx の予備は要らない。ctx が載せるのは pause、kill、shutdown だけである。
+	// MaxDuration now interrupts the running tool at the wall-clock deadline and enters wrap-up in place (on the live ctx), so a round that
+	// hangs no longer bypasses wrap-up and no external hard ctx backstop is needed. ctx only carries pause / kill / shutdown.
 	_, _, err = captureRun(ctx, opts, input,
 		func(r db.Activity) {
 			if emit != nil {

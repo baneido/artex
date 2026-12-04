@@ -9,39 +9,46 @@ import (
 	"strings"
 )
 
-// telegramTextLimit は Telegram sendMessage の text フィールドの上限です（文字数）。
+// telegramTextLimit is the limit on the text field of Telegram sendMessage (in
+// characters).
 const telegramTextLimit = 4096
 
-// telegramChannel は Telegram Bot API を実装します。
+// telegramChannel implements the Telegram Bot API.
 //
-// プラットフォームの特性:
-//   - 認証はすべて URL path にあります（/bot<token>/sendMessage）。署名の追加は要りません。
-//   - HTML 解析モードを使い、MarkdownV2 は使いません。MarkdownV2 は `_*[]()~`>#+-=|{}.!`
-//     の 18 文字をエスケープする必要があり、1 つ漏らすとメッセージ全体が拒否されます。HTML は & < > の 3 つだけで済みます。
-//   - 業務エラーも HTTP 200 の中に隠れ、ok フィールドで判定します。
+// Platform characteristics:
+//   - Authentication lives entirely in the URL path (/bot<token>/sendMessage); no
+//     signing is needed.
+//   - HTML parse mode is used instead of MarkdownV2: MarkdownV2 requires escaping
+//     `_*[]()~`>#+-=|{}.!`, 18 characters in total, and missing a single one gets
+//     the whole message rejected; HTML only needs & < > escaped.
+//   - Business errors are likewise hidden inside HTTP 200 and are detected via the
+//     ok field.
 type telegramChannel struct{}
 
 func (telegramChannel) Kind() string { return KindTelegram }
 
-// Telegram の個人チャットは約 1 件/秒、グループは 20 件/分です。保守的な値を取ります。
+// Telegram allows about 1 message/second in private chats and 20 messages/minute
+// in groups. Use the conservative value.
 func (telegramChannel) DefaultRatePerMin() int { return 20 }
 
-// Bot Token は認証情報の全体です。chat_id は宛先だけで、秘密ではありません（Token が無ければメッセージは送れません）。
+// The Bot Token is the complete credential; chat_id is merely the recipient and is
+// not a secret (having it without the Token does not let you send messages).
 func (telegramChannel) SecretKeys() []string { return []string{"bot_token"} }
 
-// base_url は Token をどの API エンドポイントへ送るかを決めます（自前のリバースプロキシなど）。変えるときは Token を改めて指定します。
+// base_url decides which API endpoint the Token is sent to (such as a self-hosted
+// reverse proxy); changing it requires restating the Token.
 func (telegramChannel) DestinationKeys() []string { return []string{"base_url"} }
 
 func (telegramChannel) Validate(cfg map[string]any) error {
 	if cfgString(cfg, "bot_token") == "" {
-		return errors.New("Bot Token がありません")
+		return errors.New("missing Bot Token")
 	}
 	if cfgString(cfg, "chat_id") == "" {
-		return errors.New("Chat ID がありません")
+		return errors.New("missing Chat ID")
 	}
 	if base := cfgString(cfg, "base_url"); base != "" {
 		if err := validateHTTPURL(base); err != nil {
-			return fmt.Errorf("API アドレスが無効です: %w", err)
+			return fmt.Errorf("invalid API URL: %w", err)
 		}
 	}
 	return nil
@@ -72,21 +79,23 @@ func (c telegramChannel) Send(ctx context.Context, cfg map[string]any, m Message
 		Description string `json:"description"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil {
-		return 0, fmt.Errorf("Telegram の応答を解析できませんでした: %w (%s)", err, snippet(raw))
+		return 0, fmt.Errorf("failed to parse Telegram response: %w (%s)", err, snippet(raw))
 	}
 	if res.OK {
 		return kept, nil
 	}
-	// 429 は制限です。待って再試行すれば届きます。それ以外（400 のパラメータ誤り、401 の token 誤り、403 のブロック、
-	// 404 の chat 不存在）は設定の問題で、再試行では直りません。
+	// 429 is rate limiting, and retrying after backoff works; the rest (400 bad
+	// parameters, 401 bad token, 403 blocked, 404 chat not found) are configuration
+	// problems that retrying will not heal.
 	if res.ErrorCode == 429 {
-		return 0, fmt.Errorf("Telegram が制限しています: %s", res.Description)
+		return 0, fmt.Errorf("Telegram rate limited: %s", res.Description)
 	}
-	return 0, Permanent(fmt.Errorf("Telegram がエラー %d を返しました: %s", res.ErrorCode, res.Description))
+	return 0, Permanent(fmt.Errorf("Telegram returned error %d: %s", res.ErrorCode, res.Description))
 }
 
-// telegramEndpoint は sendMessage のアドレスを組み立てます。base_url が空のときは公式 API を使い、
-// 空でないときは自前の Bot API リバースプロキシに使います（中国のネットワークではよくある要件です）。
+// telegramEndpoint builds the sendMessage URL. When base_url is left empty the
+// official API is used; when non-empty it points at a self-hosted Bot API reverse
+// proxy (a common need on networks in mainland China).
 func telegramEndpoint(cfg map[string]any) (string, error) {
 	base := cfgString(cfg, "base_url")
 	if base == "" {
@@ -97,21 +106,24 @@ func telegramEndpoint(cfg map[string]any) (string, error) {
 	raw := base + "/bot" + token + "/sendMessage"
 	u, err := url.Parse(raw)
 	if err != nil {
-		// err はそのまま渡しません。アドレスに Bot Token が含まれ、この時点では addr も表示してはいけません。
-		return "", fmt.Errorf("API アドレスを組み立てられませんでした（API アドレス: %s）", redactRequestTarget(base))
+		// Do not pass err through: the URL contains the Bot Token, and at this point
+		// even addr should not be echoed back.
+		return "", fmt.Errorf("failed to build API URL (API URL: %s)", redactRequestTarget(base))
 	}
 	return u.String(), nil
 }
 
-// telegramHTML は HTML 本文を描画し、本文と実際に書いた件数を返します（Channel.Send を参照）。
+// telegramHTML renders the HTML body and returns the body together with the number
+// of items actually written (see Channel.Send).
 func telegramHTML(m Message) (string, int) {
 	var b strings.Builder
 	b.WriteString("<b>" + telegramEscape(markdownTitle(m)) + "</b>\n")
 	if m.Batch {
-		// Telegram の上限は文字数なので、詰め方も文字数で測ります（runeSize）。
+		// Telegram's limit is in **characters**, so packing is measured in
+		// characters as well (runeSize).
 		footer := ""
 		if m.HomeURL != "" {
-			footer = fmt.Sprintf("\n\n<a href=\"%s\">プラットフォームですべて見る</a>", telegramEscapeAttr(m.HomeURL))
+			footer = fmt.Sprintf("\n\n<a href=\"%s\">View all in the platform</a>", telegramEscapeAttr(m.HomeURL))
 		}
 		kept := packItemCount(m.Items, telegramTextLimit, telegramReservedRunes, footer, runeSize, func(it Item, idx int) string {
 			return telegramBatchLine(it, idx+1)
@@ -130,51 +142,56 @@ func telegramHTML(m Message) (string, int) {
 	}
 	it := m.Items[0]
 	if it.IsStatusChange() {
-		b.WriteString(fmt.Sprintf("\n<b>状態の変更</b>: %s から %s",
+		b.WriteString(fmt.Sprintf("\n<b>Status change</b>: %s → %s",
 			telegramEscape(StatusLabel(it.FromStatus)), telegramEscape(StatusLabel(it.ToStatus))))
 	}
 	if it.VulnClass != "" && it.VulnClass != it.Title() {
-		b.WriteString("\n<b>種別</b>: " + telegramEscape(it.VulnClass))
+		b.WriteString("\n<b>Type</b>: " + telegramEscape(it.VulnClass))
 	}
 	if a := assetLine(it.Assets, maxAssetsShown); a != "" {
-		b.WriteString("\n<b>資産</b>: " + telegramEscape(a))
+		b.WriteString("\n<b>Assets</b>: " + telegramEscape(a))
 	}
 	if s := OneLine(it.Summary, maxSummaryRunes); s != "" {
-		b.WriteString("\n<b>要約</b>: " + telegramEscape(s))
+		b.WriteString("\n<b>Summary</b>: " + telegramEscape(s))
 	}
 	if it.DetailURL != "" {
-		b.WriteString(fmt.Sprintf("\n\n<a href=\"%s\">詳細を見る</a>", telegramEscapeAttr(it.DetailURL)))
+		b.WriteString(fmt.Sprintf("\n\n<a href=\"%s\">View details</a>", telegramEscapeAttr(it.DetailURL)))
 	}
 	return TruncateHTML(b.String(), telegramTextLimit), 1
 }
 
-// telegramReservedRunes は、メッセージタイトルと出るかもしれない切り詰め案内のために残す文字数です。
+// telegramReservedRunes is reserved for the message title and a possible
+// truncation notice (counted in characters).
 const telegramReservedRunes = 160
 
-// telegramBatchLine はまとめの 1 件を描画します（未エスケープ。呼び出し側が一括でエスケープします）。
+// telegramBatchLine renders one entry in a digest (unescaped; the caller escapes
+// everything in one place).
 func telegramBatchLine(it Item, idx int) string {
 	if a := assetLine(it.Assets, maxAssetsShown); a != "" {
-		return fmt.Sprintf("%d. %s %s / %s", idx, SeverityLabel(it.Severity), it.Title(), a)
+		return fmt.Sprintf("%d. %s · %s — %s", idx, SeverityLabel(it.Severity), it.Title(), a)
 	}
-	return fmt.Sprintf("%d. %s %s", idx, SeverityLabel(it.Severity), it.Title())
+	return fmt.Sprintf("%d. %s · %s", idx, SeverityLabel(it.Severity), it.Title())
 }
 
-// telegramBatchTitle はまとめメッセージのタイトル行を描画します。件数は、このメッセージに実際に含まれる件数を使い、
-// このバッチの総数は使いません。使わないと、読者は見出しの数字が全部だと思うからです。
+// telegramBatchTitle renders the title line of a digest message. The item count
+// it reports is the number **actually contained in this message**, not the batch
+// total -- otherwise readers would assume the number in the message header is
+// everything.
 func telegramBatchTitle(m Message, items []Item, total int) string {
-	title := fmt.Sprintf("検出事項のまとめ 全 %d 件", total)
+	title := fmt.Sprintf("Findings digest · %d total", total)
 	if extra := total - len(items); extra > 0 {
-		title += fmt.Sprintf("（このメッセージは先頭 %d 件です。残り %d 件は次のメッセージで続きます）", len(items), extra)
+		title += fmt.Sprintf(" (showing the first %d; the remaining %d will continue in the next message)", len(items), extra)
 	}
 	if m.WindowMinutes > 0 {
-		title = fmt.Sprintf("直近 %d 分 %s", m.WindowMinutes, title)
+		title = fmt.Sprintf("Last %d minutes · %s", m.WindowMinutes, title)
 	}
 	return title
 }
 
-// telegramEscape は HTML のテキストをエスケープします。
-// Telegram が認識するのはこの 3 つのエンティティだけです。エスケープ後、既存の &amp; のようなエンティティは二重にエスケープされます。それが
-// 期待する動作です。出すのは元の文字であり、ユーザーに HTML を注入させません。
+// telegramEscape escapes HTML text content.
+// Telegram only recognizes these three entities; after escaping, existing entities
+// such as &amp; get escaped a second time -- which is exactly the intended behavior:
+// we want to display the original characters, not let users inject HTML.
 func telegramEscape(s string) string {
 	s = strings.ReplaceAll(s, "&", "&amp;")
 	s = strings.ReplaceAll(s, "<", "&lt;")
@@ -182,8 +199,9 @@ func telegramEscape(s string) string {
 	return s
 }
 
-// telegramEscapeAttr は HTML 属性値をエスケープします。テキストのエスケープに加え、引用符も処理します。
-// URL 内の引用符は href 属性を早く閉じ、その後の内容を注入点にします。
+// telegramEscapeAttr escapes an HTML attribute value. Beyond text escaping it also
+// has to handle quotes -- a quote inside a URL would close the href attribute early
+// and turn whatever follows into an injection point.
 func telegramEscapeAttr(s string) string {
 	s = telegramEscape(s)
 	s = strings.ReplaceAll(s, "\"", "&quot;")

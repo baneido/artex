@@ -145,7 +145,7 @@ func newSideHTTPFixture(t *testing.T) *sideHTTPFixture {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, jwtKey: []byte("btw-test-signing-key-only"), chatBusy: map[string]bool{}}
+	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, jwtKey: []byte("btw-test-signing-key-only"), chatBusy: map[string]bool{}, provByProfile: map[int64]*provEntry{}}
 	s.initSideQuestions()
 	p := &sideHTTPProvider{started: make(chan llm.CompletionRequest, 16), release: make(chan struct{})}
 	cfg := agent.Config{Format: llm.FormatOpenAI, BaseURL: "http://fixture.invalid", Model: "fixture", Stream: true}
@@ -154,6 +154,11 @@ func newSideHTTPFixture(t *testing.T) *sideHTTPFixture {
 	s.llmOn = true
 	s.llmDirect = bindSideProvider(p, cfg, 0, "fixture")
 	s.cfgMu.Unlock()
+	if active, err := m.pg.ActiveProfile(); err == nil && active != nil {
+		if activeCfg, ok := s.loadProfileConfig(active.ID); ok {
+			s.provByProfile[active.ID] = &provEntry{prov: p, cfg: activeCfg}
+		}
+	}
 	token, err := signJWT(s.jwtKey)
 	if err != nil {
 		t.Fatal(err)
@@ -199,6 +204,268 @@ func (f *sideHTTPFixture) checkpoint(t *testing.T, p sidequestion.Parent) sidequ
 	}
 	return snap
 }
+
+func TestSideTaskContextFallbackForPausedTask(t *testing.T) {
+	f := newSideHTTPFixture(t)
+	task, err := f.m.CreateTask("review the context of a paused task", "confirm boundary access control", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := strconv.ParseInt(task.ID, 10, 64)
+	t.Cleanup(func() { _ = f.m.pg.DeleteTask(id) })
+	if err := f.m.pg.SetPaused(id, true); err != nil {
+		t.Fatal(err)
+	}
+	iid, err := task.Store.AddNode(db.KindIntent, map[string]any{"summary": "check for unauthorized reads"}, 1, "paused", "planner", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := task.Store.AppendActivity(db.Activity{NodeID: &iid, Worker: "worker", Kind: "result", Summary: "object reads are missing a tenant check"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.pg.AddFinding(id, iid, "IDOR", "cross-tenant read", db.SeverityHigh, "the read endpoint returns objects of other tenants", "the response contains another tenant's tenant_id", "worker", nil); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/tasks/" + task.ID + "/chat/side-questions"
+	var history struct {
+		Snapshot *struct {
+			Available bool `json:"available"`
+		} `json:"snapshot"`
+	}
+	w := f.call(t, "GET", path, nil, 200)
+	if err := json.Unmarshal(w.Body.Bytes(), &history); err != nil {
+		t.Fatal(err)
+	}
+	if history.Snapshot == nil || !history.Snapshot.Available {
+		t.Fatalf("task context snapshot unavailable: %s", w.Body.String())
+	}
+	e := decodeSide(t, f.call(t, "POST", path, map[string]string{"question": "What was found before the pause?", "client_request_id": "paused-context"}, 202))
+	select {
+	case req := <-f.provider.started:
+		text := req.Messages[0].Text()
+		for _, want := range []string{"review the context of a paused task", "object reads are missing a tenant check", "the read endpoint returns objects of other tenants"} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("synthetic task context missing %q: %s", want, text)
+			}
+		}
+	case <-time.After(time.Second):
+		t.Fatal("side request did not start from task context")
+	}
+	if got, err := f.m.pg.GetTask(id); err != nil || got == nil || !got.Paused {
+		t.Fatalf("side question changed paused task: %+v %v", got, err)
+	}
+	f.call(t, "POST", "/api/side-questions/"+e.ID+"/cancel", nil, 200)
+}
+
+func TestSideTaskContextFallbackRequiresUsableContext(t *testing.T) {
+	f := newSideHTTPFixture(t)
+	task, err := f.m.CreateTask("", "", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := strconv.ParseInt(task.ID, 10, 64)
+	t.Cleanup(func() { _ = f.m.pg.DeleteTask(id) })
+	path := "/api/tasks/" + task.ID + "/chat/side-questions"
+	var history struct {
+		Snapshot any `json:"snapshot"`
+	}
+	w := f.call(t, "GET", path, nil, 200)
+	if err := json.Unmarshal(w.Body.Bytes(), &history); err != nil {
+		t.Fatal(err)
+	}
+	if history.Snapshot != nil {
+		t.Fatalf("empty task unexpectedly received a context snapshot: %s", w.Body.String())
+	}
+	w = f.call(t, "POST", path, map[string]string{"question": "What if there is no context?", "client_request_id": "empty-context"}, 409)
+	if !strings.Contains(w.Body.String(), "task context") {
+		t.Fatalf("unhelpful empty-context error: %s", w.Body.String())
+	}
+}
+
+func TestSideTaskSyntheticSnapshotRebuildsCurrentEvidence(t *testing.T) {
+	f := newSideHTTPFixture(t)
+	task, err := f.m.CreateTask("rebuild task context", "keep adding evidence", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := strconv.ParseInt(task.ID, 10, 64)
+	t.Cleanup(func() { _ = f.m.pg.DeleteTask(id) })
+	if err := f.m.pg.SetPaused(id, true); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/tasks/" + task.ID + "/chat/side-questions"
+	// Opening the panel creates the old-style (0,0) row. It must not become
+	// the source of truth for the next request.
+	f.call(t, "GET", path, nil, 200)
+	iid, err := task.Store.AddNode(db.KindIntent, map[string]any{"summary": "new worker evidence"}, 1, "paused", "planner", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := task.Store.AppendActivity(db.Activity{NodeID: &iid, Worker: "worker", Kind: "result", Summary: "new worker found an unvalidated redirect"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.m.pg.AddFinding(id, iid, "OPEN_REDIRECT", "redirect validation", db.SeverityMedium, "redirect accepts an external target", "worker evidence marker", "worker", nil); err != nil {
+		t.Fatal(err)
+	}
+	e := decodeSide(t, f.call(t, "POST", path, map[string]string{"question": "What is the latest finding?", "client_request_id": "rebuild-current"}, 202))
+	select {
+	case req := <-f.provider.started:
+		text := req.Messages[0].Text()
+		for _, want := range []string{"new worker found an unvalidated redirect", "redirect accepts an external target"} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("rebuilt task context missing %q: %s", want, text)
+			}
+		}
+	case <-time.After(time.Second):
+		t.Fatal("side request did not start from rebuilt task context")
+	}
+	f.call(t, "POST", "/api/side-questions/"+e.ID+"/cancel", nil, 200)
+}
+
+func TestSideTaskSyntheticSnapshotUsesCurrentTaskModel(t *testing.T) {
+	f := newSideHTTPFixture(t)
+	profileA := &db.LLMProfile{Name: "btw-task-a", Format: "openai", BaseURL: "http://fixture.invalid", APIKey: "task-a", Model: "fixture-a", Streaming: true}
+	aID, err := f.m.pg.SaveProfile(profileA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profileB := &db.LLMProfile{Name: "btw-task-b", Format: "openai", BaseURL: "http://fixture.invalid", APIKey: "task-b", Model: "fixture-b", Streaming: true}
+	bID, err := f.m.pg.SaveProfile(profileB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = f.m.pg.DeleteProfile(aID)
+		_ = f.m.pg.DeleteProfile(bID)
+	})
+	for _, id := range []int64{aID, bID} {
+		cfg, ok := f.s.loadProfileConfig(id)
+		if !ok {
+			t.Fatalf("profile %d unavailable", id)
+		}
+		f.s.provByProfile[id] = &provEntry{prov: f.provider, cfg: cfg}
+	}
+	task, err := f.m.CreateTask("model switch task", "retain task context", &aID, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := strconv.ParseInt(task.ID, 10, 64)
+	t.Cleanup(func() { _ = f.m.pg.DeleteTask(id) })
+	if err := f.m.pg.SetPaused(id, true); err != nil {
+		t.Fatal(err)
+	}
+	path := "/api/tasks/" + task.ID + "/chat/side-questions"
+	f.call(t, "GET", path, nil, 200)
+	if err := f.m.pg.ReplaceTaskLLMProfiles(id, []int64{bID}, bID); err != nil {
+		t.Fatal(err)
+	}
+	e := decodeSide(t, f.call(t, "POST", path, map[string]string{"question": "Can I still ask after the model was switched?", "client_request_id": "model-switch"}, 202))
+	if e.Model.ProfileID != bID {
+		t.Fatalf("side request retained stale model: %+v", e.Model)
+	}
+	f.call(t, "POST", "/api/side-questions/"+e.ID+"/cancel", nil, 200)
+}
+
+func TestSideTaskSyntheticSnapshotIsOverriddenByCheckpoint(t *testing.T) {
+	f := newSideHTTPFixture(t)
+	task, err := f.m.CreateTask("synthetic checkpoint", "keep real context", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := strconv.ParseInt(task.ID, 10, 64)
+	t.Cleanup(func() { _ = f.m.pg.DeleteTask(id) })
+	path := "/api/tasks/" + task.ID + "/chat/side-questions"
+	f.call(t, "GET", path, nil, 200)
+	p := sidequestion.Parent{TaskID: id, ExplorationID: task.ExpID}
+	synthetic, err := f.m.pg.SideSnapshot(t.Context(), p.Key())
+	if err != nil || synthetic == nil || synthetic.RunID != 0 || synthetic.Version != 0 {
+		t.Fatalf("expected synthetic snapshot, got %+v %v", synthetic, err)
+	}
+	real := f.checkpoint(t, p)
+	if real.RunID <= 0 {
+		t.Fatal("checkpoint did not receive a real run id")
+	}
+	f.s.side.mu.Lock()
+	f.s.side.latest[p.Key()] = real
+	f.s.side.mu.Unlock()
+	syntheticAgain, err := f.s.buildTaskContextSideSnapshot(t.Context(), p)
+	if err != nil || syntheticAgain == nil {
+		t.Fatalf("could not rebuild synthetic snapshot: %+v %v", syntheticAgain, err)
+	}
+	if err := f.m.pg.SaveSideSnapshot(t.Context(), *syntheticAgain); err != nil {
+		t.Fatal(err)
+	}
+	f.s.side.mu.Lock()
+	_, stillInMemory := f.s.side.latest[p.Key()]
+	f.s.side.mu.Unlock()
+	if !stillInMemory {
+		t.Fatal("real in-memory checkpoint was removed while synthetic snapshot was being persisted")
+	}
+	got, err := f.m.pg.SideSnapshot(t.Context(), p.Key())
+	if err != nil || got == nil || got.Request.Messages[0].Text() != "main context marker" {
+		t.Fatalf("real checkpoint did not override synthetic snapshot: %+v %v", got, err)
+	}
+}
+
+func TestSideTaskContextModelUnavailableIsDistinct(t *testing.T) {
+	f := newSideHTTPFixture(t)
+	task, err := f.m.CreateTask("model unavailable", "still has material", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := strconv.ParseInt(task.ID, 10, 64)
+	t.Cleanup(func() { _ = f.m.pg.DeleteTask(id) })
+	// An isolated test database has no LLM profile; give the case a default one to blank.
+	var defaults int
+	if err := f.m.pg.QueryRow(`SELECT count(*) FROM llm_profiles WHERE is_default=true`).Scan(&defaults); err != nil {
+		t.Fatal(err)
+	}
+	if defaults == 0 {
+		seeded, err := f.m.pg.SaveProfile(&db.LLMProfile{Name: "side-fixture", Format: "openai", BaseURL: "http://fixture.invalid", Model: "fixture", APIKey: "sk-test"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.m.pg.Exec(`UPDATE llm_profiles SET is_default=true WHERE id=$1`, seeded); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_, _ = f.m.pg.Exec(`UPDATE llm_profiles SET is_default=false WHERE id=$1`, seeded)
+			_ = f.m.pg.DeleteProfile(seeded)
+		})
+	}
+	var profileID int64
+	var originalAPIKey string
+	if err := f.m.pg.QueryRow(`SELECT id, COALESCE(api_key, '') FROM llm_profiles WHERE is_default=true ORDER BY id LIMIT 1`).Scan(&profileID, &originalAPIKey); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = f.m.pg.Exec(`UPDATE llm_profiles SET api_key=$1 WHERE id=$2`, originalAPIKey, profileID)
+	})
+	if _, err := f.m.pg.Exec(`UPDATE llm_profiles SET api_key='' WHERE id=$1`, profileID); err != nil {
+		t.Fatal(err)
+	}
+	f.s.cfgMu.Lock()
+	f.s.llmOn = false
+	f.s.cfgMu.Unlock()
+	path := "/api/tasks/" + task.ID + "/chat/side-questions"
+	if w := f.call(t, "GET", path, nil, 200); !strings.Contains(w.Body.String(), "snapshot_error") {
+		t.Fatalf("GET did not expose model configuration reason: %s", w.Body.String())
+	}
+	w := f.call(t, "POST", path, map[string]string{"question": "Is the configuration usable?", "client_request_id": "model-error"}, 409)
+	if strings.Contains(w.Body.String(), "task context") || !strings.Contains(w.Body.String(), "model profile is unavailable") {
+		t.Fatalf("wrong model error: %s", w.Body.String())
+	}
+}
+
+func TestSideConversationMissingSnapshotKeepsAgentCopy(t *testing.T) {
+	f := newSideHTTPFixture(t)
+	_, path := f.conversation(t)
+	w := f.call(t, "POST", path, map[string]string{"question": "no snapshot", "client_request_id": "missing"}, 409)
+	if strings.Contains(w.Body.String(), "add a task description") || strings.Contains(w.Body.String(), "Planner/Worker") {
+		t.Fatalf("conversation received task fallback copy: %s", w.Body.String())
+	}
+}
+
 func decodeSide(t *testing.T, w *httptest.ResponseRecorder) sidequestion.Exchange {
 	t.Helper()
 	var e sidequestion.Exchange

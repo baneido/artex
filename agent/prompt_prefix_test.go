@@ -10,7 +10,7 @@ import (
 )
 
 func workerTailFor(runDir string, intent *db.Node) string {
-	return workerArtifactSpec(runDir) + renderIntentTask(intent) + "\n\n上のインテントの実行を始めてください。これだけを行い、事実、assets、finding だけを生み、終わったら止まってください。"
+	return workerArtifactSpec(runDir) + renderIntentTask(intent) + "\n\nStart executing the intent above: do only it, produce only facts, assets and findings, and stop when done."
 }
 
 func TestWorkerSystemHasNoPerIntentData(t *testing.T) {
@@ -61,7 +61,7 @@ func TestWorkerSystemPrefixStableAcrossIntents(t *testing.T) {
 			t.Fatalf("per-intent data leaked into static prefix: %q", seg)
 		}
 	}
-	if !strings.Contains(s1[2], "/data/tasks/1/i11") || !strings.Contains(s1[2], "probe login") || !strings.Contains(s1[2], "インテント id: 11") {
+	if !strings.Contains(s1[2], "/data/tasks/1/i11") || !strings.Contains(s1[2], "probe login") || !strings.Contains(s1[2], "Intent id: 11") {
 		t.Fatalf("intent tail missing per-intent content: %q", s1[2])
 	}
 }

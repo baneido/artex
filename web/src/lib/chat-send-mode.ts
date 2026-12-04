@@ -4,25 +4,27 @@ import * as React from "react";
 
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 
-// セッション入力欄の送信と改行のキー。フロントだけの好みで、localStorage にだけ置き、DB には入れず、アカウント同期もしない。
-// そのためブラウザを変えると設定し直す。issue #39 を参照。0.3.2 は Ctrl+Enter 送信を Enter 送信に変えた。
-// ここでは旧キーを選択肢として戻している。
+// Send/newline key binding for the chat input. A purely front-end preference: it only
+// lives in localStorage, is not persisted server-side, and does not sync with the
+// account, so it must be reset on a different browser. See issue #39 — 0.3.2 changed
+// Ctrl+Enter to send into Enter to send; this brings the old binding back as an option.
 export type ChatSendMode = "enter" | "ctrl-enter";
 
 export const CHAT_SEND_MODE_KEY = "artex_chat_send_mode";
 export const DEFAULT_CHAT_SEND_MODE: ChatSendMode = "enter";
 
 export const CHAT_SEND_MODE_OPTIONS: { value: ChatSendMode; label: string }[] = [
-  { value: "enter", label: "Enter で送信、Shift+Enter で改行" },
-  { value: "ctrl-enter", label: "Ctrl+Enter で送信、Enter で改行" },
+  { value: "enter", label: "Enter to send, Shift+Enter for a new line" },
+  { value: "ctrl-enter", label: "Ctrl+Enter to send, Enter for a new line" },
 ];
 
 function parseMode(raw: string | null): ChatSendMode {
   return raw === "ctrl-enter" || raw === "enter" ? raw : DEFAULT_CHAT_SEND_MODE;
 }
 
-// 同じタブ内の購読者の集合。localStorage の storage イベントは「他の」タブでしか発火しない。
-// このページで設定を変えたあとは emit で同じページの入力欄に知らせる。そうしないと再読み込みするまで効かない。
+// The set of subscribers within this tab. The localStorage "storage" event only fires in
+// *other* tabs, so after changing this in settings on the current page we must emit to
+// notify the input on the same page; otherwise it only takes effect after a refresh.
 const listeners = new Set<() => void>();
 
 function subscribe(listener: () => void) {
@@ -34,12 +36,14 @@ function subscribe(listener: () => void) {
   };
 }
 
-// 返すのは文字列リテラルである。Object.is は値で比較するので、useSyncExternalStore がループしない。
+// Returns a string literal, so Object.is compares by value and useSyncExternalStore
+// will not get stuck in a loop.
 function getSnapshot(): ChatSendMode {
   return parseMode(getLocalStorageValue(CHAT_SEND_MODE_KEY));
 }
 
-// サーバーには localStorage がない。まず既定値を描画し、hydrate 後に getSnapshot が直す。
+// The server has no localStorage, so render the default first and let getSnapshot
+// correct it after hydration.
 function getServerSnapshot(): ChatSendMode {
   return DEFAULT_CHAT_SEND_MODE;
 }
@@ -53,10 +57,11 @@ export function setChatSendMode(mode: ChatSendMode) {
   for (const listener of listeners) listener();
 }
 
-// shouldSubmitOnKey は、そのキー入力で送信すべきかを判定する。
-// isComposing / keyCode 229 は中国語などの入力メソッドが変換中であることを示す。通す必要がある。通さないと、変換確定の Enter が誤送信になる。
-// enter モードは Shift だけを除く。0.3.2 の挙動と一文字ずつ同じにする。設定を変えないユーザーの操作感は変えない。
-// ctrl-enter モードは Ctrl と Cmd（macOS）の両方を受け付ける。
+// shouldSubmitOnKey decides whether a keypress should send.
+// isComposing / keyCode 229 means an IME (e.g. Chinese) is still composing, so the key
+// must pass through; otherwise pressing Enter to pick a candidate would send by mistake.
+// enter mode only excludes Shift, matching 0.3.2 exactly so users who never change the
+// setting keep the same feel. ctrl-enter mode accepts both Ctrl and Cmd (macOS).
 export function shouldSubmitOnKey(e: React.KeyboardEvent, mode: ChatSendMode): boolean {
   if (e.key !== "Enter") return false;
   if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return false;

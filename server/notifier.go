@@ -12,82 +12,82 @@ import (
 	"github.com/Autumn-27/artex/notify"
 )
 
-// 全体設定のキー（settings のキー値テーブルにある。テーブルは作らない）。
+// Global setting keys (stored in the settings key-value table; no dedicated table needed).
 const (
-	// settingNotifyEnabled は通知の全体スイッチ。デフォルトはオン。メンテナンス中に一括で止めるためのもので、
-	// 機能を有効にする条件ではない。本当の有効条件は「チャネルを設定したか」である。
+	// settingNotifyEnabled is the master switch for notifications. On by default: it exists as a
+	// one-click kill switch during maintenance, not as the feature's enabling condition - the real enabling condition is "is a channel configured".
 	settingNotifyEnabled = "notify_enabled"
-	// settingNotifyPublicBaseURL は、脆弱性詳細への戻りリンクを作る外部のアクセスアドレスである
-	// （例 https://artex.example.com）。空ならメッセージに戻りリンクのボタンを付けない。
-	// プロジェクトに再利用できる外部アドレスの設定がないので、ここで 1 項目足す。
+	// settingNotifyPublicBaseURL is the externally reachable address used to build finding-detail back-links
+	// (e.g. https://artex.example.com). When empty, messages carry no back-link button.
+	// The project has no reusable external-address setting, so one is added here.
 	settingNotifyPublicBaseURL = "notify_public_base_url"
-	// settingNotifyDigestMinutes はまとめモードの周期（分）。
+	// settingNotifyDigestMinutes is the digest-mode interval (minutes).
 	settingNotifyDigestMinutes = "notify_digest_interval_min"
 )
 
 const (
-	// notifyTick は配信エンジンの確認間隔。3 秒はこのエンジンの即時性の上限であり、
-	// 「脆弱性の DB 登録」から「メッセージが IM に着く」までの主な遅延でもある。
+	// notifyTick is the delivery engine's polling interval. 3 seconds is the upper bound of the engine's
+	// real-time behaviour, and the main source of delay between "finding persisted" and "message reaches the IM".
 	notifyTick = 3 * time.Second
-	// notifyLease は配信を受け取るときのリース時間。1 回の配信の最悪時間より十分長くする
-	// （notify パッケージの HTTP クライアントのタイムアウトは 15 秒）。そうしないと、同じ行を 2 つの
-	// dispatcher が同時に配信する。
+	// notifyLease is the lease duration when claiming deliveries. It must be significantly longer than the
+	// worst-case duration of a single delivery (the notify package's HTTP client timeout is 15 seconds),
+	// otherwise the same row could be delivered by two dispatchers at once.
 	notifyLease = 3 * time.Minute
-	// notifyFanOutPerTick は 1 ラウンドで分配するイベント数の上限。チャネルを初めて有効にしたとき、
-	// 過去の滞留を一度に全部配信タスクへ展開しないようにする。
+	// notifyFanOutPerTick caps the number of events fanned out per round, so that enabling a channel for the
+	// first time does not expand the whole historical backlog into delivery jobs at once.
 	notifyFanOutPerTick = 200
-	// notifyDefaultDigestMinutes はまとめ周期のデフォルト。
+	// notifyDefaultDigestMinutes is the default digest interval.
 	notifyDefaultDigestMinutes = 30
-	// notifyUnlimitedBurstPerTick は、チャネルにレート制限がないときの 1 ラウンドの配信上限。
-	// 「1 チャネルを無制限にし、1 回のスキャンで脆弱性が千件超出る」場合に、
-	// 1 ラウンドのループが長いブロックになるのを防ぐ。
+	// notifyUnlimitedBurstPerTick is the per-round delivery cap when a channel has no rate limit.
+	// It exists so that "a channel configured as unlimited + one scan producing thousands of findings"
+	// cannot turn a single loop iteration into a long block.
 	notifyUnlimitedBurstPerTick = 50
-	// notifyMaxSendsPerChannelPerTick は、1 チャネルが 1 ラウンドで配信する最大件数。
+	// notifyMaxSendsPerChannelPerTick is the maximum number of messages delivered per channel per round.
 	//
-	// この上限はリース時間から逆算する。受け取り時に行へ付けるのはリース（notifyLease = 3 分）である。
-	// 1 ラウンドで直列に配信する件数が多く、最悪時間がリースを超えると、後ろの数件は送り終わる前にリースが切れる。
-	// 単一プロセスなら問題にならない（Run は 1 つの goroutine が直列に走り、tick は再入しない）。2 つの
-	// プロセスが同じ DB につながると、相手はリース切れの行を取り直して重複送信し、さらに
-	// attempts を二重に増やし、元のプロセスがまだ配信中なのに失敗と判定する。
+	// This cap is derived backwards from the **lease duration**: claiming puts a lease on the rows (notifyLease = 3 minutes);
+	// if so many are delivered serially in one round that the worst-case duration exceeds the lease, the lease expires before the last ones are sent.
+	// Within a single process this does not matter (Run is one goroutine running serially, ticks do not re-enter), but when **two
+	// processes share the same database**, the peer re-claims the rows whose lease expired and sends them again, also incrementing
+	// attempts twice and marking them failed while the original process is still delivering.
 	//
-	// 値。3 分のリース / 30 秒の 1 回タイムアウト = 6 はリースをちょうど使い切る、余裕ゼロで、
-	// 取れない。5 にすると最悪時間 150 秒で 30 秒の余裕が残る。この関係は
-	// TestNotifyTickBudgetFitsWithinLease が固定する。notifyLease、
-	// notifySendTimeout、またはこの値のどれを変えても、そのアサーションは失敗する。
+	// Value: 3-minute lease / 30-second per-send timeout = 6 would use up the lease **exactly**, with zero margin,
+	// so it cannot be used; 5 gives a worst case of 150 seconds and leaves a 30-second margin. This relation is pinned by
+	// TestNotifyTickBudgetFitsWithinLease - changing any one of notifyLease,
+	// notifySendTimeout or this value makes that assertion fail.
 	notifyMaxSendsPerChannelPerTick = 5
-	// notifySendTimeout は 1 回の配信のタイムアウト。上の定数の値もこれで決まる。
-	// 2 つの積は notifyLease を超えてはならない。TestNotifyTickBudgetFitsWithinLease を参照。
+	// notifySendTimeout is the timeout for a single delivery. It also determines the value of the constant above:
+	// their product must not exceed notifyLease, see TestNotifyTickBudgetFitsWithinLease.
 	notifySendTimeout = 30 * time.Second
 )
 
-// notifyBackoff は失敗の再試行のバックオフ列。添字は試した回数。
-// 3 回（初回を含む）は db.MaxNotifyAttempts に対応する。両方一緒に変える。
+// notifyBackoff is the backoff sequence for failed retries, indexed by the number of attempts already made.
+// 3 chances (including the first) correspond to db.MaxNotifyAttempts; the two must be changed together.
 var notifyBackoff = []time.Duration{
 	time.Second,
 	5 * time.Second,
 	30 * time.Second,
 }
 
-// Notifier は脆弱性通知の配信エンジンである。
+// Notifier is the delivery engine for finding notifications.
 //
-// Scheduler と並んで、独立した goroutine として動く（server.New を参照）。Scheduler の tick は使わない。
-// 通知の即時性（3 秒）とトリガーの業務の間隔は違う。
-// 失敗も互いに引きずらない。通知が止まっても agent のトリガーには影響しない。
+// It runs alongside Scheduler as an independent goroutine (see server.New). It deliberately does not reuse
+// Scheduler's tick: notifications have a real-time requirement (3 seconds) that differs from the business rhythm of triggers,
+// and their failures are independent of each other - a stuck notification must not affect agent triggering.
 type Notifier struct {
 	s  *Server
 	pg *db.DB
 
-	// mu は buckets を守る。チャネル数は少なく競合も低い。ミューテックス 1 つで足り、
-	// これ以上細かい構造は要らない。
+	// mu protects buckets. There are few channels and little contention, so one mutex is enough;
+	// a finer-grained structure is not worth introducing for it.
 	mu      sync.Mutex
 	buckets map[int64]*notifyBucket
 }
 
-// notifyBucket は 1 チャネルのトークンバケットである。
+// notifyBucket is the token bucket of a single channel.
 //
-// 「毎分カウントしてゼロに戻す」スライディングウィンドウではなくトークンバケットを使う。前者の境界の影響が悪い。
-// ウィンドウの終わりに 20 件送り、次の瞬間にまた 20 件送ると、プラットフォームからは 1 秒で 40 件になり、
-// レート制限される。トークンバケットは一定速度で補充するので、この突発を自然に避ける。
+// A token bucket is used instead of a "count per minute, then reset" sliding window because the latter has bad edge effects:
+// sending a full 20 at the end of a window and another 20 an instant later means 40 within one second for the platform,
+// which gets rate-limited; a token bucket refills at a constant rate and naturally avoids such bursts.
 type notifyBucket struct {
 	tokens   float64
 	lastFill time.Time
@@ -97,7 +97,7 @@ func newNotifier(s *Server) *Notifier {
 	return &Notifier{s: s, pg: s.m.pg, buckets: map[int64]*notifyBucket{}}
 }
 
-// Run は ctx が終わるまでループする。server.New が 1 回起動する。
+// Run loops until ctx ends. Started once by server.New.
 func (n *Notifier) Run(ctx context.Context) {
 	if n.pg == nil {
 		return
@@ -114,21 +114,21 @@ func (n *Notifier) Run(ctx context.Context) {
 	}
 }
 
-// step は 1 ラウンド走る。先に新しいイベントを分配し、次に期限の来たタスクを配信する。
+// step runs one round: fan out new events first, then deliver the jobs that are due.
 //
-// どのステップが失敗してもログを残すだけで、ループは止めない。通知システムの故障をプロセスレベルの問題にしてはならない。
-// tick はそれぞれ独立している。次のラウンドが自然に再試行する。
+// A failure at any step is only logged and never breaks the loop - a fault in the notification system must never escalate into a process-level problem.
+// Every tick is independent; the next round retries naturally.
 func (n *Notifier) step(ctx context.Context) {
 	if !n.enabled() {
 		return
 	}
 	if _, _, err := n.pg.FanOutPendingEvents(ctx, notifyFanOutPerTick); err != nil {
-		log.Printf("[notify] イベントの振り分けに失敗しました: %v", err)
+		log.Printf("[notify] failed to fan out events: %v", err)
 		return
 	}
 	channels, err := n.pg.ListNotificationChannels(ctx)
 	if err != nil {
-		log.Printf("[notify] チャネルの読み取りに失敗しました: %v", err)
+		log.Printf("[notify] failed to load channels: %v", err)
 		return
 	}
 	baseURL := n.publicBaseURL()
@@ -136,12 +136,12 @@ func (n *Notifier) step(ctx context.Context) {
 		if !ch.IsEnabled() {
 			continue
 		}
-		// トークンバケットの単位はメッセージ件数（HTTP リクエスト数と同じ）であり、脆弱性の件数ではない。
-		// 即時モードでは両者が同じである（脆弱性 1 件がメッセージ 1 件）。まとめモードでは 1 バッチの脆弱性が
-		// メッセージ 1 件になるので、トークンは 1 つだけ消費する。
+		// The token bucket is metered in **messages** (equivalent to HTTP requests), not findings.
+		// In realtime mode the two are the same (one finding, one message); in digest mode a whole batch of findings
+		// is merged into one message, so only one token is consumed.
 		//
-		// どちらのモードも、先にトークンバケットを聞き、枠の分だけ受け取る。順序は逆にできない。逆にすると、レート制限で止まった
-		// 配信がすでに再試行回数を消費している。
+		// Both modes ask the token bucket first and then claim within the allowance - the order must not be reversed, otherwise
+		// deliveries blocked by the rate limit would already have consumed a retry attempt.
 		now := time.Now()
 		if ch.Mode == db.NotifyModeDigest {
 			tokens, claimLimit := digestTickPlan()
@@ -159,32 +159,32 @@ func (n *Notifier) step(ctx context.Context) {
 	}
 }
 
-// digestTickPlan は、まとめチャネルのこのラウンドのトークン消費とバッチサイズの上限を返す。
+// digestTickPlan returns a digest channel's token consumption and batch-size upper bound for this round.
 //
-// 2 つの戻り値は別の次元である。関数を分ける理由はここにある。
+// The two return values have **two different units**, which is exactly why this is its own function:
 //
-//   - tokens はメッセージ件数。1 バッチの脆弱性はメッセージ 1 件、HTTP リクエスト 1 回なので、常に 1。
-//     rate_per_min はそのため digest でも効く（1 分あたりのまとめメッセージの上限）。
-//   - claimLimit はこのバッチに入る脆弱性の最大件数。メモリの上限だけで決まり、リクエスト予算とは無関係。
+//   - tokens counts messages. A batch of findings is merged into one message sent with one HTTP request, so it is always 1.
+//     rate_per_min therefore still applies to digest (at most that many digest messages per minute).
+//   - claimLimit is the maximum number of findings in this batch. It is bounded only by memory and is unrelated to the request budget.
 //
-// 以前は rate_per_min を digest でも効かせるため、各ラウンドのリクエスト予算
-// （notifyMaxSendsPerChannelPerTick。リースから逆算する）をそのままバッチサイズとして渡していた。
-// 結果、rate_per_min=20 のチャネルは 3 秒の tick でトークンが 1 つしか補充されず、まとめメッセージ 1 件に
-// 脆弱性が 1 件しか入らない。digest が「まとめの文面が付いた即時通知」に退化し、読み手は
-// 「直近 30 分の新規脆弱性 1 件」を連続で受け取る。db.MaxDigestBatchSize には届かない。
+// In the past, to make rate_per_min apply to digest, the per-round request budget
+// (notifyMaxSendsPerChannelPerTick, derived backwards from the lease) was passed down directly as the batch size.
+// As a result a channel with rate_per_min=20 refilled only 1 token within a 3-second tick, so every digest
+// message carried only 1 finding - digest degenerated into "realtime notifications with digest wording", readers received a stream of
+// "New findings in the last 30 minutes: 1", and db.MaxDigestBatchSize was never reachable.
 //
-// この症状はエンドツーエンドのテストでは見つかりにくい（既存の用例は十分大きい limit を
-// stepDigest に手で渡しており、step の枠計算を迂回している）。判断をここに集め、
-// TestDigestTickPlanDecouplesBatchSizeFromSendBudget が直接固定する。
+// This symptom is hard to spot in end-to-end tests (the existing cases all pass a large enough limit to
+// stepDigest by hand, bypassing the allowance calculation in step), so the decision is kept here and pinned directly by
+// TestDigestTickPlanDecouplesBatchSizeFromSendBudget.
 func digestTickPlan() (tokens, claimLimit int) {
 	return 1, db.MaxDigestBatchSize
 }
 
-// stepRealtime は、あるチャネルの即時タスクを受け取って配信する。脆弱性 1 件がメッセージ 1 件。
+// stepRealtime claims and delivers a channel's realtime jobs, one message per finding.
 func (n *Notifier) stepRealtime(ctx context.Context, ch *db.NotificationChannel, allow int, baseURL string) {
 	deliveries, err := n.pg.ClaimRealtimeDeliveries(ctx, ch.ID, allow, notifyLease)
 	if err != nil {
-		log.Printf("[notify] 即時配信の取得に失敗しました channel=%d: %v", ch.ID, err)
+		log.Printf("[notify] failed to claim realtime deliveries channel=%d: %v", ch.ID, err)
 		return
 	}
 	if len(deliveries) == 0 {
@@ -192,13 +192,13 @@ func (n *Notifier) stepRealtime(ctx context.Context, ch *db.NotificationChannel,
 	}
 	channel, cfg, ok := n.adapt(ch)
 	if !ok {
-		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), fmt.Sprintf("チャネル種別 %q は登録されていません", ch.Kind))
+		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), fmt.Sprintf("channel type %q is not registered", ch.Kind))
 		return
 	}
 	for _, dl := range deliveries {
 		msg, err := n.renderSingle(ctx, dl, baseURL)
 		if err != nil {
-			// 描画の失敗はローカルデータの問題で、再試行しても良くならない。
+			// A render failure is a local data problem; retrying will not make it better.
 			_ = n.pg.FailDeliveries(ctx, []int64{dl.ID}, err.Error())
 			continue
 		}
@@ -206,12 +206,12 @@ func (n *Notifier) stepRealtime(ctx context.Context, ch *db.NotificationChannel,
 	}
 }
 
-// stepDigest は、バッチの期限が来たら、あるチャネルの未送信配信を 1 件のメッセージにまとめて送る。
+// stepDigest aggregates a channel's pending deliveries into one message and sends it when the batch is due.
 func (n *Notifier) stepDigest(ctx context.Context, ch *db.NotificationChannel, allow int, baseURL string) {
 	window := n.digestInterval()
 	due, err := n.pg.DigestBatchDue(ctx, ch.ID, window)
 	if err != nil {
-		log.Printf("[notify] まとめバッチの判定に失敗しました channel=%d: %v", ch.ID, err)
+		log.Printf("[notify] failed to check digest batch channel=%d: %v", ch.ID, err)
 		return
 	}
 	if !due {
@@ -219,7 +219,7 @@ func (n *Notifier) stepDigest(ctx context.Context, ch *db.NotificationChannel, a
 	}
 	deliveries, err := n.pg.ClaimDigestBatch(ctx, ch.ID, allow, notifyLease)
 	if err != nil {
-		log.Printf("[notify] まとめバッチの取得に失敗しました channel=%d: %v", ch.ID, err)
+		log.Printf("[notify] failed to claim digest batch channel=%d: %v", ch.ID, err)
 		return
 	}
 	if len(deliveries) == 0 {
@@ -227,7 +227,7 @@ func (n *Notifier) stepDigest(ctx context.Context, ch *db.NotificationChannel, a
 	}
 	channel, cfg, ok := n.adapt(ch)
 	if !ok {
-		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), fmt.Sprintf("チャネル種別 %q は登録されていません", ch.Kind))
+		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), fmt.Sprintf("channel type %q is not registered", ch.Kind))
 		return
 	}
 	msg, included, err := n.renderBatch(ctx, deliveries, baseURL, int(window.Minutes()))
@@ -235,69 +235,69 @@ func (n *Notifier) stepDigest(ctx context.Context, ch *db.NotificationChannel, a
 		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), err.Error())
 		return
 	}
-	// スナップショットが壊れてメッセージに入らなかった配信は、明示的に失敗とする。そうしないと included の
-	// 外に残り、メッセージにも失敗リストにも入らない。送信成功時のその後の一括マークから漏れ、
-	// sending のままリース切れまで繰り返し受け取られる。
+	// Deliveries whose snapshot is broken and that did not make it into the message must be failed explicitly. Otherwise they stay
+	// outside included, neither in the message nor in the failed list - on a successful send their state would be missed by the
+	// later bulk marking, and they would sit in sending forever, re-claimed again and again once the lease expires.
 	if skipped := excludeDeliveries(deliveries, included); len(skipped) > 0 {
-		reason := "イベントのスナップショットを解析できないため、この脆弱性をメッセージに変換できません"
+		reason := "event snapshot cannot be parsed; this finding cannot be rendered into a message"
 		if fErr := n.pg.FailDeliveries(ctx, deliveryIDs(skipped), reason); fErr != nil {
-			log.Printf("[notify] 壊れたスナップショットの配信の記録に失敗しました channel=%s ids=%v: %v", ch.Kind, deliveryIDs(skipped), fErr)
+			log.Printf("[notify] failed to mark broken-snapshot deliveries as failed channel=%s ids=%v: %v", ch.Kind, deliveryIDs(skipped), fErr)
 		}
-		log.Printf("[notify] スナップショットを解釈できない配信を %d 件スキップしました channel=%d", len(skipped), ch.ID)
+		log.Printf("[notify] skipped %d deliveries with unparseable snapshots channel=%d", len(skipped), ch.ID)
 	}
-	// メッセージに入ったものだけを send に渡す。included[i] と msg.Items[i] は厳密に対応する。
-	// send はこの対応で、「チャネルが前の K 件を載せたと報告した」結果を正しい配信行へ落とす。
+	// Hand only those that made it into the message to send: included[i] corresponds strictly to msg.Items[i],
+	// and send relies on this correspondence to apply "the channel reports the first K fit" to the right delivery rows.
 	n.send(ctx, channel, cfg, msg, included)
 }
 
-// send は配信し、結果に応じて状態を進める。
+// send delivers and transitions state according to the result.
 //
-// 同じバッチの配信（まとめモードでは数十件になり得る）は 1 つの送信結果を共有する。届くか、バッチ全体を再試行するか。
-// 1 件ずつの再試行はしない。まとめメッセージは 1 件なので、一部だけ再送するとバッチの意味が崩れる。
+// One batch of deliveries (possibly dozens in digest mode) shares one send result: either delivered, or the whole batch is retried.
+// There is no per-item retry - a digest message is a single message, and re-sending part of it would break the batch semantics.
 //
-// 唯一の例外は、チャネルの長さ上限による分割である。チャネルが実際に載せたのは前の K 件だけと報告したら、
-// K+1 件目以降は次のバッチへ残す。一緒に成功とマークしない。切り捨てられた
-// 脆弱性はメッセージにも失敗リストにもなく、消える。
+// The only exception is **segmentation caused by the channel length limit**: the channel reports that only the first K actually fit,
+// so items from K+1 on must be left for the next batch instead of being marked successful along with the rest. Otherwise the findings
+// that were cut off are neither in the message nor in the failed list, and vanish completely.
 func (n *Notifier) send(ctx context.Context, channel notify.Channel, cfg map[string]any, msg notify.Message, deliveries []*db.NotificationDelivery) {
-	// 1 回の配信に上限を付ける。あるチャネルが止まって、このラウンドの残りのチャネルを全部引きずらないようにする。
+	// Cap a single delivery so that one stuck channel cannot hold up all the remaining channels in this round.
 	sendCtx, cancel := context.WithTimeout(ctx, notifySendTimeout)
 	defer cancel()
 	delivered, err := channel.Send(sendCtx, cfg, msg)
 	if err == nil && delivered > 0 {
 		if delivered > len(deliveries) {
-			// チャネルが報告する件数は配信数を超えられない。超えたら描画層の計算が間違っている。
-			// 全部届いたものとして扱い、問題は記録する。記録を壊すよりよい。
-			log.Printf("[notify] チャネルが報告した到達件数 %d が配信数 %d を超えています channel=%s。すべて到達したものとして扱います",
+			// The count reported by the channel cannot exceed the number of deliveries; if it does, the rendering layer miscounted.
+			// Treat everything as delivered and log the problem, which is still better than corrupting the records.
+			log.Printf("[notify] channel reported %d delivered, more than the %d deliveries channel=%s; treating all as delivered",
 				delivered, len(deliveries), channel.Kind())
 			delivered = len(deliveries)
 		}
 		sent, rest := deliveries[:delivered], deliveries[delivered:]
 		if err := n.pg.MarkDeliveriesSent(ctx, deliveryIDs(sent)); err != nil {
-			log.Printf("[notify] 到達済みの記録に失敗しました channel=%s ids=%v: %v", channel.Kind(), deliveryIDs(sent), err)
+			log.Printf("[notify] failed to mark deliveries as sent channel=%s ids=%v: %v", channel.Kind(), deliveryIDs(sent), err)
 		}
 		if len(rest) > 0 {
-			// このメッセージはチャネルの長さ上限に達した。残りはすぐキューへ戻し、次の tick で続ける。
-			// RescheduleDeliveries ではなく DeferDeliveries を使う。これは失敗ではない。
-			// 再試行の予算を消費しない（受け取り時に楽観的に +1 しており、そこで戻す）。
+			// This message reached the channel length limit: the rest go straight back to the queue and continue on the next tick.
+			// DeferDeliveries is used rather than RescheduleDeliveries - this is not a failure and
+			// must not consume the retry budget (claiming already optimistically added 1; it is subtracted back there).
 			if err := n.pg.DeferDeliveries(ctx, deliveryIDs(rest),
-				fmt.Sprintf("このメッセージはチャネルの長さの上限に達したため、先頭 %d 件だけを配信し、残りは次のバッチに回します", delivered)); err != nil {
-				log.Printf("[notify] 分割した続きのキュー投入に失敗しました channel=%s ids=%v: %v", channel.Kind(), deliveryIDs(rest), err)
+				fmt.Sprintf("this message reached the channel length limit; only the first %d were delivered, the rest are left for the next batch", delivered)); err != nil {
+				log.Printf("[notify] failed to queue segmented continuation channel=%s ids=%v: %v", channel.Kind(), deliveryIDs(rest), err)
 			}
 		}
 		return
 	}
 	if err == nil {
-		// チャネルはエラーも、何件届いたかも報告していない。失敗として扱う（バックオフへ進む）。
-		// この配信が繰り返し受け取られ、永久にマークが付かないのを避ける。
-		err = fmt.Errorf("チャネルが配信件数を報告しませんでした（delivered=%d）", delivered)
+		// The channel neither returned an error nor said how many were delivered. Treat it as a failure (with backoff),
+		// so this delivery is not claimed over and over without ever being marked.
+		err = fmt.Errorf("channel did not report a delivered count (delivered=%d)", delivered)
 	}
 
-	// 失敗の扱いは 1 件ずつ決める。バッチ全体の最大試行回数では判断しない。
+	// Failure handling is decided **per item**, not from the maximum attempt count of the whole batch.
 	//
-	// 以前は `if maxAttempts(deliveries) >= MaxNotifyAttempts` でバッチ全体を失敗にしていた。バッチ内の
-	// 各件の試行回数は同じではない。すでに 2 回再試行した古い配信（attempts=2）が、同じバッチの
-	// 新しい配信（attempts=1）を一緒に failed へ引き込む。新しい脆弱性は再試行を 1 回も使わず永久に消え、
-	// 「古い行が新しい行を巻き添えにしない」という当初の意図と逆になる。
+	// It used to be `if maxAttempts(deliveries) >= MaxNotifyAttempts`, failing the whole batch, but the items in a batch
+	// do not share the same attempt count: an old delivery already retried twice (attempts=2) would drag the brand-new
+	// deliveries in the same batch (attempts=1) into failed with it - new findings were lost for good without using a single retry,
+	// the exact opposite of the original intent of "not letting old rows drag new rows down".
 	permanent := notify.IsPermanent(err)
 	var failIDs, exhaustedIDs []int64
 	byDelay := map[time.Duration][]int64{}
@@ -315,30 +315,30 @@ func (n *Notifier) send(ctx context.Context, channel notify.Channel, cfg map[str
 
 	if len(failIDs) > 0 {
 		if fErr := n.pg.FailDeliveries(ctx, failIDs, err.Error()); fErr != nil {
-			log.Printf("[notify] 失敗状態の記録でエラー channel=%s ids=%v: %v", channel.Kind(), failIDs, fErr)
+			log.Printf("[notify] error marking deliveries as failed channel=%s ids=%v: %v", channel.Kind(), failIDs, fErr)
 		}
 	}
 	if len(exhaustedIDs) > 0 {
-		reason := fmt.Sprintf("%d 回リトライしても失敗しました: %s", db.MaxNotifyAttempts, err)
+		reason := fmt.Sprintf("still failing after %d attempts: %s", db.MaxNotifyAttempts, err)
 		if fErr := n.pg.FailDeliveries(ctx, exhaustedIDs, reason); fErr != nil {
-			log.Printf("[notify] 失敗状態の記録でエラー channel=%s ids=%v: %v", channel.Kind(), exhaustedIDs, fErr)
+			log.Printf("[notify] error marking deliveries as failed channel=%s ids=%v: %v", channel.Kind(), exhaustedIDs, fErr)
 		}
 	}
-	// 遅延でグループ化して並べ直す。バックオフは 3 段だけなので、グループ数はもともと小さい。1 件ずつ
-	// UPDATE を出さない（500 件のバッチが 500 回の往復になる）。
+	// Reschedule grouped by delay: there are only 3 backoff tiers, so the number of groups is naturally small and there is no need
+	// to issue a separate UPDATE per item (that would turn a 500-item batch into 500 round trips).
 	for delay, group := range byDelay {
 		if rErr := n.pg.RescheduleDeliveries(ctx, group, delay, err.Error()); rErr != nil {
-			log.Printf("[notify] 配信の再スケジュールに失敗しました channel=%s ids=%v: %v", channel.Kind(), group, rErr)
+			log.Printf("[notify] failed to reschedule deliveries channel=%s ids=%v: %v", channel.Kind(), group, rErr)
 		}
 	}
 	if len(failIDs)+len(exhaustedIDs) > 0 {
-		log.Printf("[notify] 配信に失敗しました channel=%d kind=%s 恒久失敗=%d 再試行尽きた=%d 再試行待ち=%d: %s",
+		log.Printf("[notify] delivery failed channel=%d kind=%s permanent=%d exhausted=%d retrying=%d: %s",
 			deliveries[0].ChannelID, channel.Kind(), len(failIDs), len(exhaustedIDs), len(byDelay), err)
 	}
 }
 
-// excludeDeliveries は、all のうち keep にないものを返す（ポインタの同一性で比べる）。
-// 「メッセージに入らなかった」配信を見つける。明示的に扱う必要があり、グレーのまま残さない。
+// excludeDeliveries returns the entries of all that are not in keep (compared by pointer identity).
+// Used to find the deliveries that "did not make it into the message" - they must be handled explicitly and cannot be left in a grey area.
 func excludeDeliveries(all, keep []*db.NotificationDelivery) []*db.NotificationDelivery {
 	inKeep := make(map[*db.NotificationDelivery]bool, len(keep))
 	for _, dl := range keep {
@@ -353,8 +353,8 @@ func excludeDeliveries(all, keep []*db.NotificationDelivery) []*db.NotificationD
 	return out
 }
 
-// adapt はチャネル実装を取り、設定を解釈する。
-// ok=false は種別が未登録という意味で、配信は無限に再試行せず、すぐ失敗とする。
+// adapt fetches the channel implementation and parses its configuration.
+// ok=false means the type is not registered; the delivery should be failed outright rather than retried forever.
 func (n *Notifier) adapt(ch *db.NotificationChannel) (notify.Channel, map[string]any, bool) {
 	channel, ok := notify.Get(ch.Kind)
 	if !ok {
@@ -362,8 +362,8 @@ func (n *Notifier) adapt(ch *db.NotificationChannel) (notify.Channel, map[string
 	}
 	var cfg map[string]any
 	if len(ch.Config) > 0 {
-		// 設定の解釈に失敗したら空の map を渡す。チャネル自身の Validate が「どのフィールドが欠けているか」を出す。
-		// そのエラーの方が、JSON の解釈エラーよりユーザーの修正の手がかりになる。
+		// On a config parse failure hand over an empty map: the channel's own Validate will report "which field is missing",
+		// and that error guides the user towards a fix better than a JSON parse error does.
 		_ = json.Unmarshal(ch.Config, &cfg)
 	}
 	if cfg == nil {
@@ -372,7 +372,7 @@ func (n *Notifier) adapt(ch *db.NotificationChannel) (notify.Channel, map[string
 	return channel, cfg, true
 }
 
-// renderSingle は脆弱性 1 件のメッセージを描画する。
+// renderSingle renders a single-finding message.
 func (n *Notifier) renderSingle(ctx context.Context, dl *db.NotificationDelivery, baseURL string) (notify.Message, error) {
 	snap, err := parseSnapshot(dl)
 	if err != nil {
@@ -385,23 +385,23 @@ func (n *Notifier) renderSingle(ctx context.Context, dl *db.NotificationDelivery
 	return notify.Message{Items: []notify.Item{item}, HomeURL: baseURL}, nil
 }
 
-// renderBatch はまとめメッセージを描画する。スナップショットは 1 件ずつ解釈する。1 件壊れてもその 1 件を飛ばすだけで、
-// バッチ全体のまとめを消さない。
+// renderBatch renders a digest message. Snapshots are parsed one by one - a broken one only skips that single item
+// and does not take the whole digest down with it.
 //
-// included の戻り値と msg.Items は厳密に 1 対 1 である（i 番目の配信 ↔ i 番目の項目）。
-// この対応は必須である。呼び出し側は「チャネルが前の K 件を載せたと報告した」に従い、前の K 件の配信を
-// 到達済みにする。ここで壊れたスナップショットを飛ばしながら included から外さないと、
-// 添字がずれる。失敗すべき壊れた項目が到達済みになり、良い項目が未到達と誤判定される。
-// 壊れたものは呼び出し側が明示的に失敗にする。stepDigest を参照。
+// The returned included corresponds **strictly one-to-one** to msg.Items (delivery i ↔ item i).
+// This correspondence is a hard requirement: the caller uses "the channel reports the first K fit" to decide that the first K deliveries
+// are marked as sent. If a broken snapshot were skipped here without removing the skipped delivery from included,
+// the indexes would shift - broken entries that should fail would be marked as sent, while good entries would be wrongly treated as not sent.
+// The broken ones are explicitly marked as failed by the caller, see stepDigest.
 func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.NotificationDelivery, baseURL string, windowMinutes int) (notify.Message, []*db.NotificationDelivery, error) {
 	items := make([]notify.Item, 0, len(deliveries))
 	included := make([]*db.NotificationDelivery, 0, len(deliveries))
 	for _, dl := range deliveries {
 		snap, err := parseSnapshot(dl)
 		if err != nil {
-			// 壊れたスナップショットはメッセージにも included にも入れない。扱いは呼び出し側が行う
-			// （明示的に失敗にする。「到達済み」に混ぜて通さない）。
-			log.Printf("[notify] まとめバッチで解釈できないスナップショットをスキップしました delivery=%d: %v", dl.ID, err)
+			// A broken snapshot goes neither into the message nor into included - handling it is the caller's job
+			// (mark it failed explicitly instead of letting it slip through among the "sent" ones).
+			log.Printf("[notify] skipping unparseable snapshot in digest batch delivery=%d: %v", dl.ID, err)
 			continue
 		}
 		item, err := n.itemFor(ctx, snap, baseURL)
@@ -412,7 +412,7 @@ func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.Notificatio
 		included = append(included, dl)
 	}
 	if len(items) == 0 {
-		return notify.Message{}, nil, fmt.Errorf("ダイジェストのバッチ %d 件の配信がすべて解析できません", len(deliveries))
+		return notify.Message{}, nil, fmt.Errorf("none of the %d deliveries in the digest batch could be parsed", len(deliveries))
 	}
 	return notify.Message{
 		Items:         items,
@@ -422,13 +422,13 @@ func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.Notificatio
 	}, included, nil
 }
 
-// itemFor はイベントのスナップショットを送信待ちの項目に描画し、ついでに資産名と詳細への戻りリンクを解釈する。
+// itemFor renders an event snapshot into an item to be sent, resolving asset names and the detail back-link along the way.
 func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL string) (notify.Item, error) {
 	assets, err := n.pg.NotificationAssetNames(ctx, snap.AssetIDs)
 	if err != nil {
-		// 資産名の解釈失敗で通知を止めてはならない。名前が読めない方が、通知が届かないより軽い。
-		// メッセージの資産が 1 行少ないだけである。
-		log.Printf("[notify] 資産名の解決に失敗しました finding=%d: %v", snap.FindingID, err)
+		// Failing to resolve asset names must not block the notification: missing a name is far less serious than missing
+		// the notification - the message just has one asset line fewer.
+		log.Printf("[notify] failed to resolve asset names finding=%d: %v", snap.FindingID, err)
 	}
 	item := notify.Item{
 		FindingID:  snap.FindingID,
@@ -441,24 +441,24 @@ func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL st
 		ToStatus:   snap.ToStatus,
 	}
 	if baseURL != "" {
-		// 詳細ページのルートは web/src/app/(main)/function/findings/detail/page.tsx。
-		// query パラメータ id から脆弱性 id を読む。
+		// For the detail page route see web/src/app/(main)/function/findings/detail/page.tsx;
+		// it reads the finding id from the query parameter id.
 		item.DetailURL = fmt.Sprintf("%s/function/findings/detail?id=%d", baseURL, snap.FindingID)
 	}
 	return item, nil
 }
 
-// takeTokens はチャネルのトークンバケットから最大 want 個のトークンを取り、実際に取れた数を返す。
+// takeTokens takes **at most want** tokens from the channel's token bucket and returns the number actually taken.
 //
-// トークン 1 つ = メッセージ 1 件（HTTP リクエスト 1 回）。即時モードでは呼び出し側が必要な件数を渡す。
-// まとめモードでは 1 バッチの脆弱性はメッセージ 1 件なので、1 を渡す。
+// One token = one message (one HTTP request). In realtime mode the caller passes however many it wants;
+// in digest mode a whole batch of findings is sent as one message, so it passes 1.
 //
-// バケット容量はそのチャネルの毎分上限で、一定速度で補充する。ratePerMin<=0 はレート制限なし。
-// 有限だが十分大きい値を返し、1 ラウンドのループが無限の滞留に引きずられないようにする。
+// The bucket capacity is the channel's per-minute limit, refilled at a constant rate. ratePerMin<=0 means no rate limit,
+// and a finite but large enough value is returned so that a single loop iteration is not held up by an unbounded backlog.
 //
-// want という上限は必要である。これがないとバケットを全部空にするしかない。呼び出し側には各ラウンドの上限があり、
-// 余分に取ったトークンは使えず、次の補充まで消える。溜めた突発容量に届かず、
-// 「このラウンドに未送信の配信がない」ときも 1 回分引かれる。
+// The want cap is required: without it the only option is to drain the whole bucket, while the caller has its own per-round cap,
+// so the extra tokens taken are unusable and vanish before the next refill - the accumulated burst capacity is never reachable,
+// and a charge is made even when "there is no pending delivery at all in this round".
 func (n *Notifier) takeTokens(channelID int64, ratePerMin, want int, now time.Time) int {
 	if want <= 0 {
 		return 0
@@ -473,14 +473,14 @@ func (n *Notifier) takeTokens(channelID int64, ratePerMin, want int, now time.Ti
 		b = &notifyBucket{tokens: float64(ratePerMin), lastFill: now}
 		n.buckets[channelID] = b
 	}
-	// 経過した実時間で補充する。速度は毎秒 ratePerMin/60。
+	// Refill by the real time elapsed, at a rate of ratePerMin/60 per second.
 	if elapsed := now.Sub(b.lastFill).Seconds(); elapsed > 0 {
 		b.tokens = minF(float64(ratePerMin), b.tokens+elapsed*float64(ratePerMin)/60)
 		b.lastFill = now
 	}
-	// ごく小さい epsilon を足してから整数にする。トークン数は浮動小数の累積で、2 回に分けて満タンにすると
-	// 0.5 + 0.5 が 0.9999999999 になり、そのまま int() すると 0 に切り捨てられる。
-	// 数学上は満タンのバケットからトークンが取れない。1e-9 はトークン 1 つよりずっと小さく、本当の不足を見逃さない。
+	// Add a tiny epsilon before truncating to an integer: the token count is accumulated in floating point, and when filled in two steps
+	// 0.5 + 0.5 may yield 0.9999999999, which a plain int() would truncate to 0 -
+	// a mathematically full bucket that yields no token. 1e-9 is far smaller than one token and will not let a real shortfall through.
 	take := min(int(b.tokens+1e-9), want)
 	if take <= 0 {
 		return 0
@@ -489,12 +489,12 @@ func (n *Notifier) takeTokens(channelID int64, ratePerMin, want int, now time.Ti
 	return take
 }
 
-// enabled は全体スイッチを読む。
+// enabled reads the master switch.
 func (n *Notifier) enabled() bool {
 	return n.pg.GetBool(settingNotifyEnabled, true)
 }
 
-// publicBaseURL は戻りリンク用の外部アドレスを返し、末尾のスラッシュを除く。
+// publicBaseURL returns the external address used for back-links, with trailing slashes removed.
 func (n *Notifier) publicBaseURL() string {
 	v, ok, err := n.pg.GetSetting(settingNotifyPublicBaseURL)
 	if err != nil || !ok {
@@ -503,7 +503,7 @@ func (n *Notifier) publicBaseURL() string {
 	return trimTrailingSlash(v)
 }
 
-// digestInterval はまとめ周期を返す。不正または未設定のときはデフォルトに戻る。
+// digestInterval returns the digest interval, falling back to the default when invalid or not configured.
 func (n *Notifier) digestInterval() time.Duration {
 	v, ok, err := n.pg.GetSetting(settingNotifyDigestMinutes)
 	if err != nil || !ok {
@@ -516,17 +516,17 @@ func (n *Notifier) digestInterval() time.Duration {
 	return time.Duration(m) * time.Minute
 }
 
-// parseSnapshot は配信に対応するイベントのスナップショットを解釈する。
+// parseSnapshot parses the snapshot of the event behind a delivery.
 func parseSnapshot(dl *db.NotificationDelivery) (notify.Snapshot, error) {
 	var snap notify.Snapshot
 	if len(dl.Snapshot) == 0 {
-		return snap, fmt.Errorf("配信 %d のイベントスナップショットが空です", dl.ID)
+		return snap, fmt.Errorf("event snapshot of delivery %d is empty", dl.ID)
 	}
 	if err := json.Unmarshal(dl.Snapshot, &snap); err != nil {
-		return snap, fmt.Errorf("配信 %d のイベントスナップショットの解析に失敗しました: %w", dl.ID, err)
+		return snap, fmt.Errorf("failed to parse event snapshot of delivery %d: %w", dl.ID, err)
 	}
 	if snap.Kind == "" {
-		// イベント種別はイベント行を正とする。スナップショット側は古いバージョンが書いた可能性がある。
+		// The event row is authoritative for the event kind; the copy in the snapshot may have been written by an older version.
 		snap.Kind = dl.EventKind
 	}
 	return snap, nil

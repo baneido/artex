@@ -5,16 +5,18 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
-// ドロワーやダイアログ（Sheet/Dialog）の onInteractOutside で閉じるかどうかの補助。
+// Helper for the onInteractOutside close decision in sheets/dialogs (Sheet/Dialog).
 //
-// 背景。ドロワー内の Radix ポップアップ（Select のドロップダウン、DropdownMenu、Popover など）はドロワーの
-// 外へ portal される。ポップアップが開いているときにマスクやドロワーの外をクリックして畳もうとすると、その pointerdown を Select と Sheet の
-// DismissableLayer が同時に処理する。Select が先に閉じ、discrete イベントなので React は同期 flush する。そのため
-// Sheet の処理番になるころにはポップアップの data-state はすでに closed になっている。「いま」ポップアップが開いているかを見ても
-// 当てにならない（実測で確認済み）。
+// Background: Radix overlays inside a sheet (Select dropdown, DropdownMenu, Popover, etc.)
+// portal outside the sheet. When an overlay is open and you click the scrim/outside the sheet
+// to dismiss it, that pointerdown is handled by both the Select and Sheet DismissableLayers.
+// The Select closes first, and since it is a discrete event React flushes synchronously, so by
+// the time the Sheet's handler runs the overlay's data-state is already "closed" — checking
+// whether the overlay is open "right now" is inherently unreliable (verified in practice).
 //
-// 正しいやり方。Radix の pointerdown 監視はバブリング段階にある。それより前の capture 段階で
-// 「この時点でポップアップが開いていたか」を記録し、onInteractOutside はその記録を読んで閉じるかを決める。
+// Correct approach: Radix listens for pointerdown during the bubble phase; we record
+// "is an overlay open at this moment" first during the capture phase (before it), and
+// onInteractOutside reads that recorded value to decide whether to allow closing.
 function isRadixOverlayOpenNow(): boolean {
   if (typeof document === "undefined") return false;
   return !!document.querySelector(
@@ -35,42 +37,55 @@ if (typeof document !== "undefined") {
     () => {
       overlayOpenAtLastPointerDown = isRadixOverlayOpenNow();
     },
-    true, // capture。Radix のバブリング段階の pointerdown 処理より前に記録する
+    true, // capture: record before Radix's bubble-phase pointerdown handler runs
   );
 }
 
-// radixOverlayWasOpenAtPointerDown は、直近の pointerdown のとき Radix ポップアップが
-// 開いていたかを返す。ドロワーとダイアログはこれで判断する。ポップアップが開いているときにマスクをクリックしたら、ポップアップだけ畳み、自分は閉じない。
+// radixOverlayWasOpenAtPointerDown returns whether a Radix overlay was open at the last
+// pointerdown. Sheets/dialogs use it so that clicking the scrim while an overlay is open
+// closes only the overlay, not the containing surface.
 export function radixOverlayWasOpenAtPointerDown(): boolean {
   return overlayOpenAtLastPointerDown;
 }
 
-// copyText はテキストをクリップボードへ書き、成功したかを返す。
-// 背景。navigator.clipboard はセキュアコンテキスト（HTTPS / localhost）でしか使えない。IP + HTTP で
-// アクセスすると undefined になる。そのときは execCommand("copy") にフォールバックする。
+// copyText writes text to the clipboard and returns whether it succeeded.
+// Background: navigator.clipboard is only available in a secure context (HTTPS / localhost);
+// when accessed over IP + HTTP it is undefined, so fall back to execCommand("copy").
 export async function copyText(text: string): Promise<boolean> {
   if (navigator.clipboard && window.isSecureContext) {
     try {
       await navigator.clipboard.writeText(text);
       return true;
     } catch {
-      // フォールバックへ進む
+      // Fall through to the fallback path
     }
   }
+  const active = document.activeElement;
+  const selection = window.getSelection();
+  const ranges = selection ? Array.from({ length: selection.rangeCount }, (_, i) => selection.getRangeAt(i)) : [];
+  const textarea = document.createElement("textarea");
   try {
-    const textarea = document.createElement("textarea");
     textarea.value = text;
+    textarea.setAttribute("aria-label", "Copy");
     textarea.style.position = "fixed";
-    textarea.style.left = "-9999px";
-    textarea.style.top = "0";
-    document.body.appendChild(textarea);
-    textarea.focus();
+    textarea.style.opacity = "0";
+    textarea.style.pointerEvents = "none";
+    // Stay inside the active modal so its focus trap does not steal the selection.
+    const dialogs = document.querySelectorAll('[role="dialog"][data-state="open"]');
+    const container = active?.closest('[role="dialog"]') ?? dialogs.item(dialogs.length - 1) ?? document.body;
+    container.appendChild(textarea);
+    textarea.focus({ preventScroll: true });
     textarea.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(textarea);
-    return ok;
+    return document.execCommand("copy");
   } catch {
     return false;
+  } finally {
+    textarea.remove();
+    if (active instanceof HTMLElement && active.isConnected) active.focus({ preventScroll: true });
+    if (selection && ranges.length) {
+      selection.removeAllRanges();
+      for (const range of ranges) selection.addRange(range);
+    }
   }
 }
 

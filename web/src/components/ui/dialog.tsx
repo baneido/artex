@@ -1,5 +1,7 @@
 "use client"
 
+import { useTranslation } from "react-i18next";
+
 import * as React from "react"
 import { Dialog as DialogPrimitive } from "radix-ui"
 
@@ -56,17 +58,18 @@ function DialogContent({
 }: React.ComponentProps<typeof DialogPrimitive.Content> & {
   showCloseButton?: boolean
 }) {
+ const { t } = useTranslation();
   return (
     <DialogPortal>
       <DialogOverlay />
       <DialogPrimitive.Content
         data-slot="dialog-content"
-        // ダイアログを閉じる唯一の条件は、クリックしたのがマスク（灰色の背景）自体で、その時点で Radix のポップアップが
-        // （Select のドロップダウンなど）開いていないこと。それ以外の「外側の操作」はすべて止める（Esc と右上の ✕ ではまだ閉じられる）。
-        //  · ポップアップ内の項目をクリック → target はマスクではない → 止める。
-        //  · ポップアップが開いているときにダイアログの外かマスクをクリックして畳みたい → ポップアップが開いている → 止める（ポップアップだけ畳み、ダイアログは閉じない）。
-        //  · ポップアップを畳んだときのフォーカス移動を Radix がフォーカスの離脱と誤判定 → target はマスクではない → 止める。
-        // （onInteractOutside はポインタとフォーカスの両方の経路で発火する。）呼び出し側はロジックを追加できる。
+        // The only condition for closing the dialog: the click is on the overlay (gray backdrop) itself, and no Radix popup layer
+        // (Select dropdown, etc.) is open at that moment. All other "outside interactions" are blocked (Esc and the top-right ✕ still close it):
+        //  · clicking an option in a popup layer → target is not the overlay → blocked;
+        //  · clicking outside the dialog/overlay to dismiss an open popup layer → a popup layer is open → blocked (the popup closes, the dialog does not);
+        //  · focus movement while a popup closes is misread by Radix as focus leaving → target is not the overlay → blocked.
+        // (onInteractOutside fires on both the pointer and focus paths.) Callers can still append their own logic.
         onInteractOutside={(e) => {
           const target = e.detail.originalEvent.target as Element | null
           const onOverlay = !!target?.closest?.("[data-slot='dialog-overlay']")
@@ -89,7 +92,7 @@ function DialogContent({
             >
               <XIcon
               />
-              <span className="sr-only">Close</span>
+              <span className="sr-only">{t("common.close")}</span>
             </Button>
           </DialogPrimitive.Close>
         )}
@@ -116,6 +119,7 @@ function DialogFooter({
 }: React.ComponentProps<"div"> & {
   showCloseButton?: boolean
 }) {
+  const { t } = useTranslation();
   return (
     <div
       data-slot="dialog-footer"
@@ -128,7 +132,7 @@ function DialogFooter({
       {children}
       {showCloseButton && (
         <DialogPrimitive.Close asChild>
-          <Button variant="outline">Close</Button>
+          <Button variant="outline">{t("common.close")}</Button>
         </DialogPrimitive.Close>
       )}
     </div>

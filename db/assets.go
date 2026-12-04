@@ -12,7 +12,7 @@ import (
 )
 
 // =====================================================================
-// 統一した資産表
+// Unified assets table
 // =====================================================================
 
 // Asset is a row in the assets table.
@@ -317,8 +317,8 @@ func ValidateAssetIP(value string) error {
 		return nil
 	}
 	return fmt.Errorf(
-		"%w: ip は IPv4 または IPv6 のアドレスである必要があります。受け取った値は %q です。ホスト名なら type=subdomain にして domain フィールドを埋めてください。"+
-			"アドレスとして登録するなら、先に A/AAAA レコードを解決し、解決したアドレスを ip に入れてください",
+		"%w: ip must be an IPv4/IPv6 address, got %q. If this is a hostname, use type=subdomain and fill in the domain field instead; "+
+			"if you really want to record an address, resolve the A/AAAA record first, then put the resolved address in ip",
 		ErrAssetIPInvalid, value)
 }
 

@@ -96,14 +96,14 @@ function domainHostname(value: string): string | null {
 
 export function companyScopeRuleError(rule: CompanyScopeRule): string {
   const value = rule.value.trim();
-  if (!value) return "範囲の値を入力してください";
+  if (!value) return "Enter a scope value";
   if (Array.from(value).length > MAX_COMPANY_SCOPE_VALUE_LENGTH) {
-    return `${MAX_COMPANY_SCOPE_VALUE_LENGTH} 文字以内で入力してください`;
+    return `At most ${MAX_COMPANY_SCOPE_VALUE_LENGTH} characters`;
   }
   if (rule.kind === "domain") {
-    if (/\s/.test(value)) return "空白を含まない有効なドメインまたは URL を入力してください";
+    if (/\s/.test(value)) return "Enter a valid domain or URL with no spaces";
     const hostname = domainHostname(value);
-    if (!hostname || ipVersion(hostname) !== null) return "有効なドメインまたは URL を入力してください";
+    if (!hostname || ipVersion(hostname) !== null) return "Enter a valid domain or URL";
     const labels = hostname.split(".");
     if (
       hostname.length > 253 ||
@@ -113,22 +113,20 @@ export function companyScopeRuleError(rule: CompanyScopeRule): string {
           !label || label.length > 63 || label.startsWith("-") || label.endsWith("-") || !/^[a-z0-9-]+$/i.test(label),
       )
     ) {
-      return "有効なドメインまたは URL を入力してください";
+      return "Enter a valid domain or URL";
     }
   }
-  if (rule.kind === "ip" && ipVersion(value) === null) return "有効な IP を入力してください";
+  if (rule.kind === "ip" && ipVersion(value) === null) return "Enter a valid IP";
   if (rule.kind === "cidr") {
     const separator = value.lastIndexOf("/");
-    if (separator <= 0) return "CIDR ブロックを入力してください";
+    if (separator <= 0) return "Enter a CIDR range";
     const address = value.slice(0, separator);
     const prefixText = value.slice(separator + 1);
     const version = ipVersion(address);
-    if (version === null || !/^\d+$/.test(prefixText)) return "CIDR ブロックを入力してください";
+    if (version === null || !/^\d+$/.test(prefixText)) return "Enter a CIDR range";
     const prefix = Number(prefixText);
-    if (version === 4 && (prefix < 16 || prefix > 32))
-      return "IPv4 のプレフィックス長は /16 から /32 の範囲で指定してください";
-    if (version === 6 && (prefix < 32 || prefix > 128))
-      return "IPv6 のプレフィックス長は /32 から /128 の範囲で指定してください";
+    if (version === 4 && (prefix < 16 || prefix > 32)) return "IPv4 prefix must be between /16 and /32";
+    if (version === 6 && (prefix < 32 || prefix > 128)) return "IPv6 prefix must be between /32 and /128";
   }
   return "";
 }
@@ -140,7 +138,7 @@ export function classifyCompanyScopeLine(
 ): CompanyScopeTextIssue {
   const value = raw.trim();
   if (Array.from(value).length > MAX_COMPANY_SCOPE_VALUE_LENGTH) {
-    return { line, error: `${MAX_COMPANY_SCOPE_VALUE_LENGTH} 文字以内で入力してください` };
+    return { line, error: `At most ${MAX_COMPANY_SCOPE_VALUE_LENGTH} characters` };
   }
   if (preservedRule) {
     const rule = { kind: preservedRule.kind, value };
@@ -158,7 +156,7 @@ export function classifyCompanyScopeLine(
     return error ? { line, error } : { line, rule };
   }
   if (ipVersion(value) !== null) return { line, rule: { kind: "ip", value } };
-  if (looksLikeIPAddress(value)) return { line, error: "有効な IP を入力してください" };
+  if (looksLikeIPAddress(value)) return { line, error: "Enter a valid IP" };
 
   const looksLikeDomain = value.includes("://") || (!/\s/.test(value) && value.includes("."));
   if (looksLikeDomain) {

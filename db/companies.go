@@ -11,7 +11,7 @@ import (
 )
 
 // =====================================================================
-// 企業の主体層
+// Company entity layer
 // =====================================================================
 
 // Company is a row in the companies table.
@@ -52,8 +52,8 @@ var (
 )
 
 const (
-	// 企業の範囲はルール件数を制限しない。IP やドメインを 1 件ずつ入れた範囲は千件を超えることがあり、上限はユーザーに
-	// 企業を分割させるだけである。リクエスト本体の大きさ（server 側の maxCompanyMutationBodyBytes）が引き続き歯止めになる。
+	// Company scope does not limit the number of rules: scopes entered one IP / domain at a time easily reach thousands of rules, and a cap would only force users
+	// to split them across several companies. The request body size (maxCompanyMutationBodyBytes on the server side) remains the backstop.
 	//
 	// Raw and normalized textual scope payloads are bounded by Unicode rune
 	// count so multi-byte input is treated consistently by the API and DB layer.
@@ -69,12 +69,12 @@ func (e *CompanyScopeValidationError) Error() string { return e.Message }
 
 // ValidateCompanyScopeInputBounds applies request-wide limits before parsing.
 // Store methods call it again so non-HTTP callers cannot bypass the limits.
-// 1 件のルールの長さだけを制約し、件数は制限しない。
+// Only the length of a single rule is constrained; the number of rules is not limited.
 func ValidateCompanyScopeInputBounds(inputs []ScopeInput) error {
 	for i, input := range inputs {
 		if utf8.RuneCountInString(input.Value) > MaxCompanyScopeRawRunes {
 			return &CompanyScopeValidationError{Message: fmt.Sprintf(
-				"企業の範囲の %d 件目の元の値が長すぎます: 最大 %d 文字", i+1, MaxCompanyScopeRawRunes,
+				"company scope rule %d raw value too long: at most %d characters", i+1, MaxCompanyScopeRawRunes,
 			)}
 		}
 	}
@@ -293,6 +293,55 @@ ORDER BY c.name`)
 	return out, nil
 }
 
+// ListCompaniesForTask exposes only task-visible ownership and explicitly
+// associated companies. Isolated tasks never receive unrelated company scopes.
+func (s *CompanyStore) ListCompaniesForTask(taskID int64) ([]*CompanyWithScope, error) {
+	if taskID <= 0 {
+		return s.ListCompanies()
+	}
+	var shared bool
+	if err := s.db.QueryRow(`SELECT share_global_assets FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&shared); err != nil {
+		return nil, err
+	}
+	if shared {
+		return s.ListCompanies()
+	}
+	rows, err := s.db.Query(`WITH `+directTaskContextCTE+taskAssetVisibilityCTE+`
+ SELECT c.id,c.name,c.nkey,c.logo,c.created_at::text,c.updated_at::text,COUNT(a.id),
+ EXISTS(SELECT 1 FROM task_scope ts JOIN context_tasks ctx ON ctx.task_id=ts.task_id WHERE ts.company_id=c.id AND ts.kind='company')
+ FROM companies c LEFT JOIN assets a ON a.company_id=c.id AND a.id IN (SELECT id FROM visible_assets)
+ WHERE a.id IS NOT NULL OR EXISTS(SELECT 1 FROM task_scope ts JOIN context_tasks ctx ON ctx.task_id=ts.task_id WHERE ts.company_id=c.id AND ts.kind='company')
+ GROUP BY c.id ORDER BY c.name`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*CompanyWithScope{}
+	associated := map[int64]bool{}
+	for rows.Next() {
+		c := &CompanyWithScope{Scope: []ScopeRule{}}
+		var explicit bool
+		if err := rows.Scan(&c.ID, &c.Name, &c.NKey, &c.Logo, &c.CreatedAt, &c.UpdatedAt, &c.AssetCount, &explicit); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+		associated[c.ID] = explicit
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Only explicit company associations grant access to the company's scope.
+	for _, c := range out {
+		if associated[c.ID] {
+			c.Scope, err = s.GetScope(c.ID)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
+}
+
 // GetScope returns all scope rules for a company.
 func (s *CompanyStore) GetScope(companyID int64) ([]ScopeRule, error) {
 	rows, err := s.db.Query(`
@@ -372,7 +421,7 @@ func (s *CompanyStore) AddScopeInputsChecked(companyID int64, inputs []ScopeInpu
 	if needsAttribution {
 		warning, err := recomputeAttributionTx(tx)
 		if err != nil {
-			return 0, 0, invalid, errors, fmt.Errorf("企業の所属の再計算に失敗しました: %w", err)
+			return 0, 0, invalid, errors, fmt.Errorf("failed to recompute company attribution: %w", err)
 		}
 		logAttributionWarning(warning)
 	}
@@ -400,12 +449,12 @@ func validateParsedScopeBounds(rules []ParsedScope) error {
 	for i, rule := range rules {
 		if utf8.RuneCountInString(rule.Raw) > MaxCompanyScopeRawRunes {
 			return &CompanyScopeValidationError{Message: fmt.Sprintf(
-				"企業の範囲の %d 件目の元の値が長すぎます: 最大 %d 文字", i+1, MaxCompanyScopeRawRunes,
+				"company scope rule %d raw value too long: at most %d characters", i+1, MaxCompanyScopeRawRunes,
 			)}
 		}
 		if utf8.RuneCountInString(rule.Value) > MaxCompanyScopeValueRunes {
 			return &CompanyScopeValidationError{Message: fmt.Sprintf(
-				"企業の範囲の %d 件目の正規化後の値が長すぎます: 最大 %d 文字", i+1, MaxCompanyScopeValueRunes,
+				"company scope rule %d normalized value too long: at most %d characters", i+1, MaxCompanyScopeValueRunes,
 			)}
 		}
 	}
@@ -632,11 +681,11 @@ LIMIT $1`, malformedIPAssetsSampled)
 		return "", nil
 	}
 	warning := fmt.Sprintf(
-		"%d 件の資産の ip フィールドが有効な IP ではないため、IP/CIDR 範囲との照合をスキップしました（これらの資産はネットワーク帯のルールでは企業に割り当てられません）：%s",
-		total, strings.Join(samples, "、"),
+		"%d asset(s) have an ip field that is not a valid IP and were skipped for IP/CIDR scope matching (these assets will not be attributed to a company by network-range rules): %s",
+		total, strings.Join(samples, ", "),
 	)
 	if total > len(samples) {
-		warning += fmt.Sprintf(" ほか計 %d 件", total)
+		warning += fmt.Sprintf(" and others, %d in total", total)
 	}
 	return warning, nil
 }
@@ -670,7 +719,7 @@ func (s *CompanyStore) UpdateScopeInputsChecked(companyID int64, inputs []ScopeI
 	rules, invalid, errs := parseScopeInputs(inputs)
 	if invalid > 0 {
 		return 0, invalid, errs, &CompanyScopeValidationError{Message: fmt.Sprintf(
-			"企業の範囲に無効なルールが %d 件含まれているため、元の範囲は上書きされていません", invalid,
+			"company scope contains %d invalid rule(s); the existing scope was not overwritten", invalid,
 		)}
 	}
 	if err := validateParsedScopeBounds(rules); err != nil {
@@ -698,7 +747,7 @@ func (s *CompanyStore) UpdateScopeInputsChecked(companyID int64, inputs []ScopeI
 	// detach scope-derived assets or expose a lower-precedence company match.
 	warning, err := recomputeAttributionTx(tx)
 	if err != nil {
-		return 0, invalid, errs, fmt.Errorf("企業の所属の再計算に失敗しました: %w", err)
+		return 0, invalid, errs, fmt.Errorf("failed to recompute company attribution: %w", err)
 	}
 	logAttributionWarning(warning)
 	if err := tx.Commit(); err != nil {

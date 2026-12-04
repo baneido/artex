@@ -128,7 +128,7 @@ func (s *Server) findingTrafficAccess(w http.ResponseWriter, r *http.Request, wr
 			return 0, false
 		}
 		if write && inherited {
-			writeErr(w, 403, "継承した脆弱性は読み取り専用です。発生元のタスクで変更してください")
+			writeErr(w, 403, "inherited finding is read-only; modify it in the source task")
 			return 0, false
 		}
 	}
@@ -171,7 +171,7 @@ func (s *Server) bindFindingTraffic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(body.Refs) == 0 {
-		writeErr(w, 400, "トラフィックを選択してください")
+		writeErr(w, 400, "select at least one traffic record")
 		return
 	}
 	out, err := s.evidenceStore().Bind(r.Context(), id, body.Refs)
@@ -194,14 +194,14 @@ func (s *Server) editFindingTraffic(w http.ResponseWriter, r *http.Request) {
 		Order   []string `json:"binding_ids"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil || body.Version == nil {
-		writeErr(w, 400, "version と有効なリクエストボディは必須です")
+		writeErr(w, 400, "version and a valid request body are required")
 		return
 	}
 	var order []int64
 	bindingID := int64(0)
 	if r.Method == http.MethodPut {
 		if body.Order == nil {
-			writeErr(w, 400, "binding_ids は必須です")
+			writeErr(w, 400, "binding_ids is required")
 			return
 		}
 		order = []int64{}
@@ -240,7 +240,7 @@ type evidencePreview struct {
 
 func readEvidencePreview(store *evidence.Store, snapshot db.TrafficEvidenceSnapshot, side string, offset, length int64) (out evidencePreview, err error) {
 	if offset < 0 || length < 0 {
-		return out, errors.New("offset / length は負の値にできません")
+		return out, errors.New("offset / length must not be negative")
 	}
 	if length == 0 || length > 8192 {
 		length = 8192
@@ -251,7 +251,7 @@ func readEvidencePreview(store *evidence.Store, snapshot db.TrafficEvidenceSnaps
 	}
 	defer f.Close()
 	if offset > total {
-		return out, errors.New("offset が本文の長さを超えています")
+		return out, errors.New("offset exceeds body length")
 	}
 	if _, err = f.Seek(offset, io.SeekStart); err != nil {
 		return out, err
@@ -274,7 +274,7 @@ func readEvidencePreview(store *evidence.Store, snapshot db.TrafficEvidenceSnaps
 	out = evidencePreview{Offset: offset, Total: total, NextOffset: offset + int64(len(raw)), Truncated: offset+int64(len(raw)) < total,
 		Binary: bytes.IndexByte(raw, 0) >= 0 || (offset == 0 && !utf8.Valid(raw))}
 	if out.Binary {
-		out.Content = fmt.Sprintf("[バイナリ本文、%d バイト。ダウンロードして確認してください]", total)
+		out.Content = fmt.Sprintf("[binary body, %d bytes; download to view]", total)
 	} else {
 		out.Content = string(bytes.ToValidUTF8(raw, []byte("�")))
 	}
@@ -366,8 +366,8 @@ func (s *Server) getFindingTrafficBody(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) toolGetFindingTraffic() actool.CoreTool {
-	return roTool("get_finding_traffic", "脆弱性にすでに紐付けられた実際のトラフィック証拠を読み取ります。キャプチャのスイッチには依存しません。finding_id には、report_finding の JSON が返す独立した脆弱性記録 ID を使います（1 行目の探索ノード ID ではありません）。まず binding_id を渡さずに一覧と version を取得します。一覧が空なのは正常で、TCP など HTTP 以外の脆弱性や未採取の場合でも、テキスト/コマンドの証拠に基づいてレポートを書け、紐付けは強制されません。紐付けがあるときは、binding_id、side(request/response)、offset で本文を分割して読み取ります。レポートを書くときは、読み取った version を evidence_version として update_finding_report に渡します。update_finding_report の finding_id には引き続き探索ノード ID を使います。",
-		objSchema(map[string]any{"finding_id": strParam("独立した脆弱性記録の ID"), "binding_id": strParam("一覧にある紐付け ID。省略すると一覧を返します"), "side": strParam("request または response。デフォルトは response"), "offset": map[string]any{"type": "integer"}, "length": map[string]any{"type": "integer"}}, "finding_id"),
+	return roTool("get_finding_traffic", "Read the real traffic evidence already bound to a finding; does not depend on the capture switch. finding_id uses the standalone finding record ID returned in the report_finding JSON (not the exploration node ID on the first line). First call without binding_id to get the list and version; an empty list is normal: for non-HTTP findings such as TCP, or when nothing was captured, the report can still be written from text/command evidence, and binding is not mandatory. When bindings exist, read the body in segments by binding_id, side (request/response) and offset. When writing the report, pass the version you read as evidence_version to update_finding_report, whose finding_id still uses the exploration node ID.",
+		objSchema(map[string]any{"finding_id": strParam("Standalone finding record ID"), "binding_id": strParam("Binding ID from the list; omit to return the list"), "side": strParam("request or response; defaults to response"), "offset": map[string]any{"type": "integer"}, "length": map[string]any{"type": "integer"}}, "finding_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				FindingID      json.RawMessage `json:"finding_id"`

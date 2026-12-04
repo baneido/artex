@@ -1,86 +1,86 @@
 ---
+name: scopesentry-mcp
+description: Manage the ScopeSentry security scanning platform (projects, tasks, templates, assets, nodes) through ScopeSentry MCP. Use when the user mentions ScopeSentry, MCP, API Key, scan tasks, or asset queries.
+---
 
-## name: scopesentry-mcp
-description: ScopeSentry MCP でセキュリティスキャン基盤（プロジェクト、タスク、テンプレート、資産、ノード）を管理します。ユーザーが ScopeSentry、MCP、API Key、スキャンタスク、資産照会に触れたときに使います。
+# ScopeSentry MCP usage guide
 
-# ScopeSentry MCP の使い方
+For users of a **deployed ScopeSentry instance**. Connect to the platform through Cursor (or another MCP client); no local source is required.
 
-**すでにデプロイした ScopeSentry インスタンス**のユーザー向けです。Cursor（またはほかの MCP クライアント）から基盤へ接続し、ローカルのソースは不要です。
+## 1. Preparation
 
-## 1. 準備
+### 1.1 Confirm the service is reachable
 
-### 1.1 サービスへ到達できることを確認する
+- Default web interface: `http://<host>`
+- MCP endpoint: `http://<host>/mcp` (if a reverse proxy or frontend proxy is in front, use the actual `/mcp` address)
 
-- 既定の Web 画面: `http://<ホスト>`
-- MCP エンドポイント: `http://<ホスト>/mcp`（手前にリバースプロキシやフロントエンドプロキシがあるときは、実際の `/mcp` アドレスに合わせます）
+### 1.2 Create an API Key
 
-### 1.2 API Key を作る
+1. Log in to the ScopeSentry web interface in a browser
+2. Go to the **API Key** management page and create a key (or create one through an admin-provided endpoint)
+3. Save the returned `ssk_...` string (**it is shown only once**)
 
-1. ブラウザで ScopeSentry の Web 画面へログインします
-2. **API Key** の管理ページで鍵を作ります（または管理者が渡したインターフェースで作ります）
-3. 返った `ssk_...` 文字列を保存します（**1 回しか表示しません**）
+### 1.3 Configure Cursor MCP
 
-### 1.3 Cursor MCP を設定する
-
-Cursor、Settings、MCP でサーバーを追加します。
+Cursor → Settings → MCP → Add server:
 
 ```json
 {
   "mcpServers": {
     "scopesentry": {
-      "url": "http://<あなたのホスト>:8082/mcp",
+      "url": "http://<your-host>:8082/mcp",
       "headers": {
-        "X-API-Key": "ssk_あなたの鍵"
+        "X-API-Key": "ssk_your-key"
       }
     }
   }
 }
 ```
 
-次でも使えます。`Authorization: Bearer ssk_あなたの鍵`
+You can also use: `Authorization: Bearer ssk_your-key`
 
-設定後、MCP を再起動するか Cursor を再読み込みし、ツール一覧に `list_projects` や `list_assets` が出ることを確認します。
+After configuration, restart MCP or reload Cursor, and confirm that tools such as `list_projects` and `list_assets` appear in the tool list.
 
 ---
 
-## 2. ツール一覧
+## 2. Tool overview
 
 
-| ツール                     | 用途                |
+| Tool                     | Purpose                |
 | ---------------------- | ----------------- |
-| `list_projects`        | タグでグループしたプロジェクトツリー（プロジェクト ID を含む） |
-| `list_projects_data`   | ページングしたプロジェクト一覧。名前で検索できる     |
-| `get_project`          | プロジェクトの詳細              |
-| `create_project`       | プロジェクトの新規作成              |
-| `list_tasks`           | スキャンタスクの一覧            |
-| `get_task`             | タスクの詳細              |
-| `list_scan_templates`  | スキャンテンプレートの一覧            |
-| `get_scan_template`    | テンプレートの詳細              |
-| `list_plugin_modules`  | スキャンパイプラインのモジュール名          |
-| `list_plugins`         | 使えるプラグイン（hash と既定パラメータを含む） |
-| `create_scan_template` | スキャンテンプレートの作成            |
-| `create_scan_task`     | スキャンタスクの作成            |
-| `list_assets`          | 各種資産の照会（ページング一覧）       |
-| `count_assets`         | 資産数の集計（`/api/assets/common/total`） |
-| `get_asset_detail`     | 資産または脆弱性の詳細           |
-| `add_asset_tag`        | 資産へタグを付ける           |
-| `list_nodes`           | スキャンノードの一覧            |
+| `list_projects`        | Project tree grouped by tag (including project IDs) |
+| `list_projects_data`   | Paged project list, searchable by name     |
+| `get_project`          | Project details              |
+| `create_project`       | Create a project              |
+| `list_tasks`           | Scan task list            |
+| `get_task`             | Task details              |
+| `list_scan_templates`  | Scan template list            |
+| `get_scan_template`    | Template details              |
+| `list_plugin_modules`  | Scan pipeline module names          |
+| `list_plugins`         | Available plugins (including hash and default parameters) |
+| `create_scan_template` | Create a scan template            |
+| `create_scan_task`     | Create a scan task            |
+| `list_assets`          | Query assets of various types (paged list)       |
+| `count_assets`         | Count assets (`/api/assets/common/total`) |
+| `get_asset_detail`     | Asset or vulnerability details           |
+| `add_asset_tag`        | Add a tag to an asset           |
+| `list_nodes`           | Scan node list            |
 
 
-各ツールのパラメータは MCP のツール説明（schema）に従います。`list_assets` と `count_assets` の search と filter の文法は同じです。資産を照会する前に `list_assets` の description を読んでください。
+Tool parameters follow the MCP tool descriptions (schema); the search and filter syntax of `list_assets` / `count_assets` is identical, so read the `list_assets` description before querying assets.
 
-「全部で何件か」を知るときは `count_assets` を使います（Web のページング総数のインターフェースに対応します）。総数を数えるために `list_assets` を繰り返しめくらなくて構いません。
+When you need to know "how many in total", use `count_assets` (corresponding to the web pagination total endpoint); do not page through `list_assets` repeatedly just to count.
 
 ---
 
-## 3. よく使う手順
+## 3. Common workflows
 
-### 3.1 プロジェクトで資産を調べる
+### 3.1 Query assets by project
 
-ユーザーまたは文脈に**すでにプロジェクト条件がある**ときは、先に `filter.project` を付けて範囲を狭め、プロジェクトをまたぐデータ過多で応答が遅くなるのを避けます。プロジェクトが明確でなければ、プロジェクト絞り込みを強制しません。
+When the user or context **already has a project condition**, include `filter.project` first to narrow the scope, avoiding excessive cross-project data that slows responses. If no project is specified, do not force a project filter.
 
-1. `list_projects` または `list_projects_data` で、対象プロジェクトの **ObjectID**（`id`、`children[].value`）を取ります
-2. `list_assets` に `filter.project` を渡します（**ID でなければなりません。プロジェクトの中国語名は書けません**）
+1. Use `list_projects` or `list_projects_data` to get the target project's **ObjectID** (`id` / `children[].value`)
+2. Pass `filter.project` to `list_assets` (**it must be an ID, not the project's display name**)
 
 ```json
 {
@@ -89,154 +89,154 @@ Cursor、Settings、MCP でサーバーを追加します。
   "pageSize": 20,
   "search": "domain=^example.com",
   "filter": {
-    "project": ["<プロジェクトObjectID>"]
+    "project": ["<project ObjectID>"]
   }
 }
 ```
 
-### 3.2 スキャンタスクを作る
+### 3.2 Create a scan task
 
-1. `list_nodes` でオンラインのノード名を取ります
-2. `list_scan_templates` または `create_scan_template` でテンプレートの **ObjectID** を取ります
-3. `create_scan_task` では `name` と `node` が必須です。`template` にはテンプレート ID を入れます（テンプレート名は入れられません）
+1. Use `list_nodes` to get online node names
+2. Use `list_scan_templates` or `create_scan_template` to get the template **ObjectID**
+3. `create_scan_task`: `name` and `node` are required; `template` takes the template ID (not the template name)
 
-**目標の出所 `targetSource`（Web 端と同じ）:**
+**Target source `targetSource` (same as the web UI):**
 
-| targetSource | 説明 | 必須パラメータ |
+| targetSource | Description | Required parameters |
 | --- | --- | --- |
-| `general` | 目標を直接入力する | `target` |
-| `project` | プロジェクトから目標を読む | `project`（プロジェクト ObjectID の配列） |
-| `asset` | Web の資産庫を検索する | `search`。任意で `project`、`filter`、`targetNumber` |
-| `RootDomain` | ルートドメイン庫を検索する | `search`。任意で `project`、`filter`、`targetNumber` |
-| `subdomain` | サブドメイン庫を検索する | `search`。任意で `project`、`filter`、`targetNumber` |
-| `UrlScan` | URL スキャン結果を検索する | `search`。任意で `project`、`filter`、`targetNumber` |
-| `*Source`（例: `subdomainSource`） | 資産ページの「選択または検索」から作る | `targetTp=search` のときは `search`。`targetTp=select` のときは `targetIds` |
+| `general` | Enter targets directly | `target` |
+| `project` | Read targets from a project | `project` (array of project ObjectIDs) |
+| `asset` | Search the web asset store | `search`; optional `project`, `filter`, `targetNumber` |
+| `RootDomain` | Search the root-domain store | `search`; optional `project`, `filter`, `targetNumber` |
+| `subdomain` | Search the subdomain store | `search`; optional `project`, `filter`, `targetNumber` |
+| `UrlScan` | Search URL scan results | `search`; optional `project`, `filter`, `targetNumber` |
+| `*Source` (e.g. `subdomainSource`) | Create from the asset page "selected/search" | use `search` when `targetTp=search`; use `targetIds` when `targetTp=select` |
 
-**例。ルートドメインを直接スキャンする:**
+**Example — scan root domains directly:**
 
 ```json
 {
-  "name": "example-サブドメイン収集",
+  "name": "example-subdomain-collection",
   "node": ["node-1"],
-  "template": "<テンプレートObjectID>",
+  "template": "<template ObjectID>",
   "targetSource": "general",
   "target": "example.com\nfoo.com",
-  "project": ["<プロジェクトObjectID>"]
+  "project": ["<project ObjectID>"]
 }
 ```
 
-**例。サブドメイン庫から続けてスキャンする（前のタスク名で絞る）:**
+**Example — continue scanning from the subdomain store (filter by the previous task name):**
 
 ```json
 {
-  "name": "example-ポートと脆弱性",
+  "name": "example-ports-and-vulnerabilities",
   "node": ["node-1"],
-  "template": "<後続モジュールのテンプレートObjectID>",
+  "template": "<downstream module template ObjectID>",
   "targetSource": "subdomain",
-  "search": "task==\"example-サブドメイン収集\"",
-  "project": ["<プロジェクトObjectID>"]
+  "search": "task==\"example-subdomain-collection\"",
+  "project": ["<project ObjectID>"]
 }
 ```
 
-### 3.3 ルートドメインの完全な情報収集（2 段階を推奨）
+### 3.3 Full information gathering for root domains (two phases recommended)
 
-入力が**ルートドメイン**で、**完全な情報収集**をするときは、2 回に分けてスキャンし、パイプラインを一度に全部走らせないことを勧めます。
+When the input is a **root domain** and you need **full information gathering**, it is recommended to scan in two passes rather than running the whole pipeline at once.
 
-**理由:** 分散タスクは**目標 1 件**を単位に配ります。ルートドメインを目標にすると、あるノードがそのルートドメインを受け取ったあと、そのノードで見つかったサブドメインも同じノードで後続モジュールを続け、負荷が偏り、遅くなり、失敗しやすくなります。
+**Reason:** distributed tasks are dispatched in units of **a single target**. With a root domain as the target, once a node is assigned that root domain, subdomains discovered on that node continue running downstream modules on the same node, which easily causes uneven load, slow speed, and errors.
 
-**推奨手順:**
+**Best practice:**
 
-1. **第 1 段階。サブドメイン収集だけ**
+1. **Phase 1 — subdomain collection only**
    - `targetSource`: `general`
-   - `target`: すべてのルートドメイン（複数行）
-   - テンプレート: `SubdomainScan` と `SubdomainSecurity` だけを有効にする（サブドメインスキャンとサブドメインテイクオーバー）
-   - `get_task` でタスク完了を待つ
+   - `target`: all root domains (one per line)
+   - Template: enable only `SubdomainScan` and `SubdomainSecurity` (subdomain scanning + subdomain takeover)
+   - Use `get_task` to wait for completion
 
-2. **第 2 段階。後続モジュール**
+2. **Phase 2 — downstream modules**
    - `targetSource`: `subdomain`
-   - `search`: `task=="<第1段階のタスク名>"`（タスク名の完全一致）
-   - 任意で `project` を付けて範囲を狭める
-   - テンプレート: ポートスキャン、資産マッピング、脆弱性スキャンなど（SubdomainScan は無くてよい）
-   - サブドメインを独立した目標として各ノードへ配り、並列の効率が上がります
+   - `search`: `task=="<phase 1 task name>"` (exact task-name match)
+   - Optionally use `project` to narrow the scope
+   - Template: port scanning, asset mapping, vulnerability scanning, etc. (may omit SubdomainScan)
+   - Subdomains are dispatched to nodes as independent targets, which parallelizes more efficiently
 
-Web 画面の「サブドメイン」資産ページでタスク名を絞り、「サブドメインからタスクを作成」しても同じ結果です。
+You can also filter by task name on the web UI's "Subdomains" asset page and use "Create task from subdomains", which has the same effect.
 
 ```mermaid
 flowchart LR
-  A[ルートドメインの一覧] --> B[段階1: general + SubdomainScan]
-  B --> C[サブドメインを保存]
-  C --> D[段階2: subdomain + task==段階1のタスク名]
-  D --> E[ポート、資産、脆弱性などのモジュール]
+  A[Root domain list] --> B[Phase 1: general + SubdomainScan]
+  B --> C[Subdomains stored]
+  C --> D[Phase 2: subdomain + task==phase 1 task name]
+  D --> E[Port/asset/vulnerability modules, etc.]
 ```
 
-### 3.4 スキャンテンプレートを作る
+### 3.4 Create a scan template
 
-1. `list_plugin_modules` でモジュール名の一覧を取ります
-2. `list_plugins`（`module` で絞れます）で、各プラグインの `hash` と既定の `parameter` を取ります
-3. `create_scan_template` で、`modules` に「モジュールからプラグイン hash の配列」を指定します
+1. `list_plugin_modules` → module name list
+2. `list_plugins` (optionally filtered by `module`) → each plugin's `hash` and default `parameter`
+3. `create_scan_template`: use `modules` to specify "module → array of plugin hashes"
 
 ---
 
-## 4. 資産照会（`list_assets` / `count_assets`）
+## 4. Asset queries (`list_assets` / `count_assets`)
 
-`count_assets` と `list_assets` は同じ `asset_type`、`search`、`filter` を使い、`{ "total": N }` を返します。Web 端の `/api/assets/common/total` に対応します。
+`count_assets` and `list_assets` use the same `asset_type`, `search`, and `filter`, and return `{ "total": N }`, corresponding to the web UI's `/api/assets/common/total`.
 
 ```json
 {
   "asset_type": "subdomain",
-  "search": "task==\"あるタスク名\"",
-  "filter": {"project": ["<プロジェクトObjectID>"]}
+  "search": "task==\"some-task-name\"",
+  "filter": {"project": ["<project ObjectID>"]}
 }
 ```
 
-**性能の勧め（`list_assets` と `count_assets` に共通）:** プロジェクト条件があるときは先に `filter.project` で範囲を狭めます。`search` では、インデックスのあるフィールドにできる限り `==` の完全一致か `^` の前方一致を使います（[4.3](#43-search-検索式)）。広い `=` のあいまい検索は応答を遅くします。プロジェクトの文脈が無いときは、プロジェクト絞り込みを強制しません。
+**Performance advice (common to `list_assets` / `count_assets`):** when a project condition exists, prefer `filter.project` to narrow the scope; for indexed fields in `search`, prefer exact `==` matches or `^` prefix matches (see [4.3](#43-search-expressions)), avoiding large `=` fuzzy queries that slow responses. Without project context, do not force a project filter.
 
-`filter.project` を使える型は [4.4](#44-filter-の厳密な絞り込み) の表です。
+For the types that support `filter.project`, see the table in [4.4](#44-filter-exact-filtering).
 
-### 4.1 資産の型 `asset_type`
+### 4.1 Asset types `asset_type`
 
-`asset`、`RootDomain`、`subdomain`、`app`、`mp`、`UrlScan`、`SensitiveResult`、`DirScanResult`、`crawler`、`vulnerability`、`PageMonitoring`、`IPAsset`、`SubdomainTakerResult`
+`asset`, `RootDomain`, `subdomain`, `app`, `mp`, `UrlScan`, `SensitiveResult`, `DirScanResult`, `crawler`, `vulnerability`, `PageMonitoring`, `IPAsset`, `SubdomainTakerResult`
 
-別名の例: `web` は asset、`vuln` は vulnerability、`ip` は IPAsset、`url` は UrlScan
+Aliases: `web`→asset, `vuln`→vulnerability, `ip`→IPAsset, `url`→UrlScan
 
-### 4.2 パラメータ
+### 4.2 Parameter reference
 
 
-| パラメータ                       | 説明                                      |
+| Parameter                       | Description                                      |
 | ------------------------ | --------------------------------------- |
-| `pageIndex` / `pageSize` | ページング。既定は 1 / 20                            |
-| `search`                 | 検索式（次の節）                              |
-| `filter`                 | 厳密な絞り込みの JSON（次の節）                          |
-| `sort`                   | UrlScan と DirScanResult だけが `length` で並べ替えできる |
-| `sid`                    | SensitiveResult だけ。機微ルールの名前                |
+| `pageIndex` / `pageSize` | Pagination, default 1 / 20                            |
+| `search`                 | Search expression (see next section)                              |
+| `filter`                 | Exact filter JSON (see next section)                          |
+| `sort`                   | Only UrlScan and DirScanResult support sorting by `length` |
+| `sid`                    | SensitiveResult only: sensitive rule name                |
 
 
-`search` と `filter` は**同時に使えます**。
+`search` and `filter` **can be used together**.
 
-### 4.3 search の検索式
+### 4.3 search expressions
 
-独自 DSL です（**SQL ではありません**）。
+A custom DSL (**not SQL**):
 
 
-| 演算子  | 意味   | インデックス | 例                          |
+| Operator  | Meaning   | Index | Example                          |
 | ---- | ---- | ---- | --------------------------- |
-| `=`  | あいまい一致（regex） | インデックスを使わない | `domain=example`            |
-| `==` | 厳密一致（完全一致） | **インデックスを使う** | `port==443`                 |
-| `!=` | 除外   | — | `port!="80"`                |
-| `&&` | かつ    | — | `domain==example.com && port==443` |
-| `||` | または    | — | `title=admin || body=login` |
+| `=`  | Fuzzy match (regex) | Not indexed | `domain=example`            |
+| `==` | Exact match (equality) | **Indexed** | `port==443`                 |
+| `!=` | Exclude   | — | `port!="80"`                |
+| `&&` | And    | — | `domain==example.com && port==443` |
+| `||` | Or    | — | `title=admin || body=login` |
 
 
-**インデックスと演算子:** `domain`、`ip`、`port`、`title` などのフィールドにはインデックスがありますが、**`==` の完全一致**、または **値が `^` で始まる前方一致**（例: `domain=^example.com`）だけがインデックスを使います。**`=` は regex のあいまい一致になり、インデックスを使えません**。データ量が多いと遅くなりやすいです。
+**Indexes and operators:** fields such as `domain`, `ip`, `port`, and `title` are indexed, but only **`==` equality** or **prefix matches where the value starts with `^`** (e.g. `domain=^example.com`) can use the index; **`=` becomes a regex fuzzy match and cannot use the index**, and slows down easily on large data sets.
 
-**すべての型に共通の search フィールド:** `tag`、`task`（タスク名）、`rootDomain`
+**Search fields common to all types:** `tag`, `task` (task name), `rootDomain`
 
-**project は search に書けません**（無効か、`&&` と組み合わせるとエラーになります）。プロジェクトの絞り込みは `filter.project` を使います。
+**project cannot be written in search** (it is invalid or errors when combined with `&&`). To filter by project, use `filter.project`.
 
-**型ごとのよく使う search フィールド:**
+**Common search fields per type:**
 
 
-| asset_type           | フィールド                                                                                  |
+| asset_type           | Fields                                                                                  |
 | -------------------- | ----------------------------------------------------------------------------------- |
 | asset                | domain, ip, port, service, app, title, statuscode, icon, banner, type, body, header |
 | RootDomain           | domain, icp, company                                                                |
@@ -253,42 +253,42 @@ flowchart LR
 | SubdomainTakerResult | domain, value, type, response                                                       |
 
 
-**search の例:**
+**search examples:**
 
-- `domain==www.example.com && port==443`（完全一致。インデックスを使う）
-- `domain=^example.com`（前方一致。インデックスを使う）
+- `domain==www.example.com && port==443` (exact match, indexed)
+- `domain=^example.com` (prefix match, indexed)
 - `ip==192.168.1.1`
-- `task=="あるタスク名"`
-- `level==high`（vulnerability）
-- `statuscode==200`（DirScanResult）
+- `task=="some-task-name"`
+- `level==high` (vulnerability)
+- `statuscode==200` (DirScanResult)
 
-あいまいに含む必要があるときだけ `=` を使います。例は `title=admin` です（インデックスを使わないので、プロジェクトなどの条件で範囲を狭めるのがよいです）。
+Use `=` only when fuzzy containment is needed, e.g. `title=admin` (not indexed; combine it with project and other conditions to narrow the scope).
 
-### 4.4 filter の厳密な絞り込み
+### 4.4 filter exact filtering
 
-JSON オブジェクトです。同じ key の複数の値は **OR**、違う key は **AND** です。
+JSON object: multiple values for the same key are **OR**, different keys are **AND**.
 
-**プロジェクト条件があるときは `project` を優先します。** ユーザーまたは文脈でプロジェクトが明確で、asset_type が `project` に対応するなら、範囲を狭めるために付けます。プロジェクト情報が無いときは強制しません。
+**Prefer `project` when a project condition exists:** if the user or context already specifies a project and the asset_type supports `project`, include it to narrow the scope; do not force it when there is no project information.
 
 
-| filter key   | 意味       | 値                                                     |
+| filter key   | Meaning       | Value description                                                     |
 | ------------ | -------- | -------------------------------------------------------- |
-| `project`    | 所属プロジェクト     | **ObjectID**。`list_projects` または `list_projects_data` で取る |
-| `task`       | 出所のタスク     | **タスク名**。`list_tasks` の `name`                         |
-| `port`       | ポート       | 例: `"443"`                                                |
-| `service`    | サービスとプロトコル    | 例: `"https"`                                              |
-| `app`        | アプリケーション指紋     | 例: `"Nginx"`                                              |
-| `icon`       | アイコン hash  |                                                          |
-| `statuscode` | HTTP ステータス | 主に asset                                               |
-| `status`     | 状態       | UrlScan と DirScan の HTTP コード。脆弱性と機微情報の処理状態                       |
-| `level`      | 脆弱性のレベル     | critical / high / medium / low / info                    |
-| `type`       | 型       | 例: サブドメインレコードの型 A、CNAME                                         |
-| `color`      | 機微ルールの色   | SensitiveResult                                          |
-| `sname`      | 機微ルール名    | SensitiveResult                                          |
-| `tags`       | タグ       |                                                          |
+| `project`    | Owning project     | **ObjectID**, obtained with `list_projects` / `list_projects_data` |
+| `task`       | Source task     | **Task name**, the `name` from `list_tasks`                         |
+| `port`       | Port       | e.g. `"443"`                                                |
+| `service`    | Service/protocol    | e.g. `"https"`                                              |
+| `app`        | Application fingerprint     | e.g. `"Nginx"`                                              |
+| `icon`       | Icon hash  |                                                          |
+| `statuscode` | HTTP status code | Mainly for asset                                               |
+| `status`     | Status       | UrlScan/DirScan HTTP code; vulnerability/sensitive-info handling status                       |
+| `level`      | Vulnerability severity     | critical / high / medium / low / info                    |
+| `type`       | Type       | e.g. subdomain record type A, CNAME                                         |
+| `color`      | Sensitive rule color   | SensitiveResult                                          |
+| `sname`      | Sensitive rule name    | SensitiveResult                                          |
+| `tags`       | Tags       |                                                          |
 
 
-**型ごとに使える filter key:**
+**Filter keys available per type:**
 
 
 | asset_type                            | filter key                                                      |
@@ -306,60 +306,60 @@ JSON オブジェクトです。同じ key の複数の値は **OR**、違う ke
 | IPAsset                               | project, port, service, app                                     |
 
 
-**filter の例:**
+**filter examples:**
 
 ```json
-{"project": ["<プロジェクトObjectID>"], "port": ["443"]}
+{"project": ["<project ObjectID>"], "port": ["443"]}
 ```
 
-**組み合わせ照会の例:**
+**Combined query example:**
 
 ```json
 {
   "asset_type": "asset",
   "search": "domain=^baidu && port==443",
-  "filter": {"project": ["<プロジェクトObjectID>"]},
+  "filter": {"project": ["<project ObjectID>"]},
   "pageIndex": 1,
   "pageSize": 10
 }
 ```
 
-**注意:**
+**Notes:**
 
-- プロジェクト条件があるときは、対応していれば `filter.project` を優先して付けます。プロジェクトの文脈が無ければ強制しません
-- `filter.project` にプロジェクトの表示名を入れないでください
-- 既知の値は `==`、前方は `^` を使います。大きい表で `=` のあいまい一致を濫用しないでください
-- UrlScan の HTTP 状態は `filter.status` です。DirScanResult は search で `statuscode==200` を使えます
-- SensitiveResult をルール名で絞るときは、`search` の `sname=ルール名`、または `filter.sname` です
+- Prefer `filter.project` when a project condition exists (where supported); no project context does not force it
+- Do not put a project display name in `filter.project`
+- Use `==` for known values and `^` for prefixes; avoid abusing `=` fuzzy matching on large tables
+- For UrlScan HTTP status use `filter.status`; for DirScanResult use `statuscode==200` in search
+- For SensitiveResult by rule name: use `sname=rule-name` in `search`, or `filter.sname`
 
-### 4.5 並び替え sort
+### 4.5 Sorting `sort`
 
-**UrlScan** と **DirScanResult** だけが対応します。
+Only **UrlScan** and **DirScanResult** support it:
 
 ```json
 {"length": "ascending"}
 ```
 
-ほかの型は `sort` を無視し、時刻の既定順です。
+Other types ignore `sort` and use the default time ordering.
 
 ---
 
-## 5. スキャンテンプレートのモジュール名
+## 5. Scan template module names
 
-`TargetHandler`、`SubdomainScan`、`SubdomainSecurity`、`PortScanPreparation`、`PortScan`、`PortFingerprint`、`AssetMapping`、`AssetHandle`、`URLScan`、`WebCrawler`、`URLSecurity`、`DirScan`、`VulnerabilityScan`、`PassiveScan`
+`TargetHandler`, `SubdomainScan`, `SubdomainSecurity`, `PortScanPreparation`, `PortScan`, `PortFingerprint`, `AssetMapping`, `AssetHandle`, `URLScan`, `WebCrawler`, `URLSecurity`, `DirScan`, `VulnerabilityScan`, `PassiveScan`
 
 ---
 
-## 6. 切り分け
+## 6. Troubleshooting
 
 
-| 現象        | 対処                                                 |
+| Symptom        | Fix                                                 |
 | --------- | -------------------------------------------------- |
-| MCP にツールが無い   | URL、API Key、ScopeSentry が動いているかを確認する                    |
-| 401 / 403 | API Key を作り直すか、差し替える                                    |
-| 資産が見つからない     | `filter.project` が ObjectID であることを確認する。search に project を書かない |
-| テンプレートまたはタスクの作成に失敗 | `template` はテンプレート ObjectID でなければならない。`node` にはオンラインのノード名を入れる            |
-| 照会がとても遅い、または止まる   | プロジェクトがあるときは `filter.project` を付ける。インデックスのあるフィールドの search は `==` か `^` の前方一致にし、`=` を減らす。`pageSize` を小さくする |
+| No MCP tools   | Check the URL, API Key, and whether ScopeSentry is running                    |
+| 401 / 403 | Recreate or replace the API Key                                    |
+| Assets not found     | Confirm `filter.project` is an ObjectID; do not put project in search |
+| Template/task creation fails | `template` must be a template ObjectID; `node` must be an online node name            |
+| Queries slow/stuck   | Add `filter.project` when a project exists; for indexed fields in search use `==` or `^` prefix and avoid `=`; reduce `pageSize` |
 
 
 ---

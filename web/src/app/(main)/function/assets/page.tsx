@@ -1,6 +1,7 @@
 "use client";
-
 import * as React from "react";
+
+import { useSearchParams } from "next/navigation";
 
 import {
   BuildingIcon,
@@ -19,6 +20,7 @@ import {
 import { toast } from "sonner";
 
 import { AssetDslSearch } from "@/components/asset-dsl-search";
+import { IntelligencePanel } from "@/components/intelligence-panel";
 import { ScopeTextEditor } from "@/components/scope-text-editor";
 import {
   AlertDialog,
@@ -58,6 +60,7 @@ import {
 } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { type UITranslate, useUITranslation } from "@/i18n/use-ui-translation";
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
 import type { Asset, Company, CompanyScopeRule } from "@/lib/types";
@@ -97,17 +100,50 @@ function statusTone(code: number) {
 
 const PAGE_SIZES = [25, 50, 100, 200];
 
-const TABS: { key: string; label: string; icon: LucideIcon }[] = [
-  { key: "company", label: "企業", icon: BuildingIcon },
-  { key: "root_domain", label: "ルートドメイン", icon: GlobeIcon },
+const TABS = (ui: UITranslate): { key: string; label: string; icon: LucideIcon }[] => [
+  { key: "company", label: ui("screen.409d0719010a46"), icon: BuildingIcon },
+  { key: "root_domain", label: ui("screen.bc208f697acff9"), icon: GlobeIcon },
   { key: "ip", label: "IP", icon: NetworkIcon },
-  { key: "subdomain", label: "サブドメイン", icon: GlobeIcon },
-  { key: "app", label: "アプリ", icon: SmartphoneIcon },
-  { key: "service", label: "サービス", icon: LayoutTemplateIcon },
-  { key: "endpoint", label: "エンドポイント", icon: LinkIcon },
+  { key: "subdomain", label: ui("screen.4b4788120c34db"), icon: GlobeIcon },
+  { key: "app", label: ui("screen.63c73c4730f447"), icon: SmartphoneIcon },
+  { key: "service", label: ui("screen.ec309ab207ef7f"), icon: LayoutTemplateIcon },
+  { key: "endpoint", label: ui("screen.c80d519245a7e8"), icon: LinkIcon },
 ];
 
-export default function AssetsPage() {
+function AssetsContent() {
+  const { ui, liveUI } = useUITranslation();
+
+  const searchParams = useSearchParams();
+  const requestedAsset = searchParams.get("asset") ?? "";
+  const [assetTarget, setAssetTarget] = React.useState<{ id: number; type: string }>();
+  const [assetTargetError, setAssetTargetError] = React.useState("");
+  React.useEffect(() => {
+    let alive = true;
+    setAssetTarget(undefined);
+    setAssetTargetError("");
+    if (!/^[1-9]\d*$/.test(requestedAsset)) return;
+    api
+      .searchAssets(`id==${requestedAsset}`, "", 1)
+      .then((r) => {
+        if (!alive) return;
+        const asset = r.assets[0];
+        if (!asset) {
+          setAssetTargetError(liveUI("screen.b125c86819e4a9", { v0: requestedAsset }));
+          return;
+        }
+        setAssetTarget({ id: asset.id, type: asset.type });
+        setTab(asset.type);
+        setPage(0);
+        setIntelligenceAsset(null);
+      })
+      .catch((e) => {
+        if (alive) setAssetTargetError((e as Error).message);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [requestedAsset, liveUI]);
+  const [intelligenceAsset, setIntelligenceAsset] = React.useState<number | null>(null);
   const [rows, setRows] = React.useState<Asset[]>([]);
   const [total, setTotal] = React.useState(0);
   const [companies, setCompanies] = React.useState<Company[]>([]);
@@ -192,11 +228,11 @@ export default function AssetsPage() {
     setDeleting(true);
     try {
       const res = await api.deleteAssets(deleteIds);
-      toast.success(`${res.deleted} 件の資産を削除しました`);
+      toast.success(ui("screen.1761c4798e77c2", { v0: res.deleted }));
       setSelected(new Set());
       refresh();
     } catch (e) {
-      toast.error("削除に失敗しました：" + String((e as Error)?.message ?? e));
+      toast.error(ui("screen.0580fcee37e020") + String((e as Error)?.message ?? e));
     } finally {
       setDeleting(false);
       setDeleteOpen(false);
@@ -210,12 +246,12 @@ export default function AssetsPage() {
       const res = await api.deleteCompany(companyDeleteTarget.id, companyDeleteAssets);
       const msg =
         companyDeleteAssets && res.assets_deleted > 0
-          ? `企業を削除し、あわせて ${res.assets_deleted} 件の資産を削除しました`
-          : "企業を削除しました";
+          ? ui("screen.7ec8de519162d6", { v0: res.assets_deleted })
+          : ui("screen.525e545e0d0e2c");
       toast.success(msg);
       refresh();
     } catch (e) {
-      toast.error("削除に失敗しました：" + String((e as Error)?.message ?? e));
+      toast.error(ui("screen.0580fcee37e020") + String((e as Error)?.message ?? e));
     } finally {
       setCompanyDeleting(false);
       setCompanyDeleteTarget(null);
@@ -230,14 +266,14 @@ export default function AssetsPage() {
   // Reset query + page + selection when switching tabs
   // biome-ignore lint/correctness/useExhaustiveDependencies: tab changes intentionally reset tab-local controls.
   React.useEffect(() => {
-    setQuery("");
+    setQuery(assetTarget?.type === tab ? `id==${assetTarget.id}` : "");
     setDslError("");
     setSelected(new Set());
     setRows([]);
     setRowsTab("");
     setTotal(0);
     setLoaded(false);
-  }, [tab]);
+  }, [tab, assetTarget]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: these controls intentionally reset server pagination.
   React.useEffect(() => setPage(0), [tab, size, query]);
@@ -314,21 +350,63 @@ export default function AssetsPage() {
 
   return (
     <div className="flex h-[calc(100vh-6rem)] min-h-0 flex-col gap-4">
+      {assetTargetError ? (
+        <p role="alert" className="text-sm text-destructive">
+          {assetTargetError}
+        </p>
+      ) : null}
+      <Dialog
+        open={intelligenceAsset !== null}
+        onOpenChange={(open) => {
+          if (!open) setIntelligenceAsset(null);
+        }}
+      >
+        <DialogContent className="sm:max-w-5xl">
+          <DialogHeader>
+            <DialogTitle>
+              {ui("screen.3fce7d9a221714")}
+              {intelligenceAsset} {ui("screen.15ec2ed14acbcf")}
+            </DialogTitle>
+            <DialogDescription>{ui("screen.7040a4dc910e39")}</DialogDescription>
+          </DialogHeader>
+          {intelligenceAsset !== null ? (
+            <IntelligencePanel
+              key={intelligenceAsset}
+              scope="assets"
+              scopeId={String(intelligenceAsset)}
+              onNavigate={() => setIntelligenceAsset(null)}
+            />
+          ) : null}
+        </DialogContent>
+      </Dialog>
       <div className="flex items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">資産</h1>
+          <h1 className="text-xl font-semibold tracking-tight">{ui("screen.5f45bb826b168f")}</h1>
         </div>
         <div className="flex items-center gap-3">
           <span className="text-sm text-muted-foreground">
-            全 <span className="tabular-nums">{totalAssets}</span> 件の資産
+            {ui("screen.76e547a8fa5463")}
+            <span className="tabular-nums">{totalAssets}</span> {ui("screen.a5670ed30b06da")}
           </span>
+          {tab !== "company" ? (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={selected.size !== 1}
+              title={ui("screen.22f9f277d1232f")}
+              onClick={() => setIntelligenceAsset(Array.from(selected)[0])}
+            >
+              {ui("screen.66f5c497a338d1")}
+            </Button>
+          ) : null}
           {selected.size > 0 && (
             <Button variant="destructive" size="sm" onClick={() => openDelete(Array.from(selected) as number[])}>
-              <Trash2Icon className="size-3.5" /> 選択したものを削除 ({selected.size})
+              <Trash2Icon className="size-3.5" /> {ui("screen.4f879b6a4b1d4e")}
+              {selected.size})
             </Button>
           )}
           <Button variant="outline" size="sm" onClick={refresh} disabled={loading}>
-            <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} /> 更新
+            <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} /> {ui("screen.aee88743413144")}
           </Button>
           <CompanyDialog onSaved={refresh} />
         </div>
@@ -337,7 +415,7 @@ export default function AssetsPage() {
       <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col gap-4">
         <div className="overflow-x-auto overflow-y-hidden">
           <TabsList variant="default">
-            {TABS.map((t) => (
+            {TABS(ui).map((t) => (
               <TabsTrigger key={t.key} value={t.key}>
                 <t.icon className="size-3.5" />
                 {t.label}
@@ -347,17 +425,17 @@ export default function AssetsPage() {
           </TabsList>
         </div>
 
-        {/* 企业 */}
+        {/* Companies */}
         <TabsContent value="company" className="mt-0 flex min-h-0 flex-1 flex-col">
           <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
             <div className="min-h-0 flex-1 overflow-auto">
               <Table>
                 <TableHeader className="sticky top-0 z-10 bg-card">
                   <TableRow>
-                    <TableHead>企業</TableHead>
-                    <TableHead className="w-24 text-right">資産数</TableHead>
-                    <TableHead>資産範囲</TableHead>
-                    <TableHead className="w-36 text-right">操作</TableHead>
+                    <TableHead>{ui("screen.409d0719010a46")}</TableHead>
+                    <TableHead className="w-24 text-right">{ui("screen.ae4728f0882849")}</TableHead>
+                    <TableHead>{ui("screen.c3f497207f2e9c")}</TableHead>
+                    <TableHead className="w-36 text-right">{ui("screen.ed31fbb483ee1b")}</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -380,7 +458,7 @@ export default function AssetsPage() {
                             ))}
                           </div>
                         ) : (
-                          <span className="text-xs text-muted-foreground">範囲未設定</span>
+                          <span className="text-xs text-muted-foreground">{ui("screen.8d66a21a659363")}</span>
                         )}
                       </TableCell>
                       <TableCell className="text-right">
@@ -395,7 +473,7 @@ export default function AssetsPage() {
                               setCompanyDeleteTarget(c);
                               setCompanyDeleteAssets(false);
                             }}
-                            aria-label={`企業 ${c.name} を削除`}
+                            aria-label={ui("screen.c36a45833ff362", { v0: c.name })}
                           >
                             <Trash2Icon className="size-3.5" />
                           </Button>
@@ -406,7 +484,7 @@ export default function AssetsPage() {
                   {companies.length === 0 && (
                     <TableRow>
                       <TableCell colSpan={4} className="py-10 text-center text-sm text-muted-foreground">
-                        企業はまだありません。右上の「企業を追加」から資産範囲を入力すると、該当する資産をシステムが自動で割り当てます。
+                        {ui("screen.1b38865e529a92")}
                       </TableCell>
                     </TableRow>
                   )}
@@ -416,11 +494,11 @@ export default function AssetsPage() {
           </Card>
         </TabsContent>
 
-        {/* 根域名 */}
+        {/* Root domains */}
         <TabsContent value="root_domain" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
-            cols={["", "ドメイン", "ICP 登録", "所属企業", ""]}
+            cols={["", ui("screen.222952431147e5"), ui("screen.b49f6a22e68943"), ui("screen.04423e6cdc8b75"), ""]}
             loaded={loaded}
             total={total}
             page={page}
@@ -439,7 +517,9 @@ export default function AssetsPage() {
                 <TableCell className="font-mono text-xs font-medium">{a.domain}</TableCell>
                 <TableCell className="text-xs">{a.icp || "—"}</TableCell>
                 <TableCell className="text-xs">
-                  {companyName(a.company_id) || <span className="text-muted-foreground">所属なし</span>}
+                  {companyName(a.company_id) || (
+                    <span className="text-muted-foreground">{ui("screen.96181a00e02657")}</span>
+                  )}
                 </TableCell>
                 <TableCell className="w-8 pl-0">
                   <Button
@@ -447,7 +527,7 @@ export default function AssetsPage() {
                     size="icon"
                     className="size-7 text-muted-foreground hover:text-destructive"
                     onClick={() => openDelete([a.id])}
-                    aria-label={`資産 ${a.domain || a.id} を削除`}
+                    aria-label={ui("screen.2bf7036e5e76dc", { v0: a.domain || a.id })}
                   >
                     <Trash2Icon className="size-3.5" />
                   </Button>
@@ -461,7 +541,7 @@ export default function AssetsPage() {
         <TabsContent value="ip" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
-            cols={["", "IP", "/24 セグメント", "紐付けドメイン", "開放ポート", ""]}
+            cols={["", "IP", ui("screen.ace9cc9aa062fe"), ui("screen.dd799f925f944f"), ui("screen.b4de56b75bf521"), ""]}
             loaded={loaded}
             total={total}
             page={page}
@@ -494,7 +574,7 @@ export default function AssetsPage() {
                     size="icon"
                     className="size-7 text-muted-foreground hover:text-destructive"
                     onClick={() => openDelete([a.id])}
-                    aria-label={`資産 ${a.ip || a.id} を削除`}
+                    aria-label={ui("screen.2bf7036e5e76dc", { v0: a.ip || a.id })}
                   >
                     <Trash2Icon className="size-3.5" />
                   </Button>
@@ -504,11 +584,18 @@ export default function AssetsPage() {
           </AssetCard>
         </TabsContent>
 
-        {/* 子域名 */}
+        {/* Subdomains */}
         <TabsContent value="subdomain" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
-            cols={["", "ドメイン", "ルートドメイン", "レコード種別", "レコード値", ""]}
+            cols={[
+              "",
+              ui("screen.222952431147e5"),
+              ui("screen.bc208f697acff9"),
+              ui("screen.d45e6a43ac7291"),
+              ui("screen.5632a6a4e5429f"),
+              "",
+            ]}
             loaded={loaded}
             total={total}
             page={page}
@@ -536,7 +623,7 @@ export default function AssetsPage() {
                     size="icon"
                     className="size-7 text-muted-foreground hover:text-destructive"
                     onClick={() => openDelete([a.id])}
-                    aria-label={`資産 ${a.domain || a.id} を削除`}
+                    aria-label={ui("screen.2bf7036e5e76dc", { v0: a.domain || a.id })}
                   >
                     <Trash2Icon className="size-3.5" />
                   </Button>
@@ -546,11 +633,18 @@ export default function AssetsPage() {
           </AssetCard>
         </TabsContent>
 
-        {/* アプリ */}
+        {/* Apps */}
         <TabsContent value="app" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
-            cols={["", "アプリ名", "Bundle ID", "カテゴリ", "ICP 登録", ""]}
+            cols={[
+              "",
+              ui("screen.c131777b2f3467"),
+              "Bundle ID",
+              ui("screen.515559957fd3ac"),
+              ui("screen.b49f6a22e68943"),
+              "",
+            ]}
             loaded={loaded}
             total={total}
             page={page}
@@ -576,7 +670,7 @@ export default function AssetsPage() {
                     size="icon"
                     className="size-7 text-muted-foreground hover:text-destructive"
                     onClick={() => openDelete([a.id])}
-                    aria-label={`資産 ${a.app_name || a.id} を削除`}
+                    aria-label={ui("screen.2bf7036e5e76dc", { v0: a.app_name || a.id })}
                   >
                     <Trash2Icon className="size-3.5" />
                   </Button>
@@ -586,20 +680,20 @@ export default function AssetsPage() {
           </AssetCard>
         </TabsContent>
 
-        {/* サービス */}
+        {/* Services */}
         <TabsContent value="service" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
             cols={[
               "",
-              "サービス",
-              "ドメイン",
+              ui("screen.ec309ab207ef7f"),
+              ui("screen.222952431147e5"),
               "IP",
-              "ポート",
-              "ステータスコード",
-              "タイトル",
-              "フィンガープリント",
-              "認証",
+              ui("screen.e71ac32b544b0e"),
+              ui("screen.06f7d73412128f"),
+              ui("screen.c3405f8c7d9d39"),
+              ui("screen.0d6a14a9ab254e"),
+              ui("screen.d2d648bd1c94b7"),
               "",
             ]}
             loaded={loaded}
@@ -666,7 +760,7 @@ export default function AssetsPage() {
                     ) : (
                       (a.auth ?? []).map((authItem, i) => {
                         const item = authItem as Record<string, string>;
-                        const label = item.type || item.username || "認証";
+                        const label = item.type || item.username || ui("screen.d2d648bd1c94b7");
                         return (
                           <span key={i} className="inline-flex items-center gap-1 text-[11px]">
                             <KeyRoundIcon className="size-3 text-muted-foreground" />
@@ -682,7 +776,7 @@ export default function AssetsPage() {
                       size="icon"
                       className="size-7 text-muted-foreground hover:text-destructive"
                       onClick={() => openDelete([a.id])}
-                      aria-label={`資産 ${a.url || a.id} を削除`}
+                      aria-label={ui("screen.2bf7036e5e76dc", { v0: a.url || a.id })}
                     >
                       <Trash2Icon className="size-3.5" />
                     </Button>
@@ -693,11 +787,11 @@ export default function AssetsPage() {
           </AssetCard>
         </TabsContent>
 
-        {/* 接口 */}
+        {/* Endpoints */}
         <TabsContent value="endpoint" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
-            cols={["", "メソッド", "完全なアドレス", "パラメータ", ""]}
+            cols={["", ui("screen.22b9f0b6621280"), ui("screen.cfd721ac9e2819"), ui("screen.9634fb0832be62"), ""]}
             loaded={loaded}
             total={total}
             page={page}
@@ -734,7 +828,7 @@ export default function AssetsPage() {
                     size="icon"
                     className="size-7 text-muted-foreground hover:text-destructive"
                     onClick={() => openDelete([a.id])}
-                    aria-label={`資産 ${a.url || a.id} を削除`}
+                    aria-label={ui("screen.2bf7036e5e76dc", { v0: a.url || a.id })}
                   >
                     <Trash2Icon className="size-3.5" />
                   </Button>
@@ -748,14 +842,14 @@ export default function AssetsPage() {
       <AlertDialog open={deleteOpen} onOpenChange={setDeleteOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>削除の確認</AlertDialogTitle>
+            <AlertDialogTitle>{ui("screen.a3ea3c17b401bd")}</AlertDialogTitle>
             <AlertDialogDescription>
-              完全に削除： <span className="font-semibold tabular-nums">{deleteIds.length}</span>{" "}
-              件の資産記録。この操作は取り消せません。
+              {ui("screen.cf89e2d397024a")}
+              <span className="font-semibold tabular-nums">{deleteIds.length}</span> {ui("screen.49a6675fda9172")}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={deleting}>キャンセル</AlertDialogCancel>
+            <AlertDialogCancel disabled={deleting}>{ui("screen.2cd0f3be8738a8")}</AlertDialogCancel>
             <AlertDialogAction
               onClick={(e) => {
                 e.preventDefault();
@@ -764,7 +858,7 @@ export default function AssetsPage() {
               disabled={deleting}
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             >
-              {deleting ? "削除中…" : "削除を確定"}
+              {deleting ? ui("screen.5e8e7af57abbcb") : ui("screen.a3ea3c17b401bd")}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -781,10 +875,13 @@ export default function AssetsPage() {
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>企業を削除 · {companyDeleteTarget?.name}</AlertDialogTitle>
+            <AlertDialogTitle>
+              {ui("screen.06a9a4ee83c2ec")}
+              {companyDeleteTarget?.name}
+            </AlertDialogTitle>
             <AlertDialogDescription asChild>
               <div className="space-y-3">
-                <p>この操作は企業とその資産範囲の設定を完全に削除します。取り消せません。</p>
+                <p>{ui("screen.3f76f4b32468a9")}</p>
                 <label
                   htmlFor="delete-assets-opt"
                   className="flex cursor-pointer items-center gap-2.5 rounded-md border p-3 hover:bg-muted/50"
@@ -795,17 +892,15 @@ export default function AssetsPage() {
                     onCheckedChange={(v) => setCompanyDeleteAssets(!!v)}
                   />
                   <span className="text-sm leading-snug">
-                    この企業に属するすべての資産も削除する
-                    <span className="block text-xs text-muted-foreground">
-                      チェックしない場合、資産は残し、所属関係だけを解除します
-                    </span>
+                    {ui("screen.b742a8330d8adc")}
+                    <span className="block text-xs text-muted-foreground">{ui("screen.0f7eabb425f308")}</span>
                   </span>
                 </label>
               </div>
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel disabled={companyDeleting}>キャンセル</AlertDialogCancel>
+            <AlertDialogCancel disabled={companyDeleting}>{ui("screen.2cd0f3be8738a8")}</AlertDialogCancel>
             <AlertDialogAction
               onClick={(e) => {
                 e.preventDefault();
@@ -814,7 +909,7 @@ export default function AssetsPage() {
               disabled={companyDeleting}
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
             >
-              {companyDeleting ? "削除中…" : "削除を確定"}
+              {companyDeleting ? ui("screen.5e8e7af57abbcb") : ui("screen.a3ea3c17b401bd")}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -848,6 +943,8 @@ function AssetCard({
   onToggleAll?: (ids: number[]) => void;
   children: React.ReactNode;
 }) {
+  const { ui } = useUITranslation();
+
   const childRows = React.Children.toArray(children);
   const pageCount = Math.max(1, Math.ceil(total / size));
   const start = total === 0 ? 0 : page * size + 1;
@@ -883,7 +980,7 @@ function AssetCard({
             ) : (
               <TableRow>
                 <TableCell colSpan={cols.length} className="py-12 text-center text-sm text-muted-foreground">
-                  {loaded ? "データはありません。" : "読み込み中…"}
+                  {loaded ? ui("screen.ef3763ae265043") : ui("screen.4927a53bcc886a")}
                 </TableCell>
               </TableRow>
             )}
@@ -900,7 +997,7 @@ function AssetCard({
               <SelectGroup>
                 {PAGE_SIZES.map((n) => (
                   <SelectItem key={n} value={String(n)}>
-                    {n} / ページ
+                    {n} {ui("screen.785e3cd53901f4")}
                   </SelectItem>
                 ))}
               </SelectGroup>
@@ -964,8 +1061,8 @@ function CompanyAvatar({ name, logo }: { name: string; logo?: string }) {
   );
 }
 
-// バックエンドが返す warnings は既存データの問題を指す（今回送った行の誤りではない）。保存自体はすでに
-// 成功している。表示時間を長くする。ユーザーが具体的な資産を処理する必要があり、タイトルを見ただけでは足りない。
+// The warnings returned by the backend describe pre-existing data problems (not errors in the submitted lines); the save itself
+// succeeded. Use a longer duration, because the user needs to deal with specific assets and a glance at the title is not enough.
 function showScopeWarnings(warnings?: string[]) {
   for (const warning of warnings ?? []) {
     toast.warning(warning, { duration: 15000 });
@@ -984,8 +1081,10 @@ function savedScopeText(company: Company): string {
     .join("\n");
 }
 
-// 企業の追加は、タスクと LLM の編集と同じ右側ドロワーを使う。
+// New-company uses the same right-side drawer as task and LLM editing.
 function CompanyDialog({ onSaved }: { onSaved: () => void }) {
+  const { ui } = useUITranslation();
+
   const [open, setOpen] = React.useState(false);
   const [name, setName] = React.useState("");
   const [scopeText, setScopeText] = React.useState("");
@@ -1000,11 +1099,11 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
 
   const submit = async () => {
     if (!name.trim()) {
-      toast.error("企業名を入力してください");
+      toast.error(ui("screen.04c47542433fac"));
       return;
     }
     if (parsedScope.errors.length > 0) {
-      toast.error("無効な資産範囲を修正してください");
+      toast.error(ui("screen.031baaffb78d07"));
       return;
     }
     setBusy(true);
@@ -1012,14 +1111,14 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
       const res = await api.createCompany(name.trim(), parsedScope.rules);
       const added = res.scope_added ?? 0;
       const invalid = res.scope_invalid ?? 0;
-      if (invalid > 0) toast.warning(`企業を作成し、範囲 ${added} 件を追加しました。${invalid} 行は無効です`);
-      else toast.success(`企業を作成し、範囲 ${added} 件を追加しました`);
+      if (invalid > 0) toast.warning(ui("screen.2802702c973642", { v0: added, v1: invalid }));
+      else toast.success(ui("screen.f18ce3be548c06", { v0: added }));
       setOpen(false);
       onSaved();
     } catch (e) {
       const msg = String((e as Error)?.message ?? e);
-      if (/:\s*409$/.test(msg)) toast.error("同じ企業がすでに存在します。別の名前にしてください");
-      else toast.error(`保存に失敗しました：${msg}`);
+      if (/:\s*409$/.test(msg)) toast.error(ui("screen.55d0e12adaef50"));
+      else toast.error(ui("screen.20e1b0f2590bc7", { v0: msg }));
     } finally {
       setBusy(false);
     }
@@ -1029,23 +1128,21 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
     <Sheet open={open} onOpenChange={setOpen}>
       <SheetTrigger asChild>
         <Button size="sm">
-          <BuildingIcon data-icon="inline-start" /> 企業を追加
+          <BuildingIcon data-icon="inline-start" /> {ui("screen.926e2875424e77")}
         </Button>
       </SheetTrigger>
       <SheetContent className="w-full! max-w-none! gap-0 p-0 sm:w-[520px]! sm:max-w-[520px]!">
         <SheetHeader className="border-b p-6">
-          <SheetTitle>企業を追加</SheetTitle>
-          <SheetDescription>
-            企業とその資産範囲を設定します。キーワードは Agent へのヒントとしてだけ使い、資産を自動で所属させません。
-          </SheetDescription>
+          <SheetTitle>{ui("screen.926e2875424e77")}</SheetTitle>
+          <SheetDescription>{ui("screen.087da716915bc9")}</SheetDescription>
         </SheetHeader>
         <div className="flex-1 overflow-y-auto p-6">
           <FieldGroup>
             <Field>
-              <FieldLabel htmlFor="cn-name">企業名</FieldLabel>
+              <FieldLabel htmlFor="cn-name">{ui("screen.69211530fe250a")}</FieldLabel>
               <Input
                 id="cn-name"
-                placeholder="例 Acme Corp（名前は一意）"
+                placeholder={ui("screen.edc6705d84153c")}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
               />
@@ -1055,10 +1152,10 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
         </div>
         <SheetFooter className="flex-row justify-end gap-2 border-t p-4">
           <Button variant="outline" onClick={() => setOpen(false)} disabled={busy}>
-            キャンセル
+            {ui("screen.2cd0f3be8738a8")}
           </Button>
           <Button onClick={submit} disabled={busy || !name.trim() || parsedScope.errors.length > 0}>
-            {busy ? "保存中…" : "保存"}
+            {busy ? ui("screen.ff509c9ba052a2") : ui("screen.a3030bf8f16dc6")}
           </Button>
         </SheetFooter>
       </SheetContent>
@@ -1066,8 +1163,10 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
   );
 }
 
-// 資産範囲を編集（上書き）するダイアログ
+// Edit (replace) asset scope dialog
 function EditScopeDialog({ company, onSaved }: { company: Company; onSaved: () => void }) {
+  const { ui } = useUITranslation();
+
   const [open, setOpen] = React.useState(false);
   const [scopeText, setScopeText] = React.useState("");
   const [reason, setReason] = React.useState("");
@@ -1086,20 +1185,20 @@ function EditScopeDialog({ company, onSaved }: { company: Company; onSaved: () =
 
   const submit = async () => {
     if (parsedScope.errors.length > 0) {
-      toast.error("無効な資産範囲を修正してください");
+      toast.error(ui("screen.031baaffb78d07"));
       return;
     }
     setBusy(true);
     try {
       const res = await api.updateCompanyScope(company.id, parsedScope.rules, reason);
       const errCount = res.invalid ?? 0;
-      if (errCount > 0) toast.warning(`保存しました。${errCount} 行は無効です`);
-      else toast.success(`範囲を更新しました。計 ${res.added} 件`);
+      if (errCount > 0) toast.warning(ui("screen.da721b3eee9ce1", { v0: errCount }));
+      else toast.success(ui("screen.123e089ef2fa0a", { v0: res.added }));
       showScopeWarnings(res.warnings);
       setOpen(false);
       onSaved();
     } catch (e) {
-      toast.error(`保存に失敗しました：${String((e as Error)?.message ?? e)}`);
+      toast.error(ui("screen.20e1b0f2590bc7", { v0: String((e as Error)?.message ?? e) }));
     } finally {
       setBusy(false);
     }
@@ -1109,16 +1208,16 @@ function EditScopeDialog({ company, onSaved }: { company: Company; onSaved: () =
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
         <Button variant="outline" size="sm" className="h-7">
-          編集
+          {ui("screen.051836569928a9")}
         </Button>
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>資産範囲を編集 · {company.name}</DialogTitle>
-          <DialogDescription>
-            編集すると既存の範囲をすべて置き換えます。ICP は資産と完全一致で照合し、企業キーワードは Agent
-            へのヒントとしてだけ使います。
-          </DialogDescription>
+          <DialogTitle>
+            {ui("screen.db6fafa66f2df7")}
+            {company.name}
+          </DialogTitle>
+          <DialogDescription>{ui("screen.514634cb134223")}</DialogDescription>
         </DialogHeader>
         <FieldGroup className="py-2">
           <ScopeTextEditor
@@ -1128,10 +1227,10 @@ function EditScopeDialog({ company, onSaved }: { company: Company; onSaved: () =
             parsed={parsedScope}
           />
           <Field>
-            <FieldLabel htmlFor="es-reason">所属の根拠（任意）</FieldLabel>
+            <FieldLabel htmlFor="es-reason">{ui("screen.6f74197f3bdddf")}</FieldLabel>
             <Input
               id="es-reason"
-              placeholder="例 証明書 / whois / ASN による裏付け"
+              placeholder={ui("screen.f3f53abf207e35")}
               value={reason}
               onChange={(e) => setReason(e.target.value)}
             />
@@ -1139,10 +1238,10 @@ function EditScopeDialog({ company, onSaved }: { company: Company; onSaved: () =
         </FieldGroup>
         <DialogFooter>
           <Button variant="outline" onClick={() => setOpen(false)} disabled={busy}>
-            キャンセル
+            {ui("screen.2cd0f3be8738a8")}
           </Button>
           <Button onClick={submit} disabled={busy || parsedScope.errors.length > 0}>
-            {busy ? "保存中…" : "上書き保存"}
+            {busy ? ui("screen.ff509c9ba052a2") : ui("screen.f72279f15f551c")}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -1150,8 +1249,10 @@ function EditScopeDialog({ company, onSaved }: { company: Company; onSaved: () =
   );
 }
 
-// 資産範囲を追加するダイアログ
+// Append asset scope dialog
 function AppendScopeDialog({ company, onSaved }: { company: Company; onSaved: () => void }) {
+  const { ui } = useUITranslation();
+
   const [open, setOpen] = React.useState(false);
   const [scopeText, setScopeText] = React.useState("");
   const [reason, setReason] = React.useState("");
@@ -1166,24 +1267,24 @@ function AppendScopeDialog({ company, onSaved }: { company: Company; onSaved: ()
 
   const submit = async () => {
     if (parsedScope.rules.length === 0) {
-      toast.error("追加する範囲を入力してください");
+      toast.error(ui("screen.e71265f94553c7"));
       return;
     }
     if (parsedScope.errors.length > 0) {
-      toast.error("無効な資産範囲を修正してください");
+      toast.error(ui("screen.031baaffb78d07"));
       return;
     }
     setBusy(true);
     try {
       const res = await api.addCompanyScope(company.id, parsedScope.rules, reason);
       const errCount = res.invalid ?? 0;
-      if (errCount > 0) toast.warning(`保存しました。${errCount} 行は無効です`);
-      else toast.success(`範囲 ${res.added} 件を追加しました`);
+      if (errCount > 0) toast.warning(ui("screen.da721b3eee9ce1", { v0: errCount }));
+      else toast.success(ui("screen.5a718e3167fc5a", { v0: res.added }));
       showScopeWarnings(res.warnings);
       setOpen(false);
       onSaved();
     } catch (e) {
-      toast.error(`保存に失敗しました：${String((e as Error)?.message ?? e)}`);
+      toast.error(ui("screen.20e1b0f2590bc7", { v0: String((e as Error)?.message ?? e) }));
     } finally {
       setBusy(false);
     }
@@ -1193,16 +1294,16 @@ function AppendScopeDialog({ company, onSaved }: { company: Company; onSaved: ()
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
         <Button variant="outline" size="sm" className="h-7">
-          追加
+          {ui("screen.d91017c932b5fc")}
         </Button>
       </DialogTrigger>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>資産範囲を追加 · {company.name}</DialogTitle>
-          <DialogDescription>
-            新しい範囲は既存の範囲に追加されます。ICP は資産と完全一致で照合し、企業キーワードは Agent
-            へのヒントとしてだけ使います。
-          </DialogDescription>
+          <DialogTitle>
+            {ui("screen.3653428c258c3e")}
+            {company.name}
+          </DialogTitle>
+          <DialogDescription>{ui("screen.98412bfb06851c")}</DialogDescription>
         </DialogHeader>
         <FieldGroup className="py-2">
           <ScopeTextEditor
@@ -1212,10 +1313,10 @@ function AppendScopeDialog({ company, onSaved }: { company: Company; onSaved: ()
             parsed={parsedScope}
           />
           <Field>
-            <FieldLabel htmlFor="as-reason">所属の根拠（任意）</FieldLabel>
+            <FieldLabel htmlFor="as-reason">{ui("screen.6f74197f3bdddf")}</FieldLabel>
             <Input
               id="as-reason"
-              placeholder="例 証明書 / whois / ASN による裏付け"
+              placeholder={ui("screen.f3f53abf207e35")}
               value={reason}
               onChange={(e) => setReason(e.target.value)}
             />
@@ -1223,13 +1324,21 @@ function AppendScopeDialog({ company, onSaved }: { company: Company; onSaved: ()
         </FieldGroup>
         <DialogFooter>
           <Button variant="outline" onClick={() => setOpen(false)} disabled={busy}>
-            キャンセル
+            {ui("screen.2cd0f3be8738a8")}
           </Button>
           <Button onClick={submit} disabled={busy || parsedScope.rules.length === 0 || parsedScope.errors.length > 0}>
-            {busy ? "保存中…" : "追加"}
+            {busy ? ui("screen.ff509c9ba052a2") : ui("screen.d91017c932b5fc")}
           </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+export default function AssetsPage() {
+  return (
+    <React.Suspense fallback={null}>
+      <AssetsContent />
+    </React.Suspense>
   );
 }

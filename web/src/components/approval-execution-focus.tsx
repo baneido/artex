@@ -1,7 +1,10 @@
 "use client";
 
 import * as React from "react";
+
 import { Button } from "@/components/ui/button";
+import { localizedError } from "@/i18n/errors";
+import { useLiveTranslation } from "@/i18n/use-live-translation";
 import { api } from "@/lib/api";
 import type { Activity, InterceptExecution } from "@/lib/types";
 
@@ -34,12 +37,12 @@ export function useApprovalFocus({ taskId, conversationId }: { taskId?: string; 
             ? source.conversation_id !== conversationId
             : source.task_id !== taskId || source.conversation_id != null
         ) {
-          throw new Error("承認の発生元が現在のセッションと一致しません");
+          throw new Error("chatUI.focusWrongOrigin");
         }
         setState({ id, source, loading: false });
       })
       .catch((e) => {
-        if (!cancelled) setState({ id, error: (e as Error).message || "元の実行を特定できません", loading: false });
+        if (!cancelled) setState({ id, error: (e as Error).message || "chatUI.focusUnavailable", loading: false });
       });
     return () => {
       cancelled = true;
@@ -78,13 +81,13 @@ export function useApprovalHistory(
         const page = await loadPage(before);
         if (cancelled) return;
         if (!page.items.length || (before > 0 && page.items[0].seq >= before)) {
-          throw new Error("セッション内に該当するツール呼び出しが見つかりません。記録が削除された可能性があります");
+          throw new Error("chatUI.focusMissingDeleted");
         }
         mergePage(page);
         current = page.items;
         before = current[0].seq;
         if (!page.hasMore && !current.some((a) => a.seq === source.seq)) {
-          throw new Error("セッション内に該当するツール呼び出しが見つかりません");
+          throw new Error("chatUI.focusMissing");
         }
       }
       if (!cancelled) setResult({ source });
@@ -108,6 +111,7 @@ export function ApprovalExecutionFocus({
   focus: ReturnType<typeof useApprovalFocus>;
   history: ReturnType<typeof useApprovalHistory>;
 }) {
+  const { t: translate } = useLiveTranslation();
   const { state } = focus;
   if (!state) return null;
   const error = state.error || history.error;
@@ -118,19 +122,19 @@ export function ApprovalExecutionFocus({
     >
       <span className={error ? "text-destructive" : "text-muted-foreground"}>
         {error
-          ? `特定できません：${error}`
+          ? translate("chatUI.focusError", { error: localizedError(error, translate) })
           : history.ready
-            ? `承認 #${state.id} に対応するツール呼び出しを展開しました`
-            : `承認 #${state.id} のあるチャット位置を読み込み中…`}
+            ? translate("chatUI.focusReady", { id: state.id })
+            : translate("chatUI.focusLoading", { id: state.id })}
       </span>
       <div className="flex gap-2">
         {error ? (
           <Button size="sm" variant="outline" onClick={focus.retry}>
-            特定を再試行
+            {translate("chatUI.focusRetry")}
           </Button>
         ) : null}
         <Button size="sm" variant="ghost" onClick={focus.close}>
-          特定をキャンセル
+          {translate("chatUI.focusCancel")}
         </Button>
       </div>
     </div>

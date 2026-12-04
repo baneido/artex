@@ -66,9 +66,10 @@ type Recorder struct {
 	pg    *db.DB
 	model string // model name (from config, not in CompletionRequest)
 	prof  string // LLM profile name (from llm_profiles)
-	// thinkingType / reasoningEffort は設定レベルの思考パラメータ（思考のオンオフと強度）だ。
-	// norma の buildBody() が provider 設定から本来の HTTP body へ注入し、
-	// CompletionRequest には載らない。そのため Recorder が別に持ち、直列化のときに記録へ書く。
+	// thinkingType / reasoningEffort are profile-level thinking parameters (thinking
+	// toggle / thinking effort). norma's buildBody() injects them from the provider
+	// config into the real HTTP body and they never appear on CompletionRequest, so
+	// the Recorder carries its own copy here and writes it into the recording when serializing.
 	thinkingType    string
 	reasoningEffort string
 	enabled         func() bool // reports whether recording is currently on; nil = always record
@@ -358,10 +359,11 @@ func (r *Recorder) serializeRequest(req llm.CompletionRequest) string {
 		"messages":   req.Messages,
 		"max_tokens": req.MaxTokens,
 	}
-	// この呼び出しで実際に送った思考パラメータを記録する。type は有効値を使う。
-	// リクエストごとの req.Thinking は設定レベルの thinkingType より優先する
-	// （norma の buildBody と同じ判定。compaction の要約は disabled を強制する）。
-	// effort にリクエストごとの上書きはなく、設定値をそのまま取る。両方が空なら thinking フィールドは書かない。
+	// Record the thinking parameters actually sent for this call. type uses the
+	// "effective value": the per-request override req.Thinking takes precedence over
+	// the profile-level thinkingType (same decision as norma's buildBody, e.g. a
+	// compaction summary forces disabled); effort has no per-request override, so the
+	// configured value is used as-is. If both are empty, no thinking field is written.
 	effType := r.thinkingType
 	if req.Thinking != "" {
 		effType = req.Thinking

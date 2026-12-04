@@ -1,5 +1,4 @@
 "use client";
-
 import * as React from "react";
 
 import Link from "next/link";
@@ -13,15 +12,21 @@ import {
   InfoIcon,
   SearchIcon,
   ShieldAlertIcon,
+  SparklesIcon,
+  Trash2Icon,
   TriangleAlertIcon,
 } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
+import { FindingCaseList, FindingCaseReviewPanel } from "@/components/finding-case-list";
+import { FindingDateFilter, type FindingDateRange } from "@/components/finding-date-filter";
 import { FindingRetestDialog } from "@/components/finding-retest-dialog";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -38,13 +43,15 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { useUITranslation } from "@/i18n/use-ui-translation";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
-import { statusMeta } from "@/lib/status";
+import { SEVERITY_FILTER_OPTIONS, statusMeta } from "@/lib/status";
 import type {
   ActiveFindingRetest,
   Finding,
   FindingAssetNode,
+  FindingCaseListRow,
   FindingGroup,
   FindingStats,
   FindingStatus,
@@ -67,14 +74,14 @@ import {
 
 const FINDING_LIST_PREFERENCE_KEY = "artex_finding_list_preferences";
 
-// 一覧ビュー。flat はタスクをまたいだフラットな大表（既定）。grouped はタスク別に折りたたむ。
-// asset は左側の資産ツリーと、右側のそのサブツリーの検出事項。
-type FindingView = "flat" | "grouped" | "asset";
+// List views: flat = one flat table across tasks (default); grouped = collapsed groups by task;
+// asset = asset tree on the left + findings under that subtree on the right.
+type FindingView = "cases" | "flat" | "grouped" | "asset";
 
-const FINDING_VIEWS: FindingView[] = ["flat", "grouped", "asset"];
+const FINDING_VIEWS: FindingView[] = ["cases", "flat", "grouped", "asset"];
 
-// 資産ツリーの一回限りのスナップショット。他の2ビューと違い、資産ビューはポーリングしない。ビューに入る、フィルタを変える、
-// またはこのページで検出事項を変えたあとだけ再取得する。
+// One-shot snapshot of the asset tree. Unlike the other two views, the asset view does not poll: it re-queries only
+// on entering the view, changing filters, or after a finding is modified on this page.
 interface AssetTreeState {
   nodes: FindingAssetNode[];
   findingTotal: number;
@@ -93,8 +100,9 @@ const EMPTY_ASSET_TREE: AssetTreeState = {
   loading: false,
 };
 
-// グループビューでは、展開済みの各タスクグループがページング状態を持ち、互いに独立する。
+// In the grouped view, each expanded task group carries its own independent pagination state.
 interface GroupFindingsState {
+  caseRows: FindingCaseListRow[];
   items: Finding[];
   total: number;
   page: number;
@@ -103,15 +111,16 @@ interface GroupFindingsState {
   loading: boolean;
 }
 
-// フラットビューのページ番号は state に単独で置く（スナップショットには入れない）。フィルタが変わると一緒にリセットし、再読み込みを起こす。
+// Flat view page number lives in its own state (rather than inside the snapshot), so a filter change resets it and triggers a reload.
 interface FlatFindingsState {
+  caseRows: FindingCaseListRow[];
   items: Finding[];
   total: number;
   loaded: boolean;
   loading: boolean;
 }
 
-const EMPTY_FLAT_STATE: FlatFindingsState = { items: [], total: 0, loaded: false, loading: false };
+const EMPTY_FLAT_STATE: FlatFindingsState = { caseRows: [], items: [], total: 0, loaded: false, loading: false };
 
 function findingGroupKey(group: FindingGroup) {
   return group.task_id === null ? UNASSIGNED_TASK : String(group.task_id);
@@ -129,7 +138,10 @@ const EMPTY_STATS: FindingStats = {
 };
 
 export default function FindingsPage() {
-  const [view, setView] = React.useState<FindingView>("flat");
+  const { ui, liveUI } = useUITranslation();
+
+  const { t } = useTranslation();
+  const [view, setView] = React.useState<FindingView>("cases");
   const [severity, setSeverity] = React.useState<"all" | Severity>("all");
   const [status, setStatus] = React.useState<"all" | FindingStatus>("all");
   const [vulnclass, setVulnclass] = React.useState<string>("all");
@@ -137,6 +149,7 @@ export default function FindingsPage() {
   const [sort, setSort] = React.useState<"severity" | "time">("severity");
   const [search, setSearch] = React.useState("");
   const [query, setQuery] = React.useState("");
+  const [dateRange, setDateRange] = React.useState<FindingDateRange>({});
   const [expanded, setExpanded] = React.useState<string | null>(null);
   const [flat, setFlat] = React.useState<FlatFindingsState>(EMPTY_FLAT_STATE);
   const [flatPage, setFlatPage] = React.useState(1);
@@ -162,11 +175,20 @@ export default function FindingsPage() {
   const retestRefreshVersion = React.useRef(0);
   const [deepenDescription, setDeepenDescription] = React.useState("");
   const [deepening, setDeepening] = React.useState(false);
-  const filterFingerprint = JSON.stringify([severity, status, vulnclass, task, sort, query]);
+  const filterFingerprint = JSON.stringify([
+    severity,
+    status,
+    vulnclass,
+    task,
+    sort,
+    query,
+    dateRange.from,
+    dateRange.to,
+  ]);
   const activeFilterFingerprint = React.useRef(filterFingerprint);
   activeFilterFingerprint.current = filterFingerprint;
 
-  // 1つの軽いリクエストで全行と全ビューをカバーし、行ごとの完全な再テスト履歴の取得を避ける。前の周回が終わってからポーリングする。
+  // One lightweight request covers every row/view, avoiding per-row fetches of full retest history; poll again after the previous round finishes.
   React.useEffect(() => {
     let disposed = false;
     let failed = false;
@@ -179,7 +201,7 @@ export default function FindingsPage() {
         setActiveRetests(Object.fromEntries(rows.map((item) => [item.finding_id, item])));
         failed = false;
       } catch (error) {
-        if (!disposed && !failed) toast.error(`再テスト状態の読み込みに失敗しました：${(error as Error).message}`);
+        if (!disposed && !failed) toast.error(liveUI("screen.34d011b1c81f43", { v0: (error as Error).message }));
         failed = true;
       } finally {
         if (!disposed) timer = setTimeout(() => void refreshRetests(), 3000);
@@ -190,7 +212,7 @@ export default function FindingsPage() {
       disposed = true;
       clearTimeout(timer);
     };
-  }, []);
+  }, [liveUI]);
 
   React.useEffect(() => {
     const raw = getLocalStorageValue(FINDING_LIST_PREFERENCE_KEY);
@@ -234,25 +256,42 @@ export default function FindingsPage() {
     return () => window.clearTimeout(timer);
   }, [search]);
 
-  // setFindings は2つのビューキャッシュにある同じ検出事項を同時に書き換える。ビューを切り替えても古い状態は見えない。
+  // setFindings updates the same finding in both view caches, so switching views never shows stale state.
   const setFindings = React.useCallback((update: (current: Finding[]) => Finding[]) => {
-    setFlat((current) => ({ ...current, items: update(current.items) }));
+    function applyUpdate<T extends { items: Finding[]; caseRows: FindingCaseListRow[] }>(current: T): T {
+      const items = update(current.items);
+      const byId = new Map(items.map((f) => [findingRowKey(f), f]));
+      const caseRows = current.caseRows.flatMap((row) => {
+        if (row.case) return [row];
+        const finding = row.finding ? byId.get(findingRowKey(row.finding)) : undefined;
+        return finding ? [{ ...row, finding }] : [];
+      });
+      return { ...current, items, caseRows };
+    }
+    setFlat(applyUpdate);
     setGroupFindings((current) => {
       const next: Record<string, GroupFindingsState> = {};
       for (const [key, state] of Object.entries(current)) {
-        next[key] = { ...state, items: update(state.items) };
+        next[key] = applyUpdate(state);
       }
       return next;
     });
   }, []);
 
-  // 選択してエクスポート。finding_id（独立テーブルの id）で選択を覚え、ページをまたいで残す。
+  // Selection for export: track selected items by finding_id (the standalone table id), retained across pages.
   const [selectedIds, setSelectedIds] = React.useState<Set<string>>(() => new Set());
-  // エクスポートダイアログの状態。範囲（現在のフィルタ、すべて、選択中）と形式（md 単一ファイル、md 分割 zip、csv、json）。
+  // Export dialog state: scope (current filters / all / selected) × format (md single file / md split files zip / csv / json).
   const [exportOpen, setExportOpen] = React.useState(false);
   const [exportScope, setExportScope] = React.useState<"filtered" | "all" | "selected">("filtered");
   const [exportFormat, setExportFormat] = React.useState<"md-single" | "md-zip" | "csv" | "json">("md-single");
+  const [includeOriginals, setIncludeOriginals] = React.useState(false);
+  const [reviewing, setReviewing] = React.useState(false);
   const [exporting, setExporting] = React.useState(false);
+  const [cleanupOpen, setCleanupOpen] = React.useState(false);
+  const [cleanupScope, setCleanupScope] = React.useState<"filtered" | "all" | "selected">("all");
+  const [cleaning, setCleaning] = React.useState(false);
+  const [caseRefreshKey, setCaseRefreshKey] = React.useState(0);
+  const [reviewRefreshKey, setReviewRefreshKey] = React.useState(0);
 
   const toggleSelected = React.useCallback((id: string, checked: boolean) => {
     setSelectedIds((prev) => {
@@ -274,10 +313,27 @@ export default function FindingsPage() {
     });
   }, []);
 
-  // エクスポートダイアログを開くとき、選択があれば既定の範囲を「選択中」にし、無ければ「現在のフィルタ」にする。
+  // When opening the export dialog, default the scope to "selected" if anything is checked, otherwise "current filters".
   function openExport() {
     setExportScope(selectedIds.size > 0 ? "selected" : "filtered");
     setExportOpen(true);
+  }
+
+  const hasActiveFilters =
+    severity !== "all" ||
+    status !== "all" ||
+    vulnclass !== "all" ||
+    task !== "all" ||
+    query !== "" ||
+    Boolean(dateRange.from) ||
+    Boolean(dateRange.to) ||
+    (view === "asset" && assetScope !== null);
+
+  function openCleanup() {
+    if (selectedIds.size > 0) setCleanupScope("selected");
+    else if (hasActiveFilters && stats.total > 0) setCleanupScope("filtered");
+    else setCleanupScope("all");
+    setCleanupOpen(true);
   }
 
   async function doExport() {
@@ -286,13 +342,23 @@ export default function FindingsPage() {
       await api.exportFindings({
         format: exportFormat,
         scope: exportScope,
-        filters: { severity, status, vulnclass, task, query, sort },
+        filters: {
+          severity,
+          status,
+          vulnclass,
+          task,
+          query,
+          sort,
+          ...dateRange,
+          assetScope: view === "asset" ? (assetScope ?? undefined) : undefined,
+        },
         ids: [...selectedIds],
+        includeOriginals,
       });
       setExportOpen(false);
-      toast.success("エクスポートファイルのダウンロードを開始しました");
+      toast.success(ui("screen.f8ac8adc09dfbb"));
     } catch (e) {
-      toast.error(`エクスポートに失敗しました：${(e as Error).message}`);
+      toast.error(ui("screen.d264572f9d3110", { v0: (e as Error).message }));
     } finally {
       setExporting(false);
     }
@@ -311,45 +377,67 @@ export default function FindingsPage() {
   groupFindingsRef.current = groupFindings;
   visibleGroupKeysRef.current = new Set(groups.map(findingGroupKey));
 
-  // 資産ビュー右側の一覧は、フラット一覧に選択中サブツリーのフィルタを足したもの。2つのビューは一覧状態を共有する。
+  // The asset view's right-hand list = flat list + selected subtree filter, so both views share one list state.
   const activeAssetScope = view === "asset" ? assetScope : null;
 
-  // loadFlat はフラットビューの現在ページを取る。task のフィルタはバックエンドに渡し、グループビューと同じ絞り込み条件を使う。
+  // loadFlat fetches the current page of the flat view; the task filter is handled by the backend, sharing the same filter set as the grouped view.
   const loadFlat = React.useCallback(async () => {
     const requestFilter = filterFingerprint;
     if (activeFilterFingerprint.current !== requestFilter) return;
     const request = ++flatRequest.current;
     setFlat((current) => ({ ...current, loading: true }));
     try {
-      const result = await api.findingsPage({
-        page: flatPage,
-        pageSize: flatPageSize,
-        severity,
-        status,
-        vulnclass,
-        task,
-        query,
-        sort,
-        assetScope: activeAssetScope ?? undefined,
-      });
+      const result = await api.findingCases(
+        {
+          page: flatPage,
+          pageSize: flatPageSize,
+          severity,
+          status,
+          vulnclass,
+          task,
+          query,
+          sort,
+          assetScope: activeAssetScope ?? undefined,
+          ...dateRange,
+        },
+        true,
+      );
       if (request !== flatRequest.current || activeFilterFingerprint.current !== requestFilter) return;
-      setFlat({ items: result.items, total: result.total, loaded: true, loading: false });
+      setFlat({
+        caseRows: result.items,
+        items: result.items.flatMap((row) => (row.finding ? [row.finding] : [])),
+        total: result.total,
+        loaded: true,
+        loading: false,
+      });
     } catch {
       if (request !== flatRequest.current || activeFilterFingerprint.current !== requestFilter) return;
       // Polling keeps the last successful snapshot visible.
       setFlat((current) => ({ ...current, loading: false }));
     }
-  }, [activeAssetScope, filterFingerprint, flatPage, flatPageSize, severity, status, vulnclass, task, query, sort]);
+  }, [
+    activeAssetScope,
+    dateRange,
+    filterFingerprint,
+    flatPage,
+    flatPageSize,
+    severity,
+    status,
+    vulnclass,
+    task,
+    query,
+    sort,
+  ]);
 
-  // loadAssetTree は資産ツリー全体を取る。ツリーは選択ノードでは変わらない（変わると、選ぶたびに1本の鎖に潰れる）。
-  // そのためここでは assetScope を付けない。
+  // loadAssetTree fetches the entire asset tree. The tree does not change with the selected node (otherwise selecting one would collapse it into a single chain),
+  // so assetScope is not passed here.
   const loadAssetTree = React.useCallback(async () => {
     const requestFilter = filterFingerprint;
     if (activeFilterFingerprint.current !== requestFilter) return;
     const request = ++assetTreeRequest.current;
     setAssetTree((current) => ({ ...current, loading: true }));
     try {
-      const result = await api.findingAssetTree({ severity, status, vulnclass, task, query, sort });
+      const result = await api.findingAssetTree({ severity, status, vulnclass, task, query, sort, ...dateRange });
       if (request !== assetTreeRequest.current || activeFilterFingerprint.current !== requestFilter) return;
       setAssetTree({
         nodes: result.nodes ?? [],
@@ -362,9 +450,9 @@ export default function FindingsPage() {
     } catch (e) {
       if (request !== assetTreeRequest.current || activeFilterFingerprint.current !== requestFilter) return;
       setAssetTree((current) => ({ ...current, loading: false }));
-      toast.error(`資産ツリーの読み込みに失敗しました：${(e as Error).message}`);
+      toast.error(liveUI("screen.4dfcf1b3cb8efc", { v0: (e as Error).message }));
     }
-  }, [filterFingerprint, severity, status, vulnclass, task, query, sort]);
+  }, [dateRange, filterFingerprint, severity, status, vulnclass, task, query, sort, liveUI]);
 
   const refreshGroups = React.useCallback(async () => {
     const requestFilter = filterFingerprint;
@@ -380,6 +468,7 @@ export default function FindingsPage() {
         task,
         query,
         sort,
+        ...dateRange,
       });
       if (request !== groupsRequest.current || activeFilterFingerprint.current !== requestFilter) return;
       setGroups(result.items);
@@ -388,7 +477,7 @@ export default function FindingsPage() {
     } catch {
       // Polling keeps the last successful snapshot visible.
     }
-  }, [filterFingerprint, page, pageSize, severity, status, vulnclass, task, query, sort]);
+  }, [dateRange, filterFingerprint, page, pageSize, severity, status, vulnclass, task, query, sort]);
 
   const loadGroup = React.useCallback(
     async (key: string, groupPage: number, groupPageSize: number) => {
@@ -399,6 +488,7 @@ export default function FindingsPage() {
       setGroupFindings((current) => ({
         ...current,
         [key]: {
+          caseRows: current[key]?.caseRows ?? [],
           items: current[key]?.items ?? [],
           total: current[key]?.total ?? 0,
           page: groupPage,
@@ -408,21 +498,26 @@ export default function FindingsPage() {
         },
       }));
       try {
-        const result = await api.findingsPage({
-          page: groupPage,
-          pageSize: groupPageSize,
-          severity,
-          status,
-          vulnclass,
-          task: key,
-          query,
-          sort,
-        });
+        const result = await api.findingCases(
+          {
+            page: groupPage,
+            pageSize: groupPageSize,
+            severity,
+            status,
+            vulnclass,
+            task: key,
+            query,
+            sort,
+            ...dateRange,
+          },
+          true,
+        );
         if (groupRequests.current[key] !== request || activeFilterFingerprint.current !== requestFilter) return;
         setGroupFindings((current) => ({
           ...current,
           [key]: {
-            items: result.items,
+            caseRows: result.items,
+            items: result.items.flatMap((row) => (row.finding ? [row.finding] : [])),
             total: result.total,
             page: result.page,
             pageSize: result.page_size,
@@ -436,6 +531,7 @@ export default function FindingsPage() {
           ...current,
           [key]: {
             ...(current[key] ?? {
+              caseRows: [],
               items: [],
               total: 0,
               page: groupPage,
@@ -447,7 +543,7 @@ export default function FindingsPage() {
         }));
       }
     },
-    [filterFingerprint, severity, status, vulnclass, query, sort],
+    [dateRange, filterFingerprint, severity, status, vulnclass, query, sort],
   );
 
   React.useEffect(() => {
@@ -473,17 +569,17 @@ export default function FindingsPage() {
     [expandedGroups, groupFindings, loadGroup],
   );
 
-  // 行内の変更後に現在のビューを更新する。フラットビューは現在ページを取り直し、グループビューはグループ見出しとその検出事項のグループを更新する。
+  // Refresh the current view after an inline change: the flat view reloads its current page; the grouped view refreshes the group headers plus the group containing the finding.
   const refreshAfterMutation = React.useCallback(
     (finding: Finding, removed = false) => {
       if (view === "asset") {
-        // 資産ビューはポーリングしない。変更後はツリーの件数も計算し直す。
+        // The asset view does not poll, so also recompute the tree counts after a change.
         void loadFlat();
         void loadAssetTree();
         return;
       }
       if (view === "flat") {
-        // 最後のページを空にする削除では、範囲外を直す effect がページ番号を戻し、一緒に再読み込みする。
+        // When the last page is emptied, the out-of-range correction effect rolls the page back and reloads with it.
         void loadFlat();
         return;
       }
@@ -508,31 +604,31 @@ export default function FindingsPage() {
     setGroupFindings({});
     setFlatPage(1);
     setFlat(EMPTY_FLAT_STATE);
-    // フィルタが変わるとツリーも変わる。以前選んだノードがツリーに無いことがあるので、「すべての資産」へ戻す。
+    // The tree changes along with the filters; the previously selected node may no longer be in it, so fall back to "All assets".
     setAssetScope(null);
     setAssetTree(EMPTY_ASSET_TREE);
   }, [filterFingerprint]);
 
-  // 資産ノードを変えるのは結果集合を変えることと同じなので、1ページ目に戻る。
+  // Switching asset nodes means a different result set; return to the first page.
   React.useEffect(() => {
     void assetScope;
     setFlatPage(1);
   }, [assetScope]);
 
-  // 資産ツリーは、ビューに入ったときとフィルタが変わったときだけ1回取る（このページで検出事項を変えたあとは
-  // refreshAfterMutation が自ら取り直す）。ポーリングはしない。
+  // The asset tree is queried once on entering the view / changing filters (and re-fetched
+  // after this page modifies a finding via refreshAfterMutation); no polling.
   React.useEffect(() => {
     if (!preferencesHydrated || view !== "asset") return;
-    void activeRetestFingerprint; // 再テストが終わると、状態フィルタの下の資産件数が変わることがある。
+    void activeRetestFingerprint; // A finished retest may change asset counts under the status filter.
     void loadAssetTree();
   }, [activeRetestFingerprint, loadAssetTree, preferencesHydrated, view]);
 
-  // 現在のビューだけポーリングする。フラットビューは現在ページを更新し、グループビューはグループ見出しと展開済みの各グループを更新する（ページングは互いに独立）。
-  // 資産ビューは1回だけ取る（下の return を参照）。左のツリーはナビゲーション構造で、5秒ごとに計算し直す必要はない。
-  // 設定のハイドレーション後に最初のリクエストを出す。出さないと、既定のビューとフィルタで先に1回空振りする。
+  // Poll only the current view: the flat view refreshes its current page; the grouped view refreshes the group headers and each expanded group (their pagination is independent).
+  // The asset view is queried only once (see the return below); its left tree is a navigation structure and does not need recomputing every 5 seconds.
+  // Send the first request only after preferences hydrate, otherwise a wasted fetch runs with the default view/filters.
   React.useEffect(() => {
     if (!preferencesHydrated) return;
-    void activeRetestFingerprint; // タイマーでポーリングしない資産ビューも含め、再テストのあと対応状態を更新する。
+    void activeRetestFingerprint; // Including the non-polling asset view, refresh disposition status after a retest finishes.
     const refresh = () => {
       if (view === "flat" || view === "asset") {
         if (!flatStateRef.current.loading) void loadFlat();
@@ -562,30 +658,38 @@ export default function FindingsPage() {
     if (flatPage > lastPage) setFlatPage(lastPage);
   }, [flat.loaded, flat.total, flatPage, flatPageSize]);
 
-  // Whole-table aggregates (stat cards + vuln-class options) — independent of the
-  // current page, so they stay exact.
+  const statsQuery = React.useMemo(
+    () => ({ severity, status, vulnclass, task, query, ...dateRange, assetScope: activeAssetScope ?? undefined }),
+    [severity, status, vulnclass, task, query, dateRange, activeAssetScope],
+  );
+  const statsFingerprint = JSON.stringify(statsQuery);
+  const activeStatsFingerprint = React.useRef(statsFingerprint);
+  activeStatsFingerprint.current = statsFingerprint;
+  const statsRequest = React.useRef(0);
+  const refreshStats = React.useCallback(async () => {
+    if (activeStatsFingerprint.current !== statsFingerprint) return;
+    const request = ++statsRequest.current;
+    try {
+      const result = await api.findingStats(statsQuery);
+      if (request !== statsRequest.current || activeStatsFingerprint.current !== statsFingerprint) return;
+      setStats(result);
+      setStatsLoaded(true);
+    } catch {
+      // Retain the previous snapshot during transient refresh failures.
+    }
+  }, [statsQuery, statsFingerprint]);
+
+  // Counts use the current filters and asset subtree, independently of pagination.
   React.useEffect(() => {
-    let alive = true;
-    const load = () => {
-      api
-        .findingStats()
-        .then((s) => {
-          if (alive) {
-            setStats(s);
-            setStatsLoaded(true);
-          }
-        })
-        .catch(() => {
-          // Keep the previous aggregate snapshot until the next poll.
-        });
-    };
-    load();
-    const t = setInterval(load, 5000);
+    if (!preferencesHydrated) return;
+    void activeRetestFingerprint;
+    void refreshStats();
+    const t = setInterval(() => void refreshStats(), 5000);
     return () => {
-      alive = false;
+      statsRequest.current++;
       clearInterval(t);
     };
-  }, []);
+  }, [preferencesHydrated, refreshStats, activeRetestFingerprint]);
 
   React.useEffect(() => {
     if (!statsLoaded) return;
@@ -607,14 +711,9 @@ export default function FindingsPage() {
       setFindings((cur) => cur.map((x) => (isSameFinding(x, f) ? { ...x, status: next } : x)));
       try {
         await api.setFindingStatus(f.finding_id, next);
-        toast.success(`「${statusMeta("finding", next).label}」に設定しました`);
+        toast.success(liveUI("screen.caef7e7d3c7ddb", { v0: statusMeta("finding", next, t).label }));
         // refresh stat cards (pending count) and drop the row if it no longer matches the status filter
-        api
-          .findingStats()
-          .then(setStats)
-          .catch(() => {
-            // The row update remains valid even if the aggregate refresh fails.
-          });
+        void refreshStats();
         if (status !== "all" && next !== status) {
           setFindings((cur) => cur.filter((x) => !isSameFinding(x, f)));
           setTotal((t) => Math.max(0, t - 1));
@@ -623,22 +722,22 @@ export default function FindingsPage() {
         refreshAfterMutation(f);
       } catch (e) {
         setFindings((cur) => cur.map((x) => (isSameFinding(x, f) ? { ...x, status: prev } : x)));
-        toast.error(`更新に失敗しました：${(e as Error).message}`);
+        toast.error(liveUI("screen.4cdda2a76dca47", { v0: (e as Error).message }));
       }
     },
-    [refreshAfterMutation, setFindings, status],
+    [refreshAfterMutation, refreshStats, setFindings, status, t, liveUI],
   );
 
-  // 行内で開く詳細レポートのキャッシュは、グローバルに安定した行キーで持つ。report は長い Markdown で、一覧クエリはそれを含めない。
-  // そのため開いたときだけ finding_id で1回取る。done かつ本文が空なら、その脆弱性にはまだレポートが無い。
+  // The inline-expanded detailed report cache is keyed by the globally stable row key. report is a large Markdown blob not included in list queries,
+  // so it is fetched once by finding_id only when expanded; done with empty text = no report for this finding yet.
   const [reports, setReports] = React.useState<Record<string, FindingReport>>({});
 
-  // 行内の編集バッファ。今開いている行の名称、種別、深刻度。開くときにその行のデータで初期化し、閉じたら空にする。
-  // 開くのは1行なので、バッファは1つで足りる。
+  // Inline edit buffer: name / class / severity of the currently expanded row, initialized from that row when expanded and cleared when collapsed.
+  // Only one row is expanded, so a single buffer suffices.
   const [edit, setEdit] = React.useState<FindingEdit | null>(null);
   const [saving, setSaving] = React.useState(false);
 
-  // toggle は1行の開閉。新しく開くときは編集バッファを初期化し、まだ取っていなければ finding_id でレポートキャッシュを1回取る。
+  // toggle expands/collapses a row; on expanding, initialize the edit buffer and (if not yet fetched) pull the report cache once by finding_id.
   const toggleRow = React.useCallback(
     (f: Finding) => {
       const key = findingRowKey(f);
@@ -648,7 +747,7 @@ export default function FindingsPage() {
         setEdit(null);
         return;
       }
-      setEdit({ name: f.name ?? "", vulnclass: f.vulnclass, severity: f.severity });
+      setEdit({ name: f.name ?? "", vulnclass: f.vulnclass, severity: f.severity, remark: f.remark ?? "" });
       if (!f.finding_id || reports[key]) return;
       const fid = f.finding_id;
       setReports((r) => ({ ...r, [key]: { status: "loading", text: "" } }));
@@ -660,7 +759,7 @@ export default function FindingsPage() {
     [expanded, reports],
   );
 
-  // saveEdit は今開いている行の名称、種別、深刻度を保存し、ローカル一覧へ書き戻して統計を更新する（種別のドロップダウンと深刻度の件数が変わることがある）。
+  // saveEdit saves the name/class/severity of the currently expanded row, writes it back to the local list, and refreshes stats (the class dropdown/severity counts may change).
   const saveEdit = React.useCallback(
     async (f: Finding) => {
       if (!f.finding_id || !edit) return;
@@ -670,32 +769,34 @@ export default function FindingsPage() {
           name: edit.name.trim(),
           vulnclass: edit.vulnclass.trim(),
           severity: edit.severity,
+          remark: edit.remark.trim(),
         });
         setFindings((cur) =>
           cur.map((x) =>
             isSameFinding(x, f)
-              ? { ...x, name: updated.name, vulnclass: updated.vulnclass, severity: updated.severity }
+              ? {
+                  ...x,
+                  name: updated.name,
+                  vulnclass: updated.vulnclass,
+                  severity: updated.severity,
+                  remark: updated.remark,
+                }
               : x,
           ),
         );
-        toast.success("保存しました");
-        api
-          .findingStats()
-          .then(setStats)
-          .catch(() => {
-            // The edit remains valid even if the aggregate refresh fails.
-          });
+        toast.success(liveUI("screen.1bd91a7d0c53c9"));
+        void refreshStats();
         refreshAfterMutation(f);
       } catch (e) {
-        toast.error(`保存に失敗しました：${(e as Error).message}`);
+        toast.error(liveUI("screen.20e1b0f2590bc7", { v0: (e as Error).message }));
       } finally {
         setSaving(false);
       }
     },
-    [edit, refreshAfterMutation, setFindings],
+    [edit, refreshAfterMutation, refreshStats, setFindings, liveUI],
   );
 
-  // deleteFinding は脆弱性を1件削除する（再確認が要る）。成功したら一覧から外し、行を閉じ、統計を更新する。
+  // deleteFinding deletes a finding (requires confirmation): on success removes it from the list, collapses the row, and refreshes stats.
   const deleteFinding = React.useCallback(
     async (f: Finding) => {
       if (!f.finding_id) return;
@@ -711,21 +812,113 @@ export default function FindingsPage() {
         setFlat((cur) => ({ ...cur, total: Math.max(0, cur.total - 1) }));
         const rowKey = findingRowKey(f);
         setExpanded((cur) => (cur === rowKey ? null : cur));
-        toast.success("脆弱性を削除しました");
-        api
-          .findingStats()
-          .then(setStats)
-          .catch(() => {
-            // The deletion remains valid even if the aggregate refresh fails.
-          });
+        toast.success(liveUI("screen.0fe9181fee53be"));
+        void refreshStats();
         refreshAfterMutation(f, true);
       } catch (e) {
-        toast.error(`削除に失敗しました：${(e as Error).message}`);
+        toast.error(liveUI("screen.77dcc9d08e857c", { v0: (e as Error).message }));
       }
     },
-    [refreshAfterMutation, setFindings],
+    [refreshAfterMutation, refreshStats, setFindings, liveUI],
   );
 
+  async function doCleanup() {
+    if (cleaning) return;
+    setCleaning(true);
+    try {
+      const res = await api.cleanupFindings({
+        scope: cleanupScope,
+        filters: {
+          severity,
+          status,
+          vulnclass,
+          task,
+          query,
+          sort,
+          ...dateRange,
+          assetScope: view === "asset" ? (assetScope ?? undefined) : undefined,
+        },
+        ids: [...selectedIds],
+      });
+      setCleanupOpen(false);
+      setSelectedIds(new Set());
+      setExpanded(null);
+      setEdit(null);
+      setReports({});
+      setPage(1);
+      setFlatPage(1);
+      setExpandedGroups(new Set());
+      setGroupFindings({});
+      if (view === "asset" && cleanupScope === "all") {
+        setAssetScope(null);
+      }
+      setCaseRefreshKey((v) => v + 1);
+      void refreshStats();
+      if (view === "asset") {
+        void loadFlat();
+        void loadAssetTree();
+      } else if (view === "flat") {
+        void loadFlat();
+      } else if (view === "grouped") {
+        void refreshGroups();
+      }
+      if (res.deleted > 0) {
+        toast.success(t("findingsCleanup.success", { count: res.deleted }));
+      } else {
+        toast.info(t("findingsCleanup.empty"));
+      }
+    } catch (e) {
+      toast.error(t("findingsCleanup.failed", { message: (e as Error).message }));
+    } finally {
+      setCleaning(false);
+    }
+  }
+
+  const refreshAfterAutoMerge = React.useCallback(() => {
+    void refreshStats();
+    if (view === "cases") {
+      setCaseRefreshKey((v) => v + 1);
+    } else if (view === "asset") {
+      void loadFlat();
+      void loadAssetTree();
+    } else if (view === "flat") {
+      void loadFlat();
+    } else if (view === "grouped") {
+      void refreshGroups();
+    }
+  }, [loadAssetTree, loadFlat, refreshGroups, refreshStats, view]);
+
+  async function doAutoMerge() {
+    if (reviewing) return;
+    setReviewing(true);
+    try {
+      const res = await api.autoMergeFindings({
+        severity,
+        status,
+        vulnclass,
+        task,
+        query,
+        ...dateRange,
+        assetScope: view === "asset" ? (assetScope ?? undefined) : undefined,
+      });
+      setReviewRefreshKey((v) => v + 1);
+      if (res.runs.length > 0) {
+        if (res.skipped_busy && res.skipped_busy > 0) {
+          toast.success(
+            t("findingsAutoMerge.startedWithSkipped", { count: res.runs.length, skipped: res.skipped_busy }),
+          );
+        } else {
+          toast.success(t("findingsAutoMerge.started", { count: res.runs.length }));
+        }
+      } else {
+        toast.info(t("findingsAutoMerge.empty"));
+      }
+    } catch (e) {
+      toast.error(t("findingsAutoMerge.failed", { message: (e as Error).message }));
+    } finally {
+      setReviewing(false);
+    }
+  }
   const openDeepen = React.useCallback((f: Finding) => {
     setDeepenFinding(f);
     setDeepenDescription("");
@@ -738,31 +931,32 @@ export default function FindingsPage() {
       const result = await api.deepenFinding(deepenFinding.finding_id, deepenDescription.trim());
       toast.success(
         result.queued
-          ? `深掘りインテント #${result.intent_id} をタスクキューに追加しました`
-          : `高優先度の Worker インテント #${result.intent_id} を作成しました`,
+          ? ui("screen.44edee80661c59", { v0: result.intent_id })
+          : ui("screen.d16e422fd48cba", { v0: result.intent_id }),
       );
       refreshAfterMutation(deepenFinding);
       setDeepenFinding(null);
       setDeepenDescription("");
     } catch (error) {
-      toast.error(`送信に失敗しました：${(error as Error).message}`);
+      toast.error(ui("screen.fd68c8cd2c3e99", { v0: (error as Error).message }));
     } finally {
       setDeepening(false);
     }
   }
 
   const statCards = [
-    { label: "検出事項の総数", value: stats.total, icon: BugIcon },
-    { label: "未対応", value: stats.pending, tone: "text-amber-500", icon: ClockIcon },
-    { label: "重大", value: stats.critical, tone: "text-rose-600", icon: ShieldAlertIcon },
-    { label: "高", value: stats.high, tone: "text-red-500", icon: TriangleAlertIcon },
-    { label: "中", value: stats.medium, tone: "text-amber-500", icon: TriangleAlertIcon },
-    { label: "低", value: stats.low, tone: "text-slate-500", icon: InfoIcon },
+    { label: ui("screen.a8819d5b21f49d"), value: stats.distinct?.total ?? stats.total, icon: BugIcon },
+    { label: ui("screen.bfec0e30c3ac5a"), value: stats.total, tone: "text-amber-500", icon: ClockIcon },
+    { label: ui("screen.73eb0e14e307cd"), value: stats.critical, tone: "text-rose-600", icon: ShieldAlertIcon },
+    { label: ui("screen.4aa71c5705662f"), value: stats.high, tone: "text-red-500", icon: TriangleAlertIcon },
+    { label: ui("screen.36a7c77b623b5a"), value: stats.medium, tone: "text-amber-500", icon: TriangleAlertIcon },
+    { label: ui("screen.27a7f42a0afb52"), value: stats.low, tone: "text-slate-500", icon: InfoIcon },
   ];
 
-  // エクスポートダイアログの「現在のフィルタ」の件数。2つのビューのフィルタは同じで、集計の出どころだけが違う。
-  // フラットと資産ビューは flat の一覧状態を共有し、グループビューの件数はグループ API の finding_total から取る。
-  const filteredTotal = view === "grouped" ? total : flat.total;
+  // Count of "current filters" in the export dialog: both views use the same filters, only the source of the count differs.
+  // Flat and asset views share the flat list state; the grouped view's count comes from the groups endpoint's finding_total.
+  const [caseTotal, setCaseTotal] = React.useState(0);
+  const filteredTotal = view === "cases" ? caseTotal : view === "grouped" ? total : flat.total;
   const assetPath = React.useMemo(
     () => (view === "asset" ? assetPathOf(assetTree.nodes, assetScope) : []),
     [assetScope, assetTree.nodes, view],
@@ -786,7 +980,7 @@ export default function FindingsPage() {
     onDelete: deleteFinding,
   };
 
-  // フラットビューと資産ビュー右側は同じ表と同じページングで、フィルタ条件だけが違う。
+  // The flat view and the asset view's right side use the same table + pagination, just with different filters.
   const flatListCard = (
     <Card className="gap-0 py-0">
       <CardContent className="px-0">
@@ -796,7 +990,13 @@ export default function FindingsPage() {
           </div>
         ) : (
           <>
-            <FindingsTable items={flat.items} selectAllLabel="このページをすべて選択" {...rowProps} />
+            <FindingsTable
+              items={flat.items}
+              caseRows={flat.caseRows}
+              presentation={view === "asset" ? "asset" : "records"}
+              selectAllLabel={ui("screen.bc039dd5faffdd")}
+              {...rowProps}
+            />
             <TablePagination
               page={flatPage}
               pageSize={flatPageSize}
@@ -818,14 +1018,15 @@ export default function FindingsPage() {
     <div className="flex flex-1 flex-col gap-4 md:gap-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-semibold tracking-tight">検出事項</h1>
-          <p className="text-muted-foreground text-sm">タスク横断の脆弱性まとめ</p>
+          <h1 className="text-xl font-semibold tracking-tight">{ui("screen.10493d06b90f6b")}</h1>
+          <p className="text-muted-foreground text-sm">{ui("screen.ca66d0605ee54c")}</p>
         </div>
         <Tabs value={view} onValueChange={(v) => setView(v as FindingView)}>
           <TabsList>
-            <TabsTrigger value="flat">すべての検出事項</TabsTrigger>
-            <TabsTrigger value="grouped">タスクごと</TabsTrigger>
-            <TabsTrigger value="asset">資産ごと</TabsTrigger>
+            <TabsTrigger value="cases">{ui("screen.f8524eae6e2203")}</TabsTrigger>
+            <TabsTrigger value="flat">{ui("screen.69c04c96fe6017")}</TabsTrigger>
+            <TabsTrigger value="grouped">{ui("screen.db5e08278bfd13")}</TabsTrigger>
+            <TabsTrigger value="asset">{ui("screen.ee7a3d75fc91e4")}</TabsTrigger>
           </TabsList>
         </Tabs>
       </div>
@@ -847,14 +1048,14 @@ export default function FindingsPage() {
           })}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <InputGroup className="w-full sm:w-72">
+        <div className="scrollbar-none flex min-w-0 flex-nowrap items-center gap-2 overflow-x-auto pb-1">
+          <InputGroup className="w-72 shrink-0">
             <InputGroupInput
               type="search"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
-              placeholder="脆弱性の内容を検索"
-              aria-label="脆弱性の内容を検索"
+              placeholder={ui("screen.3e04372feb7849")}
+              aria-label={ui("screen.3e04372feb7849")}
             />
             <InputGroupAddon>
               <SearchIcon aria-hidden="true" />
@@ -869,41 +1070,39 @@ export default function FindingsPage() {
             size="sm"
             spacing={0}
           >
-            {(
-              [
-                ["all", "すべて"],
-                ["critical", "重大"],
-                ["high", "高"],
-                ["medium", "中"],
-                ["low", "低"],
-              ] as const
-            ).map(([val, label]) => (
-              <ToggleGroupItem key={val} value={val} aria-label={`${label}のレベルで絞り込み`}>
-                {label}
+            {SEVERITY_FILTER_OPTIONS.map(([val]) => (
+              <ToggleGroupItem
+                key={val}
+                value={val}
+                aria-label={ui("screen.53d32aa661fad3", {
+                  v0: val === "all" ? t("common.all") : t(`status.severity.${val}`),
+                })}
+              >
+                {val === "all" ? t("common.all") : t(`status.severity.${val}`)}
               </ToggleGroupItem>
             ))}
           </ToggleGroup>
 
           <Select value={status} onValueChange={(v) => setStatus(v as "all" | FindingStatus)}>
-            <SelectTrigger size="sm" className="w-32">
-              <SelectValue placeholder="状態" />
+            <SelectTrigger size="sm" className="w-32 shrink-0">
+              <SelectValue placeholder={ui("screen.6320b4a8722a85")} />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">すべての状態</SelectItem>
+              <SelectItem value="all">{ui("screen.0a379c1e7398fb")}</SelectItem>
               {FINDING_STATUSES.map((st) => (
                 <SelectItem key={st} value={st}>
-                  {statusMeta("finding", st).label}
+                  {statusMeta("finding", st, t).label}
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
 
           <Select value={vulnclass} onValueChange={setVulnclass}>
-            <SelectTrigger size="sm" className="w-40">
-              <SelectValue placeholder="脆弱性の種別" />
+            <SelectTrigger size="sm" className="w-40 shrink-0">
+              <SelectValue placeholder={ui("screen.5600494fad709b")} />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">すべての種別</SelectItem>
+              <SelectItem value="all">{ui("screen.267c4a7a86dd18")}</SelectItem>
               {stats.vulnclasses.map((vc) => (
                 <SelectItem key={vc} value={vc}>
                   {vc}
@@ -913,15 +1112,15 @@ export default function FindingsPage() {
           </Select>
 
           <Select value={task} onValueChange={setTask}>
-            <SelectTrigger size="sm" className="w-48">
-              <SelectValue placeholder="タスク" />
+            <SelectTrigger size="sm" className="w-48 shrink-0">
+              <SelectValue placeholder={ui("screen.5253040db8643c")} />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">すべてのタスク</SelectItem>
-              <SelectItem value={UNASSIGNED_TASK}>関連付けなし / タスク削除済み</SelectItem>
+              <SelectItem value="all">{ui("screen.6ff947356394e3")}</SelectItem>
+              <SelectItem value={UNASSIGNED_TASK}>{ui("screen.dde6973aeb2ebd")}</SelectItem>
               {(stats.tasks ?? []).map((t) => {
                 const id = String(t.id);
-                const label = t.name || t.description || `タスク #${id}（削除済み）`;
+                const label = t.name || t.description || ui("screen.7745921f06386f", { v0: id });
                 return (
                   <SelectItem key={id} value={id}>
                     <span className="flex w-full items-center gap-2">
@@ -939,25 +1138,54 @@ export default function FindingsPage() {
             </SelectContent>
           </Select>
 
+          <FindingDateFilter value={dateRange} onChange={setDateRange} />
+
           <Select value={sort} onValueChange={(v) => setSort(v as "severity" | "time")}>
-            <SelectTrigger size="sm" className="w-36">
+            <SelectTrigger size="sm" className="w-36 shrink-0">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="severity">重大度順</SelectItem>
-              <SelectItem value="time">時刻順</SelectItem>
+              <SelectItem value="severity">{ui("screen.51b3f7e930e994")}</SelectItem>
+              <SelectItem value="time">{ui("screen.5f622df4ed5693")}</SelectItem>
             </SelectContent>
           </Select>
 
-          <div className="ml-auto flex items-center gap-3">
+          <div className="ml-auto flex shrink-0 items-center gap-3">
             {selectedIds.size > 0 && (
-              <span className="text-xs text-muted-foreground tabular-nums">{selectedIds.size} 件選択中</span>
+              <span className="text-xs text-muted-foreground tabular-nums">
+                {ui("screen.7ecf1cde648680")}
+                {selectedIds.size} {ui("screen.f004f1d84cf962")}
+              </span>
             )}
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={reviewing || (statsLoaded && stats.total < 2)}
+              onClick={doAutoMerge}
+            >
+              {reviewing ? <Spinner /> : <SparklesIcon />}
+              {reviewing ? t("findingsAutoMerge.running") : t("findingsAutoMerge.button")}
+            </Button>
             <Button size="sm" variant="outline" onClick={openExport}>
-              <DownloadIcon /> エクスポート
+              <DownloadIcon /> {ui("screen.76420433f22d1c")}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+              disabled={cleaning || (statsLoaded && !hasActiveFilters && stats.total === 0 && selectedIds.size === 0)}
+              onClick={openCleanup}
+            >
+              <Trash2Icon /> {t("findingsCleanup.button")}
             </Button>
           </div>
         </div>
+
+        <FindingCaseReviewPanel
+          taskId={task === "all" || task === UNASSIGNED_TASK ? undefined : task}
+          refreshKey={reviewRefreshKey}
+          onChange={refreshAfterAutoMerge}
+        />
 
         {view === "flat" && flatListCard}
 
@@ -990,7 +1218,7 @@ export default function FindingsPage() {
                   className={cn("hover:text-foreground", assetScope === null && "font-medium text-foreground")}
                   onClick={() => setAssetScope(null)}
                 >
-                  すべての資産
+                  {ui("screen.036f4b70eb7f43")}
                 </button>
                 {assetPath.map((node) => (
                   <React.Fragment key={node.key}>
@@ -1008,19 +1236,33 @@ export default function FindingsPage() {
                     </button>
                   </React.Fragment>
                 ))}
-                <span className="ml-auto shrink-0 text-xs tabular-nums">全 {flat.total} 件</span>
+                <span className="ml-auto shrink-0 text-xs tabular-nums">
+                  {ui("screen.76e547a8fa5463")}
+                  {flat.total} {ui("screen.f004f1d84cf962")}
+                </span>
               </div>
               {flatListCard}
             </div>
           </div>
         )}
 
+        {view === "cases" && (
+          <FindingCaseList
+            onTotal={setCaseTotal}
+            query={{ severity, status, vulnclass, task, query, sort, ...dateRange }}
+            selectedIds={selectedIds}
+            onSelect={toggleSelected}
+            showReviewPanel={false}
+            refreshKey={caseRefreshKey}
+          />
+        )}
         {view === "grouped" && (
           <div className="flex flex-col gap-3">
             {groups.map((group) => {
               const key = findingGroupKey(group);
               const groupOpen = expandedGroups.has(key);
               const state = groupFindings[key] ?? {
+                caseRows: [],
                 items: [],
                 total: group.count,
                 page: 1,
@@ -1047,18 +1289,25 @@ export default function FindingsPage() {
                         <div className="flex min-w-0 flex-col gap-1">
                           <CardTitle className="truncate text-sm">
                             {group.task_id === null
-                              ? "関連付けなし / タスク削除済み"
+                              ? ui("screen.dde6973aeb2ebd")
                               : group.task_name
-                                ? `${group.task_name}（タスク #${group.task_id}）`
-                                : `タスク #${group.task_id}`}
+                                ? ui("screen.e618ab1e086a8c", { v0: group.task_name, v1: group.task_id })
+                                : ui("screen.f4fc8dc74e621b", { v0: group.task_id })}
                           </CardTitle>
                           <CardDescription className="truncate" title={group.task_description}>
-                            {group.task_description || "発生元タスクを利用できません"}
+                            {group.task_description || ui("screen.bec39379e8824b")}
                           </CardDescription>
                         </div>
                       </button>
                       <div className="flex flex-wrap items-center gap-2">
-                        {group.task_status && <StatusBadge domain="task" value={group.task_status} dot />}
+                        {group.task_status && (
+                          <StatusBadge
+                            domain="task"
+                            value={group.task_status}
+                            stopReason={group.task_stop_reason}
+                            dot
+                          />
+                        )}
                         {SEVERITIES.map((level) => {
                           const count = group[level];
                           if (count === 0) return null;
@@ -1070,13 +1319,13 @@ export default function FindingsPage() {
                           );
                         })}
                         <span className="text-xs tabular-nums text-muted-foreground">
-                          {fmtTime(group.last_found_at)}
+                          {fmtTime(group.last_found_at, ui)}
                         </span>
                         {group.task_id !== null && (
                           <Button size="icon-sm" variant="ghost" asChild>
                             <Link
                               href={`/function/tasks/detail?id=${group.task_id}`}
-                              aria-label={`タスク #${group.task_id} を表示`}
+                              aria-label={ui("screen.d0f996cde6afde", { v0: group.task_id })}
                             >
                               <ArrowUpRightIcon />
                             </Link>
@@ -1095,7 +1344,9 @@ export default function FindingsPage() {
                         <>
                           <FindingsTable
                             items={state.items}
-                            selectAllLabel="このグループの現在のページをすべて選択"
+                            caseRows={state.caseRows}
+                            presentation="task"
+                            selectAllLabel={ui("screen.60b5f5dfff4d45")}
                             {...rowProps}
                           />
                           <TablePagination
@@ -1115,7 +1366,7 @@ export default function FindingsPage() {
             {groups.length === 0 && (
               <Card>
                 <CardContent className="py-12 text-center text-sm text-muted-foreground">
-                  一致する検出事項がありません。
+                  {ui("screen.839ae9d1758f4a")}
                 </CardContent>
               </Card>
             )}
@@ -1165,26 +1416,26 @@ export default function FindingsPage() {
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>脆弱性を深掘りして悪用</DialogTitle>
+            <DialogTitle>{ui("screen.9703e9887e5940")}</DialogTitle>
             <DialogDescription className="break-words">
-              元のタスク #{deepenFinding?.task_id} に優先度 10 の Worker
-              インテントを作成し、現在の脆弱性をもとに二次検証を行います：
+              {ui("screen.ae2c474ad88c48")}
+              {deepenFinding?.task_id} {ui("screen.a813537b558a6b")}
               {deepenFinding?.name || deepenFinding?.vulnclass || deepenFinding?.summary}
             </DialogDescription>
           </DialogHeader>
           <FieldGroup>
             <Field>
-              <FieldLabel htmlFor="finding-deepen-description">悪用の説明</FieldLabel>
+              <FieldLabel htmlFor="finding-deepen-description">{ui("screen.7c7038468d578f")}</FieldLabel>
               <Textarea
                 id="finding-deepen-description"
                 value={deepenDescription}
                 onChange={(event) => setDeepenDescription(event.target.value)}
                 maxLength={4000}
-                placeholder="検証したい悪用経路、境界条件、目標、期待する証拠を記述します"
+                placeholder={ui("screen.c5557823c91052")}
                 disabled={deepening}
               />
               <FieldDescription className="flex justify-between gap-3">
-                <span>新しいインテントはこの脆弱性の資産アンカーを継承します。</span>
+                <span>{ui("screen.283dfd33125455")}</span>
                 <span className="shrink-0 tabular-nums">{deepenDescription.length} / 4000</span>
               </FieldDescription>
             </Field>
@@ -1198,11 +1449,11 @@ export default function FindingsPage() {
               }}
               disabled={deepening}
             >
-              キャンセル
+              {ui("screen.2cd0f3be8738a8")}
             </Button>
             <Button onClick={submitDeepen} disabled={deepening || !deepenDescription.trim()}>
               {deepening && <Spinner data-icon="inline-start" />}
-              深掘りインテントを作成
+              {ui("screen.41337e581d41d9")}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1211,49 +1462,56 @@ export default function FindingsPage() {
       <Dialog open={exportOpen} onOpenChange={setExportOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>検出事項をエクスポート</DialogTitle>
-            <DialogDescription>
-              エクスポートの範囲と形式を選択します。生成後、ブラウザーが自動でダウンロードします。
-            </DialogDescription>
+            <DialogTitle>{ui("screen.c97beaad217117")}</DialogTitle>
+            <DialogDescription>{ui("screen.64588aa4a1da47")}</DialogDescription>
           </DialogHeader>
 
           <div className="flex flex-col gap-5 py-1">
             <div className="flex flex-col gap-2">
-              <span className="text-xs text-muted-foreground">エクスポート範囲</span>
+              <span className="text-xs text-muted-foreground">{ui("screen.16ab91a55018dd")}</span>
               <RadioGroup value={exportScope} onValueChange={(v) => setExportScope(v as typeof exportScope)}>
                 <label htmlFor="export-scope-filtered" className="flex items-center gap-2 text-sm">
-                  <RadioGroupItem id="export-scope-filtered" value="filtered" /> 現在の絞り込み結果をエクスポート（全{" "}
-                  {filteredTotal} 件）
+                  <RadioGroupItem id="export-scope-filtered" value="filtered" /> {ui("screen.b678270a3e215a")}
+                  {filteredTotal} {ui("screen.34265e57698b1a")}
                 </label>
                 <label htmlFor="export-scope-all" className="flex items-center gap-2 text-sm">
-                  <RadioGroupItem id="export-scope-all" value="all" /> すべてエクスポート
+                  <RadioGroupItem id="export-scope-all" value="all" /> {ui("screen.d97210c26098c8")}
                 </label>
                 <label
                   htmlFor="export-scope-selected"
                   className={cn("flex items-center gap-2 text-sm", selectedIds.size === 0 && "text-muted-foreground")}
                 >
                   <RadioGroupItem id="export-scope-selected" value="selected" disabled={selectedIds.size === 0} />
-                  チェックした {selectedIds.size} 件をエクスポート
+                  {ui("screen.9e9172e4396ac7")}
+                  {selectedIds.size} {ui("screen.f004f1d84cf962")}
                 </label>
               </RadioGroup>
             </div>
 
             <div className="flex flex-col gap-2">
-              <span className="text-xs text-muted-foreground">エクスポート形式</span>
+              <span className="text-xs text-muted-foreground">{ui("screen.7a1260e05e2987")}</span>
+              <div className="flex items-center gap-2">
+                <Checkbox
+                  id="include-original-reports"
+                  checked={includeOriginals}
+                  onCheckedChange={(v) => setIncludeOriginals(v === true)}
+                />
+                <label htmlFor="include-original-reports" className="text-sm">
+                  {ui("screen.ba2f108c6a2219")}
+                </label>
+              </div>
               <RadioGroup value={exportFormat} onValueChange={(v) => setExportFormat(v as typeof exportFormat)}>
                 <label htmlFor="export-format-md-single" className="flex items-center gap-2 text-sm">
-                  <RadioGroupItem id="export-format-md-single" value="md-single" /> Markdown まとめレポート（単一の .md
-                  ファイル）
+                  <RadioGroupItem id="export-format-md-single" value="md-single" /> {ui("screen.22784c5f85b06e")}
                 </label>
                 <label htmlFor="export-format-md-zip" className="flex items-center gap-2 text-sm">
-                  <RadioGroupItem id="export-format-md-zip" value="md-zip" /> Markdown 分割ファイル（1 脆弱性 1
-                  .md、.zip にまとめる）
+                  <RadioGroupItem id="export-format-md-zip" value="md-zip" /> {ui("screen.de6807188ce84d")}
                 </label>
                 <label htmlFor="export-format-csv" className="flex items-center gap-2 text-sm">
-                  <RadioGroupItem id="export-format-csv" value="csv" /> CSV 表（.csv）
+                  <RadioGroupItem id="export-format-csv" value="csv" /> {ui("screen.c2147bef528be8")}
                 </label>
                 <label htmlFor="export-format-json" className="flex items-center gap-2 text-sm">
-                  <RadioGroupItem id="export-format-json" value="json" /> JSON（.json）
+                  <RadioGroupItem id="export-format-json" value="json" /> {ui("punctuation.5432cbf694")}
                 </label>
               </RadioGroup>
             </div>
@@ -1261,10 +1519,66 @@ export default function FindingsPage() {
 
           <DialogFooter>
             <Button variant="outline" onClick={() => setExportOpen(false)} disabled={exporting}>
-              キャンセル
+              {ui("screen.2cd0f3be8738a8")}
             </Button>
             <Button onClick={doExport} disabled={exporting || (exportScope === "selected" && selectedIds.size === 0)}>
-              <DownloadIcon /> {exporting ? "エクスポート中…" : "エクスポート"}
+              <DownloadIcon /> {exporting ? ui("screen.dce6e572314e88") : ui("screen.76420433f22d1c")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={cleanupOpen}
+        onOpenChange={(open) => {
+          if (!cleaning) setCleanupOpen(open);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t("findingsCleanup.title")}</DialogTitle>
+            <DialogDescription>{t("findingsCleanup.description")}</DialogDescription>
+          </DialogHeader>
+
+          <div className="flex flex-col gap-2 py-1">
+            <span className="text-muted-foreground text-xs">{t("findingsCleanup.scopeLabel")}</span>
+            <RadioGroup value={cleanupScope} onValueChange={(v) => setCleanupScope(v as typeof cleanupScope)}>
+              <label
+                htmlFor="cleanup-scope-filtered"
+                className={cn("flex items-center gap-2 text-sm", stats.total === 0 && "text-muted-foreground")}
+              >
+                <RadioGroupItem id="cleanup-scope-filtered" value="filtered" disabled={stats.total === 0} />
+                {t("findingsCleanup.scopeFiltered", { count: stats.total })}
+              </label>
+              <label
+                htmlFor="cleanup-scope-selected"
+                className={cn("flex items-center gap-2 text-sm", selectedIds.size === 0 && "text-muted-foreground")}
+              >
+                <RadioGroupItem id="cleanup-scope-selected" value="selected" disabled={selectedIds.size === 0} />
+                {t("findingsCleanup.scopeSelected", { count: selectedIds.size })}
+              </label>
+              <label htmlFor="cleanup-scope-all" className="flex items-center gap-2 text-sm">
+                <RadioGroupItem id="cleanup-scope-all" value="all" />
+                {t("findingsCleanup.scopeAll")}
+              </label>
+            </RadioGroup>
+          </div>
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setCleanupOpen(false)} disabled={cleaning}>
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={doCleanup}
+              disabled={
+                cleaning ||
+                (cleanupScope === "selected" && selectedIds.size === 0) ||
+                (cleanupScope === "filtered" && stats.total === 0)
+              }
+            >
+              {cleaning ? <Spinner data-icon="inline-start" /> : <Trash2Icon />}
+              {cleaning ? t("findingsCleanup.cleaning") : t("findingsCleanup.confirm")}
             </Button>
           </DialogFooter>
         </DialogContent>

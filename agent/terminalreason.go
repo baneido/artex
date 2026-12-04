@@ -31,17 +31,17 @@ func (t *runTrace) done(id string) {
 }
 
 var reasonHint = map[harness.TerminalReason]string{
-	harness.ReasonCompleted:         "モデルはこのラウンドを正常に終えましたが、文章の要約は残していません。事実と資産は、このラウンドのツール呼び出し記録を正とします",
-	harness.ReasonMaxTurns:          "ステップ数の上限 (MaxTurns) に達しました。SDK は締めを実行し、事実と資産を書き戻しています。インテントは exhausted になり、失敗としては扱わず、プランナーが方向を変えて続けます",
-	harness.ReasonTimeout:           "単発実行の壁時計予算 (MaxDuration) に達しました。時刻になると、実行中のツールを中断してその場で締めに入り、識別済みの事実と資産を書き戻します。インテントは exhausted になります",
-	harness.ReasonModelError:        "モデルまたは API 呼び出しが失敗しました（ネットワーク、認証、レート制限、ベンダーの 5xx など）。再試行を使い切るとインテントは blocked になります。トランスポート層の障害で、このインテントはほぼ実際には探れていません。実行過程（get_worker_trace）を見てから、再送するか方法を変えるか決めてください",
-	harness.ReasonBlockingLimit:     "コンテキスト長がハード上限に達し、リクエストは送信前にインターセプトされました。インテントの粒度を狭めるか、ツールの戻りを圧縮してください",
-	harness.ReasonPromptTooLong:     "プロンプトが長すぎ、コンテキスト圧縮の再試行も使い切りました。実行を続けられません",
-	harness.ReasonImageError:        "現在のモデルは、このラウンドのマルチモーダル内容に対応していません。視覚に対応するモデルへ切り替えるか、ツールが画像を返さないようにしてください",
-	harness.ReasonStopHookPrevented: "Stop フックがこのラウンドの終了を止め、その後も続けられませんでした。タスクの Guard ルールが厳しすぎないか確認してください",
-	harness.ReasonHookStopped:       "ツールまたはフックが、実行の継続を自ら止めました。範囲外の目標や、禁止されたコマンドなどです。最後の tool_result のインターセプト説明を確認してください",
-	harness.ReasonAbortedStreaming:  "実行は、モデル出力のストリーミング生成中に取り消されました",
-	harness.ReasonAbortedTools:      "実行は、ツール実行中に取り消されました",
+	harness.ReasonCompleted:         "The model ended this run normally but left no text summary; the facts and assets are whatever this run's tool call records show",
+	harness.ReasonMaxTurns:          "Step limit reached (MaxTurns): the SDK ran the wrap-up and wrote back facts and assets; the intent is marked exhausted so the Planner can continue in a different direction, rather than being treated as a failure",
+	harness.ReasonTimeout:           "Per-run wall-clock budget reached (MaxDuration): when time is up the running tool is interrupted and wrap-up starts in place, writing back the facts and assets identified so far; the intent is marked exhausted",
+	harness.ReasonModelError:        "The model or API call failed (network, auth, rate limiting, provider 5xx, etc.); once retries are used up the intent is marked blocked - a transport-level failure means this intent was barely explored for real; inspect its execution (get_worker_trace) before deciding whether to re-dispatch it or try another approach",
+	harness.ReasonBlockingLimit:     "Context length hit the hard limit and the request was blocked before it was sent; narrow the intent's granularity or compress tool results",
+	harness.ReasonPromptTooLong:     "The prompt is too long and the context-compaction retries are used up; the run cannot continue",
+	harness.ReasonImageError:        "The current model does not support this turn's multimodal content; switch to a vision-capable model or keep tools from returning images",
+	harness.ReasonStopHookPrevented: "The Stop hook prevented this turn from ending and the run could not continue afterwards; check whether the task's Guard rules are too strict",
+	harness.ReasonHookStopped:       "A tool or hook deliberately stopped further execution, e.g. an out-of-scope target or a forbidden command; check the intercept note in the last tool_result",
+	harness.ReasonAbortedStreaming:  "The run was cancelled while the model output was streaming",
+	harness.ReasonAbortedTools:      "The run was cancelled during tool execution",
 }
 
 // terminalText renders a terminal event with no final text into a compact summary
@@ -59,61 +59,61 @@ func terminalText(ctx context.Context, term *harness.Terminal, tr *runTrace) (st
 	if aborted {
 		_, short, _, ok := AbortReason(ctx)
 		if !ok {
-			short = "取消理由を取得できませんでした"
+			short = "could not obtain the cancellation cause"
 		}
-		stage := "実行の途中"
+		stage := "execution"
 		switch reason {
 		case harness.ReasonAbortedStreaming:
-			stage = "モデル出力の段階"
+			stage = "the model output stage"
 		case harness.ReasonAbortedTools:
-			stage = "ツール実行の段階"
+			stage = "the tool execution stage"
 		}
-		sum = "（実行は中断されました：" + short + "。停止位置は" + stage + progressSuffix(term, tr) + "。未完了）"
+		sum = "(Run interrupted: " + short + "; stopped during " + stage + progressSuffix(term, tr) + "; incomplete)"
 	} else if reason == harness.ReasonMaxTurns || reason == harness.ReasonTimeout {
-		sum = "（実行予算の上限 (" + string(reason) + ") に達し、締めとして事実を書き戻しました" + progressSuffix(term, tr) + "。今回は文章の要約がありません）"
+		sum = "(Reached the run budget limit (" + string(reason) + "); wrapped up and wrote back facts" + progressSuffix(term, tr) + "; no text summary for this run)"
 	} else {
 		hint := terminalReasonHint(reason)
-		sum = "（文章の要約はありません。終態 " + terminalReasonLabel(reason) + "：" + firstLine(hint, 80) + "）"
+		sum = "(No text summary, terminal state " + terminalReasonLabel(reason) + ": " + firstLine(hint, 80) + ")"
 	}
 
 	var b strings.Builder
 	b.WriteString(sum)
 	b.WriteString("\n\n")
 	displayReason := terminalReasonLabel(reason)
-	fmt.Fprintf(&b, "- **終態**: `%s` - %s\n", displayReason, terminalReasonHint(reason))
+	fmt.Fprintf(&b, "- **Terminal state**: `%s` - %s\n", displayReason, terminalReasonHint(reason))
 	if aborted {
 		code, _, why, ok := AbortReason(ctx)
 		if ok {
-			fmt.Fprintf(&b, "- **中断理由** (`%s`): %s\n", code, why)
+			fmt.Fprintf(&b, "- **Interruption cause** (`%s`): %s\n", code, why)
 		} else {
-			b.WriteString("- **中断理由**: 取得できません。取消側が context.WithCancelCause で名前付きの理由を付けていない可能性があります\n")
+			b.WriteString("- **Interruption cause**: unavailable; the canceller may not have attached a named cause via context.WithCancelCause\n")
 		}
 	}
 	if term.Err != nil {
-		fmt.Fprintf(&b, "- **下層のエラー**: `%v`\n", term.Err)
+		fmt.Fprintf(&b, "- **Underlying error**: `%v`\n", term.Err)
 	}
 	if aborted && strings.TrimSpace(term.Text) != "" {
-		b.WriteString("- **取消前に生成済みの部分出力**:\n\n")
+		b.WriteString("- **Partial output generated before cancellation**:\n\n")
 		b.WriteString(term.Text)
 		b.WriteString("\n\n")
 	}
 	if term.Turns > 0 {
-		fmt.Fprintf(&b, "- **実行済み**: %d ターンのモデル往復\n", term.Turns)
+		fmt.Fprintf(&b, "- **Executed**: %d model turns\n", term.Turns)
 	}
 	if !tr.startedAt.IsZero() {
-		fmt.Fprintf(&b, "- **今回の実行時間**: %s\n", roundDur(time.Since(tr.startedAt)))
+		fmt.Fprintf(&b, "- **Run duration**: %s\n", roundDur(time.Since(tr.startedAt)))
 	}
 	if u := term.Usage; u.InputTokens+u.OutputTokens+u.CacheReadTokens+u.CacheWriteTokens > 0 {
-		fmt.Fprintf(&b, "- **累計 token**: 入力 %d / 出力 %d / キャッシュ読取 %d / キャッシュ書込 %d\n",
+		fmt.Fprintf(&b, "- **Cumulative tokens**: input %d / output %d / cache read %d / cache write %d\n",
 			u.InputTokens, u.OutputTokens, u.CacheReadTokens, u.CacheWriteTokens)
 	}
 	if tr.name == "" {
-		b.WriteString("- **ツール呼び出し**: 今回の実行は、ツール呼び出しを出す前に終わりました\n")
+		b.WriteString("- **Tool calls**: this run ended before issuing any tool call\n")
 	} else if tr.pending {
-		fmt.Fprintf(&b, "- **中断時に実行中だったツール**: `%s`（%s 実行済み、**結果は返っていません**）\n\n  ```json\n  %s\n  ```\n",
+		fmt.Fprintf(&b, "- **Tool running at interruption**: `%s` (ran for %s, **no result returned**)\n\n  ```json\n  %s\n  ```\n",
 			tr.name, roundDur(time.Since(tr.at)), firstLine(tr.input, 300))
 	} else {
-		fmt.Fprintf(&b, "- **中断前の最後のツール**: `%s`（正常に返っています）\n", tr.name)
+		fmt.Fprintf(&b, "- **Last tool before interruption**: `%s` (returned normally)\n", tr.name)
 	}
 	return sum, b.String()
 }
@@ -130,15 +130,15 @@ func terminalReasonHint(reason harness.TerminalReason) string {
 		return hint
 	}
 	if reason == "" {
-		return "実行の context は取り消されましたが、下層は Terminal イベントを出していません"
+		return "The run's context was cancelled, but no Terminal event was produced underneath"
 	}
-	return "未知の終態です。harness が TerminalReason を追加した可能性があるので、reasonHint を補ってください"
+	return "Unknown terminal state; the harness may have added a new TerminalReason - please extend reasonHint"
 }
 
 func progressSuffix(term *harness.Terminal, tr *runTrace) string {
 	var parts []string
 	if term.Turns > 0 {
-		parts = append(parts, fmt.Sprintf("%d ターン", term.Turns))
+		parts = append(parts, fmt.Sprintf("%d turns", term.Turns))
 	}
 	if !tr.startedAt.IsZero() {
 		parts = append(parts, roundDur(time.Since(tr.startedAt)))
@@ -146,7 +146,7 @@ func progressSuffix(term *harness.Terminal, tr *runTrace) string {
 	if len(parts) == 0 {
 		return ""
 	}
-	return "。実行済み " + strings.Join(parts, " / ")
+	return ", ran " + strings.Join(parts, " / ")
 }
 
 func roundDur(d time.Duration) string {

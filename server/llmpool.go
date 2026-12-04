@@ -10,11 +10,12 @@ import (
 	"github.com/Autumn-27/norma/llm"
 )
 
-// LLM のフェイルオーバーのサーバー側の接続。設計は docs/LLMフェイルオーバー設計.md。
-//   - グローバルで有効な設定の経路（agent が関連付けておらず、タスクも pin していない）だけがフェイルオーバーする。
-//   - 関連付けまたは pin の経路は、デフォルトではその設定を独占し、失敗はそのまま失敗である（llm_pool_bind_fallback で予備を開けられる）。
-//   - チェーンの順は、有効な設定、そのあと priority DESC。pool_exclude は除く。
-//   - サーキットブレーカーの状態はプロセスで共有する（s.llmHealth）。pool を作り直しても消さない。
+// Server-side wiring for LLM polling (failover). See the LLM failover design doc:
+//   - only the globally-active-profile path (agent not bound, task not pinned) fails over;
+//   - a bound/pinned path uses that profile exclusively by default and fails when it fails
+//     (a fallback can be enabled with llm_pool_bind_fallback);
+//   - chain order = active profile -> the rest by priority DESC, excluding pool_exclude ones;
+//   - circuit-breaker state is shared process-wide (s.llmHealth) and is not cleared when the pool is rebuilt.
 
 // newLLMHealthRegistry builds the process-wide circuit-breaker registry, mirroring
 // state into PG so a cooling-off window survives a restart. Writes are async and
@@ -31,7 +32,7 @@ func newLLMHealthRegistry(pg *db.DB) *llmpool.Registry {
 		}
 		go func() {
 			if err := pg.SaveLLMHealth(h); err != nil {
-				log.Printf("[llmpool] サーキットブレーカー状態の保存に失敗しました: %v", err)
+				log.Printf("[llmpool] failed to persist circuit-breaker state: %v", err)
 			}
 		}()
 	}
@@ -48,7 +49,7 @@ func newLLMHealthRegistry(pg *db.DB) *llmpool.Registry {
 				st.OpenUntil = *h.OpenUntil
 			}
 			reg.Restore(h.ProfileID, st)
-			log.Printf("[llmpool] サーキットブレーカー状態を復元しました: 設定 #%d の冷却は %s まで", h.ProfileID, st.OpenUntil.Format(time.RFC3339))
+			log.Printf("[llmpool] restored circuit-breaker state: profile #%d cooling down until %s", h.ProfileID, st.OpenUntil.Format(time.RFC3339))
 		}
 	}
 	return reg
@@ -83,7 +84,7 @@ func (s *Server) poolChain(headID int64, headProv llm.Provider, headCfg agent.Co
 	}
 	profs, err := s.m.pg.PoolProfiles()
 	if err != nil {
-		log.Printf("[llmpool] フェイルオーバー順の読み取りに失敗しました: %v", err)
+		log.Printf("[llmpool] failed to read the failover chain: %v", err)
 		return nil
 	}
 	var head *db.LLMProfile
@@ -136,7 +137,7 @@ func (s *Server) poolForActive(activeID int64, prov llm.Provider, cfg agent.Conf
 	for _, m := range pool.Members() {
 		names = append(names, m.Name+"/"+m.Model)
 	}
-	log.Printf("[llmpool] LLM のフェイルオーバーを有効にしました。チェーン(%d): %v", len(names), names)
+	log.Printf("[llmpool] LLM failover enabled, chain (%d): %v", len(names), names)
 	return pool
 }
 

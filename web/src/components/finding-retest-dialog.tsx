@@ -1,5 +1,4 @@
 "use client";
-
 import * as React from "react";
 
 import { RotateCcwIcon } from "lucide-react";
@@ -17,6 +16,7 @@ import {
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
+import { useUITranslation } from "@/i18n/use-ui-translation";
 import { api } from "@/lib/api";
 import type { FindingRetest } from "@/lib/types";
 
@@ -27,8 +27,11 @@ interface FindingRetestDialogProps {
   onStarted?: (retest: FindingRetest) => void;
 }
 
-// 開いているときだけマウントし、閉じたら説明を空にする。一覧と詳細は送信ロックとエラー処理を共有し、起動後は現在のページに留まる。
+// Mounted only while open; notes are cleared on close. The list and detail views
+// share the submit lock and error handling, and stay on the current page after starting.
 export function FindingRetestDialog({ findingId, findingName, onClose, onStarted }: FindingRetestDialogProps) {
+  const { ui } = useUITranslation();
+
   const notesId = React.useId();
   const [notes, setNotes] = React.useState("");
   const [submitting, setSubmitting] = React.useState(false);
@@ -42,13 +45,9 @@ export function FindingRetestDialog({ findingId, findingName, onClose, onStarted
       const result = await api.startFindingRetest(findingId, notes.trim());
       onStarted?.(result.retest);
       onClose();
-      toast.success(
-        result.created
-          ? "再テストを開始しました。「再テスト中」を押すとセッションを確認できます"
-          : "この脆弱性は再テスト中です。既存のセッションを確認できます",
-      );
+      toast.success(result.created ? ui("screen.60adc11c294105") : ui("screen.1d73b9628a941b"));
     } catch (e) {
-      toast.error(`再テストの開始に失敗しました：${(e as Error).message}`);
+      toast.error(ui("screen.8b2b9edd798af0", { v0: (e as Error).message }));
     } finally {
       submitLock.current = false;
       setSubmitting(false);
@@ -59,16 +58,18 @@ export function FindingRetestDialog({ findingId, findingName, onClose, onStarted
     <Dialog open onOpenChange={(open) => !open && !submitLock.current && onClose()}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>脆弱性 #{findingId} を再テスト</DialogTitle>
+          <DialogTitle>
+            {ui("screen.976c10fe5ad514")}
+            {findingId}
+          </DialogTitle>
           <DialogDescription className="break-words">
             {findingName ? <span className="mb-2 block">{findingName}</span> : null}
-            再テスト Agent
-            元の証拠とテスト制約を読み込み、独立したセッションで対象を絞った検証を行います。再テストが正常に完了して修正を確認できた場合、脆弱性の状態は自動的に「修正済み」になります。それ以外の結論では元の状態のままです。
+            {ui("screen.39b09de34d48d0")}
           </DialogDescription>
         </DialogHeader>
         <FieldGroup>
           <Field data-disabled={submitting}>
-            <FieldLabel htmlFor={notesId}>補足説明（任意）</FieldLabel>
+            <FieldLabel htmlFor={notesId}>{ui("screen.a3305e1c352d2b")}</FieldLabel>
             <Textarea
               id={notesId}
               value={notes}
@@ -76,18 +77,18 @@ export function FindingRetestDialog({ findingId, findingName, onClose, onStarted
               rows={4}
               disabled={submitting}
               onChange={(e) => setNotes(e.target.value)}
-              placeholder="例：元のテストアカウントで元のエンドポイントを検証。修正バージョンは v2。"
+              placeholder={ui("screen.56d766afae8548")}
             />
-            <FieldDescription>修正バージョン、テスト条件、今回の制限を補足できます。</FieldDescription>
+            <FieldDescription>{ui("screen.3bf59b391a3ef5")}</FieldDescription>
           </Field>
         </FieldGroup>
         <DialogFooter>
           <Button variant="outline" disabled={submitting} onClick={onClose}>
-            キャンセル
+            {ui("screen.2cd0f3be8738a8")}
           </Button>
           <Button disabled={submitting} onClick={() => void start()}>
             {submitting ? <Spinner data-icon="inline-start" /> : <RotateCcwIcon data-icon="inline-start" />}
-            {submitting ? "作成中…" : "再テストを開始"}
+            {submitting ? ui("screen.7c0305bc0ce607") : ui("screen.039508eca132be")}
           </Button>
         </DialogFooter>
       </DialogContent>

@@ -46,7 +46,7 @@ func (s SideQuestionService) Answer(ctx context.Context, req llm.CompletionReque
 			}
 		}
 		if err == nil && !complete {
-			err = errors.New("モデルの応答が中断しました。もう一度質問してください")
+			err = errors.New("model response was interrupted; please ask again")
 		}
 	} else {
 		var msg llm.Message
@@ -58,9 +58,9 @@ func (s SideQuestionService) Answer(ctx context.Context, req llm.CompletionReque
 	}
 	if err == nil && strings.TrimSpace(out.Text) == "" {
 		if out.ToolUse {
-			out.Text = "現在の傍路の質問ではツール操作を実行できません。メインのセッションで操作を依頼してください。"
+			out.Text = "This side question cannot execute tool operations; please issue the action request in the main conversation."
 		} else {
-			err = errors.New("モデルは回答を返しませんでした")
+			err = errors.New("the model returned no answer")
 		}
 	}
 	return out, err

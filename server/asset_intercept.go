@@ -136,21 +136,21 @@ type assetInterceptRuleReq struct {
 func validateAssetInterceptRuleReq(req *assetInterceptRuleReq) error {
 	req.Pattern = strings.TrimSpace(req.Pattern)
 	if req.Pattern == "" {
-		return fmt.Errorf("pattern は空にできません")
+		return fmt.Errorf("pattern must not be empty")
 	}
 	switch req.Kind {
 	case "exact_domain", "exact_url", "fuzzy_domain", "fuzzy_ip", "fuzzy_url":
 		// free-form, no format check
 	case "exact_ip":
 		if net.ParseIP(req.Pattern) == nil {
-			return fmt.Errorf("exact_ip は有効な IP アドレスではありません：%s", req.Pattern)
+			return fmt.Errorf("exact_ip is not a valid IP address: %s", req.Pattern)
 		}
 	case "cidr":
 		if _, _, err := net.ParseCIDR(req.Pattern); err != nil {
-			return fmt.Errorf("cidr は有効なネットワーク帯ではありません（192.168.0.0/16 の形式）：%s", req.Pattern)
+			return fmt.Errorf("cidr is not a valid network range (e.g. 192.168.0.0/16): %s", req.Pattern)
 		}
 	default:
-		return fmt.Errorf("kind が無効です：%s", req.Kind)
+		return fmt.Errorf("invalid kind: %s", req.Kind)
 	}
 	return nil
 }

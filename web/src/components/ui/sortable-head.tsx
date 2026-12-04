@@ -1,5 +1,7 @@
 "use client";
 
+import { useTranslation } from "react-i18next";
+
 import { ArrowDownIcon, ArrowUpDownIcon, ArrowUpIcon } from "lucide-react";
 import type * as React from "react";
 
@@ -28,12 +30,13 @@ export function SortableHead<Field extends string>({
   className?: string;
   onSort: (field: Field) => void;
 }) {
+  const { t } = useTranslation();
   const active = activeField === field;
   let ariaSort: React.AriaAttributes["aria-sort"] = "none";
   if (active) ariaSort = direction === "asc" ? "ascending" : "descending";
 
-  let actionLabel = `${label}の降順で並べ替え`;
-  if (active) actionLabel = `${label}は現在${direction === "asc" ? "昇順" : "降順"}です。クリックで並べ替え方向を切り替えます`;
+  let actionLabel = t("ui.sortDescending", { label });
+  if (active) actionLabel = t("ui.sortActive", { label, direction: t(direction === "asc" ? "ui.ascending" : "ui.descending") });
 
   let icon = <ArrowUpDownIcon className="size-3.5 opacity-40 transition-opacity group-hover/sort:opacity-100" />;
   if (active) icon = direction === "asc" ? <ArrowUpIcon className="size-3.5" /> : <ArrowDownIcon className="size-3.5" />;

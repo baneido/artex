@@ -14,31 +14,31 @@ import (
 	"github.com/Autumn-27/artex/selfupdate"
 )
 
-// 画面からワンクリックでアップデートする HTTP 面。ダウンロード、検証、入れ替えの実処理はすべて selfupdate パッケージにあり、
-// ここは認証の境界、同時実行の排他、進捗の配信、そして「終了すべきだ」を main に伝えることだけを担う。
+// The HTTP surface of the in-page one-click update. The real download/verify/swap logic all lives in the selfupdate package;
+// this file only handles the auth boundary, mutual exclusion, progress broadcasting, and telling main "time to exit".
 //
-// 再起動はこのプロセスでは行わない。新しいバージョンを一時保存したあと、プロセスは selfupdate.ExitRestart で終了し、
-// 起動スクリプト（start.sh / start.bat。Docker では ENTRYPOINT）が再び起動する。
+// The restart is not done by this process: once the new version is staged the process exits with selfupdate.ExitRestart,
+// and the supervisor script (start.sh / start.bat, or the ENTRYPOINT under Docker) starts it again.
 
-// restartCh は、アップデートの準備またはロールバックが終わると閉じる。main はそれを受けて ExitRestart で終了する。
+// restartCh is closed once an upgrade is ready or a rollback is complete; main then exits with ExitRestart.
 var (
 	restartOnce sync.Once
 	restartCh   = make(chan struct{})
 )
 
-// RestartRequested は、「終了して、起動プロセスに自分を引き上げさせてください」のときに閉じる channel を返す。
+// RestartRequested returns a channel that is closed on "please exit and let the supervisor start me again".
 func RestartRequested() <-chan struct{} { return restartCh }
 
 func requestRestart() { restartOnce.Do(func() { close(restartCh) }) }
 
-// bootState は今回の起動時の selfupdate.Bootstrap の結論（アップデート成功、直前にロールバック、
-// 一時保存を破棄）である。main が入れ、/api/update/check が前回のアップデートの結果をフロントへそのまま伝える。
+// bootState is the conclusion of selfupdate.Bootstrap for this startup (upgrade succeeded / just rolled back /
+// staged artifact discarded). It is injected by main so that /api/update/check can tell the frontend truthfully how the last upgrade ended.
 var (
 	bootStateMu sync.Mutex
 	bootState   selfupdate.State
 )
 
-// SetBootUpdateState は、main が起動時に 1 回呼ぶ。
+// SetBootUpdateState is called once by main at startup.
 func SetBootUpdateState(st selfupdate.State) {
 	bootStateMu.Lock()
 	defer bootStateMu.Unlock()
@@ -51,40 +51,41 @@ func bootUpdateState() selfupdate.State {
 	return bootState
 }
 
-// releaseCache は GitHub の最新バージョンの問い合わせ結果をキャッシュする。
+// releaseCache caches the result of the latest-release query against GitHub.
 //
-// 上部の「新しいバージョンがある」表示は、ページを読み込むたびに 1 回調べる。未認証の GitHub API は
-// IP あたり毎時 60 回である。キャッシュが無いと、タブをいくつか開くかページを数回開くだけで枠を使い切り、
-// そのあと本当にアップデートしたくても調べられなくなる。ユーザーが「アップデートを確認」を押したときは force でキャッシュを避けられる。
+// The "new version available" hint in the top bar queries once on every full page load, while the unauthenticated GitHub API allows
+// 60 requests per hour per IP - without caching, a few extra tabs or page refreshes use up the quota,
+// and then the query fails just when you actually want to update. When the user explicitly clicks "Check for updates", force bypasses the cache.
 type releaseCache struct {
-	mu  sync.Mutex
-	rel *selfupdate.Release
-	err error
-	at  time.Time
-	// fetch は取得関数で、テスト用の注入点である。nil のときは本当の GitHub 問い合わせに進む。
+	mu      sync.Mutex
+	rel     *selfupdate.Release
+	err     error
+	at      time.Time
+	network string
+	// fetch is the fetch function, an injection point kept only for tests; when nil the real GitHub query is used.
 	fetch func(context.Context, *http.Client) (*selfupdate.Release, error)
 }
 
 const (
 	releaseTTL = 30 * time.Minute
-	// 失敗の結果も少しの間キャッシュする。そうでないと、GitHub に届かないとき、ページを開くたびにタイムアウトを待つ。
-	// ただし TTL は短くし、ネットワークが戻ったらすぐ自分で直る。
+	// Failed results are cached briefly too, otherwise every page load waits out a timeout while GitHub is unreachable;
+	// but the TTL must be short, so things recover on their own soon after the network comes back.
 	releaseErrTTL = 2 * time.Minute
-	// 問い合わせのタイムアウト。NewClient の 30 分はパッケージ全体のダウンロード用で、バージョン確認はそこまで待てない。
+	// Timeout for the query. NewClient's 30-minute timeout is for downloading the whole package; a version check cannot wait that long.
 	releaseTimeout = 20 * time.Second
 )
 
 var relCache = &releaseCache{}
 
-// get は最新の Release を返す。キャッシュが当たればネットワークへ行かない。
+// get returns the latest Release, without touching the network on a cache hit.
 //
-// 取得の間はロックを持ち続ける。同時のリクエストは、それぞれ GitHub へ行かず、同じ 1 回の結果を待つ。
-// （ページを開いた直後に複数のタブが同時に調べるのが、制限に当たりやすい。）
-func (c *releaseCache) get(ctx context.Context, client *http.Client, force bool) (*selfupdate.Release, error) {
+// The lock is held for the whole fetch: concurrent requests queue up for the result of the same query instead of each hitting GitHub
+// (several tabs querying at once right after page load is exactly when rate limiting is most easily triggered).
+func (c *releaseCache) get(ctx context.Context, client *http.Client, force bool, network string) (*selfupdate.Release, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if !force {
+	if !force && c.network == network {
 		ttl := releaseTTL
 		if c.err != nil {
 			ttl = releaseErrTTL
@@ -101,28 +102,28 @@ func (c *releaseCache) get(ctx context.Context, client *http.Client, force bool)
 	ctx, cancel := context.WithTimeout(ctx, releaseTimeout)
 	defer cancel()
 	rel, err := fetch(ctx, client)
-	// リクエストのキャンセル（ユーザーがタブを閉じた）は GitHub の障害ではない。キャッシュへ書かない。
-	// 書くと、次の訪問者が理由の分からない「キャンセル済み」エラーを受け取る。
+	// A cancelled request (the user closed the tab) does not mean GitHub has a problem, so do not write it to the cache,
+	// otherwise the next visitor gets a baffling "cancelled" error.
 	if err != nil && ctx.Err() != nil && errors.Is(ctx.Err(), context.Canceled) {
 		return c.rel, err
 	}
-	c.rel, c.err, c.at = rel, err, time.Now()
+	c.rel, c.err, c.at, c.network = rel, err, time.Now(), network
 	return rel, err
 }
 
-// updateProgress はフロントへ送る進捗 1 件である。
+// updateProgress is one progress record pushed to the frontend.
 type updateProgress struct {
 	Phase   selfupdate.Phase `json:"phase"`
-	Percent int              `json:"percent"` // ダウンロード段階だけで意味がある。それ以外は -1
+	Percent int              `json:"percent"` // only meaningful in the download phase; -1 otherwise
 	Message string           `json:"message"`
 	Version string           `json:"version,omitempty"`
 	Error   string           `json:"error,omitempty"`
 }
 
-// updateHub は 1 回のアップデートの進捗を持ち、SSE の購読者へ配信する。
+// updateHub holds the progress of one upgrade and broadcasts it to SSE subscribers.
 //
-// running は同時に排他も兼ねる。アップデート中に再度 POST /api/update/apply すると 409 を返す。
-// 2 つの goroutine が同じ artex.new へ同時に書くのを避ける。
+// running doubles as the mutex: another POST /api/update/apply during an upgrade gets a 409 right away,
+// so two goroutines never write to the same artex.new at once.
 type updateHub struct {
 	mu      sync.Mutex
 	running bool
@@ -135,7 +136,7 @@ var updHub = &updateHub{
 	subs: map[chan updateProgress]struct{}{},
 }
 
-// begin はアップデートの権利を取る。すでに進行中なら false を返す。
+// begin claims the right to upgrade; it returns false when an upgrade is already in progress.
 func (h *updateHub) begin(version string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -143,20 +144,20 @@ func (h *updateHub) begin(version string) bool {
 		return false
 	}
 	h.running = true
-	h.cur = updateProgress{Phase: selfupdate.PhaseDownload, Percent: 0, Message: "準備中…", Version: version}
+	h.cur = updateProgress{Phase: selfupdate.PhaseDownload, Percent: 0, Message: "Preparing...", Version: version}
 	h.fanout(h.cur)
 	return true
 }
 
-// finish は 1 回のアップデートを終える。err が nil なら一時保存に成功し、再起動を待つ。
+// finish ends one upgrade. A nil err means staging succeeded and a restart is pending.
 func (h *updateHub) finish(err error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.running = false
 	if err != nil {
-		h.cur = updateProgress{Phase: selfupdate.PhaseFailed, Percent: -1, Message: "更新に失敗しました", Error: err.Error(), Version: h.cur.Version}
+		h.cur = updateProgress{Phase: selfupdate.PhaseFailed, Percent: -1, Message: "Update failed", Error: err.Error(), Version: h.cur.Version}
 	} else {
-		h.cur = updateProgress{Phase: selfupdate.PhaseStaged, Percent: 100, Message: "新しいバージョンの準備ができました。再起動中…", Version: h.cur.Version}
+		h.cur = updateProgress{Phase: selfupdate.PhaseStaged, Percent: 100, Message: "New version is ready, restarting...", Version: h.cur.Version}
 	}
 	h.fanout(h.cur)
 }
@@ -168,8 +169,8 @@ func (h *updateHub) publish(ph selfupdate.Phase, pct int, msg string) {
 	h.fanout(h.cur)
 }
 
-// fanout は h.mu を持っているときに呼ぶ。購読者の channel にはバッファがあり、満杯なら捨てる。
-// 進捗は捨ててよい瞬間の情報である。止まった SSE 接続がアップデート自体を止めてはいけない。
+// fanout must be called while holding h.mu. Subscriber channels are buffered and drop when full -
+// progress is disposable, transient information, and a stuck SSE connection must never block the upgrade itself.
 func (h *updateHub) fanout(p updateProgress) {
 	for ch := range h.subs {
 		select {
@@ -201,12 +202,12 @@ func (h *updateHub) subscribe() (<-chan updateProgress, func()) {
 	}
 }
 
-// updateCheck は GitHub 上の最新の正式版を調べ、現在のバージョンと比べる。
+// updateCheck queries the latest stable release on GitHub and compares it with the current version.
 //
-// フロントも api.github.com へ直接つなぐ（GitHub の CORS は *）。基準はこの API である。
-// ダウンロードはバックエンドが行う。バックエンドが GitHub へ届いて、はじめてアップデートできる。ブラウザは届き、サーバーは届かない
-// ことはよくある（サーバーが社内網にある、またはプロキシがブラウザにしか無い）。そのときアップデートは失敗する。
-// 確認の段階で、そのままエラーを返す。
+// The frontend also connects directly to api.github.com (GitHub's CORS is *), but **this endpoint is authoritative**:
+// the download is done by the backend, so an update is only possible if the backend can reach GitHub. The browser being able to connect
+// while the server cannot is common (server on an internal network, or a proxy configured only in the browser); clicking update would then
+// inevitably fail, so it is better to report the error truthfully at the check step.
 func (s *Server) updateCheck(w http.ResponseWriter, r *http.Request) {
 	current := BuildVersion
 	mode := "binary"
@@ -232,15 +233,20 @@ func (s *Server) updateCheck(w http.ResponseWriter, r *http.Request) {
 		out["disabled"] = true
 		out["has_update"] = false
 		out["comparable"] = false
-		out["reason"] = "このビルドではオンライン更新が無効です（リモートのバージョンの確認もダウンロードも行いません）"
+		out["reason"] = "Online update is disabled in this build (remote versions are not checked or downloaded)"
 		writeJSON(w, 200, out)
 		return
 	}
 
-	// 上部の表示はキャッシュを使う（デフォルト）。ユーザーが「アップデートを確認」を押したときは force=1 で取得し直す。
+	// The top-bar hint uses the cache (default); when the user clicks "Check for updates", force=1 forces a refetch.
 	force := r.URL.Query().Get("force") != ""
-	client := selfupdate.NewClient(s.m.GlobalProxy())
-	rel, err := relCache.get(r.Context(), client, force)
+	client, network, err := s.updateClient()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	defer client.CloseIdleConnections()
+	rel, err := relCache.get(r.Context(), client, force, network)
 	if err != nil {
 		out["error"] = err.Error()
 		writeJSON(w, 200, out)
@@ -268,60 +274,66 @@ func (s *Server) updateCheck(w http.ResponseWriter, r *http.Request) {
 	out["comparable"] = comparable
 	out["has_update"] = comparable && cmp < 0
 	if !comparable {
-		// 開発ビルド（dev、または git describe に接尾辞がある）には比べられるバージョン番号が無い。通すと
-		// 正式版が、ローカルでデバッグ中のバイナリを上書きする。そのためアップデートは出さない。
-		out["reason"] = fmt.Sprintf("現在のバージョン %q は正式なリリース版ではないため、ワンクリック更新は無効です", current)
+		// Development builds (dev / git describe with a suffix) have no comparable version number. Letting them through would only
+		// overwrite the local binary being debugged with the stable release, so updating is simply not offered.
+		out["reason"] = fmt.Sprintf("Current version %q is not an official release; one-click update is disabled", current)
 	}
 	writeJSON(w, 200, out)
 }
 
-// updateApply は新しいバージョンをダウンロードして一時保存し、終わったらプロセスを終了して起動スクリプトに再起動させる。
+// updateApply downloads and stages the new version, then has the process exit so the supervisor script restarts it.
 //
-// すぐ 202 を返す。実作業はバックグラウンドの goroutine で行う。パッケージ全体のダウンロードは数分かかることがあり、
-// リクエストにぶら下げるとリバースプロキシのタイムアウトで切れる。進捗は /api/update/stream で送る。
+// It returns 202 immediately and the real work runs on a background goroutine: downloading the whole package can take minutes,
+// and hanging it on the request would get it cut off by a reverse-proxy timeout. Progress goes through /api/update/stream.
 func (s *Server) updateApply(w http.ResponseWriter, r *http.Request) {
 	// Online self-update is compiled out in this fork (selfupdate.Enabled):
 	// refuse before any download so no remote binary is ever staged.
 	if !selfupdate.Enabled {
-		writeErr(w, 403, "このビルドではオンライン更新が無効です")
+		writeErr(w, 403, "online update is disabled in this build")
 		return
 	}
 	current := BuildVersion
 
-	// キャッシュを使う。画面で見て確認したバージョンを入れる。
-	client := selfupdate.NewClient(s.m.GlobalProxy())
-	rel, err := relCache.get(r.Context(), client, false)
+	// Use the cache: this ensures the version installed is the one the user saw and confirmed in the UI.
+	client, network, err := s.updateClient()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	defer client.CloseIdleConnections()
+	rel, err := relCache.get(r.Context(), client, false, network)
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return
 	}
 	cmp, comparable := selfupdate.CompareVersions(current, rel.TagName)
 	if !comparable {
-		writeErr(w, 400, fmt.Sprintf("現在のバージョン %q は正式なリリース版ではないため、ワンクリック更新は無効です", current))
+		writeErr(w, 400, fmt.Sprintf("current version %q is not an official release; one-click update is disabled", current))
 		return
 	}
 	if cmp >= 0 {
-		writeErr(w, 400, fmt.Sprintf("すでに最新バージョン %s です", current))
+		writeErr(w, 400, fmt.Sprintf("already on the latest version %s", current))
 		return
 	}
 	if !updHub.begin(rel.TagName) {
-		writeErr(w, 409, "更新はすでに進行中です")
+		writeErr(w, 409, "an update is already in progress")
 		return
 	}
 
 	go func() {
-		// リクエストの ctx ではなく s.ctx を使う。HTTP 応答を返すとリクエストは終わり、
-		// それにぶら下げたダウンロードはすぐキャンセルされる。
+		// s.ctx is used deliberately instead of the request's ctx: the request ends as soon as the HTTP response returns,
+		// and a download hanging on it would be cancelled immediately.
+		defer client.CloseIdleConnections()
 		err := selfupdate.Stage(s.ctx, client, rel, current, func(ph selfupdate.Phase, pct int, msg string) {
 			updHub.publish(ph, pct, msg)
 		})
 		updHub.finish(err)
 		if err != nil {
-			log.Printf("[update] アップデートに失敗しました：%v", err)
+			log.Printf("[update] Update failed: %v", err)
 			return
 		}
-		log.Printf("[update] %s → %s を一時保存しました。入れ替えのため、まもなく終了します", current, rel.TagName)
-		// 最後の進捗をフロントへ送る時間を少し残してから、終了を起こす。
+		log.Printf("[update] %s → %s staged; exiting shortly to complete the swap", current, rel.TagName)
+		// Leave a little time to push the last progress record to the frontend before triggering the exit.
 		time.Sleep(1500 * time.Millisecond)
 		requestRestart()
 	}()
@@ -329,24 +341,24 @@ func (s *Server) updateApply(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 202, map[string]any{"ok": true, "target": rel.TagName})
 }
 
-// updateRollback は前のバージョンへ戻す（入れ替え前にバックアップした artex.old）。
+// updateRollback actively reverts to the previous version (the artex.old backed up before the swap).
 func (s *Server) updateRollback(w http.ResponseWriter, r *http.Request) {
 	// Part of the self-update machinery, which is compiled out in this fork
 	// (selfupdate.Enabled). There is never a staged backup to roll back to,
 	// so refuse rather than appear to offer a working control.
 	if !selfupdate.Enabled {
-		writeErr(w, 403, "このビルドではオンライン更新が無効です")
+		writeErr(w, 403, "online update is disabled in this build")
 		return
 	}
 	if _, running := updHub.snapshot(); running {
-		writeErr(w, 409, "更新の進行中はロールバックできません")
+		writeErr(w, 409, "an update is in progress; cannot roll back")
 		return
 	}
 	if err := selfupdate.Rollback(); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	log.Printf("[update] 前のバージョンへ手動でロールバックしました。切り替えのため、まもなく終了します")
+	log.Printf("[update] Manually rolled back to the previous version; exiting shortly to complete the switch")
 	writeJSON(w, 202, map[string]any{"ok": true})
 	go func() {
 		time.Sleep(500 * time.Millisecond)
@@ -354,7 +366,7 @@ func (s *Server) updateRollback(w http.ResponseWriter, r *http.Request) {
 	}()
 }
 
-// updateStream は SSE でアップデートの進捗を送る。
+// updateStream pushes update progress over SSE.
 func (s *Server) updateStream(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -374,7 +386,7 @@ func (s *Server) updateStream(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "data: %s\n\n", b)
 		flusher.Flush()
 	}
-	// 先に現在の状態を 1 件足す。ページを再読み込みした直後から、進行中のアップデートが見える。
+	// Send the current state first, so an in-progress upgrade is visible right after a page refresh.
 	cur, _ := updHub.snapshot()
 	send(cur)
 

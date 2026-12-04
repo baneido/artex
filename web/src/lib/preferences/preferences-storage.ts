@@ -11,7 +11,7 @@ export async function persistPreference(key: PreferenceKey, value: string) {
     case "none":
       return;
 
-    // 静的エクスポートには Node のサーバーがなく、server-cookie はブラウザ cookie に落ちる（書き込みの意味は同じ）。
+    // Static exports have no Node server, so server-cookie degrades to a browser cookie (write semantics are equivalent).
     case "server-cookie":
     case "client-cookie":
       setClientCookie(key, value);

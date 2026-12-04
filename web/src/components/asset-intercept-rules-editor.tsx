@@ -7,26 +7,30 @@ import { PlusIcon, Trash2Icon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
+import { useLiveTranslation } from "@/i18n/use-live-translation";
 import type { AssetInterceptKind, AssetInterceptRuleInput } from "@/lib/types";
 
-// NativeSelect（ネイティブの <select>）を使う。shadcn Select は使わない。この編集は Sheet のドロワー内で使う。
-// shadcn Select のドロップダウンは body へ portal され、外側クリックがドロワーの「外側クリックで閉じる」を誤って発火する。ネイティブのドロップダウンにこの問題はない。
+// Using NativeSelect (a native <select>) instead of the shadcn Select: this editor is used
+// inside a Sheet drawer, and the shadcn Select's dropdown portals to body, so clicking
+// outside it would trigger the drawer's "close on click outside" and dismiss it by mistake;
+// the native dropdown has no such problem.
 export const ASSET_INTERCEPT_KIND_OPTIONS: {
   value: AssetInterceptKind;
   label: string;
   placeholder: string;
 }[] = [
-  { value: "exact_domain", label: "ドメイン(完全一致)", placeholder: "example.gov.cn" },
-  { value: "exact_ip", label: "IP(完全一致)", placeholder: "203.0.113.10" },
-  { value: "exact_url", label: "URL(完全一致)", placeholder: "https://example.com/login" },
-  { value: "fuzzy_domain", label: "ドメイン(あいまい一致)", placeholder: ".gov.cn" },
-  { value: "fuzzy_ip", label: "IP(あいまい一致)", placeholder: "203.0.113." },
-  { value: "fuzzy_url", label: "URL(あいまい一致)", placeholder: "/admin" },
-  { value: "cidr", label: "CIDR ブロック", placeholder: "192.168.0.0/16" },
+  { value: "exact_domain", label: "Domain (exact)", placeholder: "example.gov.cn" },
+  { value: "exact_ip", label: "IP (exact)", placeholder: "203.0.113.10" },
+  { value: "exact_url", label: "URL (exact)", placeholder: "https://example.com/login" },
+  { value: "fuzzy_domain", label: "Domain (fuzzy)", placeholder: ".gov.cn" },
+  { value: "fuzzy_ip", label: "IP (fuzzy)", placeholder: "203.0.113." },
+  { value: "fuzzy_url", label: "URL (fuzzy)", placeholder: "/admin" },
+  { value: "cidr", label: "CIDR range", placeholder: "192.168.0.0/16" },
 ];
 
-// AssetInterceptRulesEditor は「インターセプト/許可ルール」の制御された複数行編集領域である（インターセプト block / 許可 allow +
-// 種別 + 一致内容 + メモ）。永続化は持たない。いつ送るかは親コンポーネントが決める。
+// AssetInterceptRulesEditor is the controlled multi-row editing area for
+// "intercept/allow rules" (block/allow + kind + match pattern + note). It does not persist
+// anything itself — the parent component decides when to submit.
 export function AssetInterceptRulesEditor({
   value,
   onChange,
@@ -34,6 +38,7 @@ export function AssetInterceptRulesEditor({
   value: AssetInterceptRuleInput[];
   onChange: (v: AssetInterceptRuleInput[]) => void;
 }) {
+  const { t: translate } = useLiveTranslation();
   function update(i: number, patch: Partial<AssetInterceptRuleInput>) {
     onChange(value.map((r, idx) => (idx === i ? { ...r, ...patch } : r)));
   }
@@ -48,38 +53,41 @@ export function AssetInterceptRulesEditor({
       {value.map((r, i) => {
         const ph = ASSET_INTERCEPT_KIND_OPTIONS.find((o) => o.value === r.kind)?.placeholder ?? "";
         return (
-          // biome-ignore lint/suspicious/noArrayIndexKey: 行に安定した id がない。インデックスで制御すればよい
+          // biome-ignore lint/suspicious/noArrayIndexKey: rows have no stable id, index-based control is fine
           <div key={i} className="flex items-center gap-2">
             <NativeSelect
               size="sm"
-              className="w-[84px] shrink-0"
+              className="w-[100px] shrink-0"
+              aria-label={translate("taskUI.assetRule.action")}
               value={r.action}
               onChange={(e) => update(i, { action: e.target.value as "block" | "allow" })}
             >
-              <NativeSelectOption value="block">ブロック</NativeSelectOption>
-              <NativeSelectOption value="allow">許可</NativeSelectOption>
+              <NativeSelectOption value="block">{translate("taskUI.assetRule.block")}</NativeSelectOption>
+              <NativeSelectOption value="allow">{translate("taskUI.assetRule.allow")}</NativeSelectOption>
             </NativeSelect>
             <NativeSelect
               size="sm"
               className="w-[120px] shrink-0"
+              aria-label={translate("taskUI.assetRule.kind")}
               value={r.kind}
               onChange={(e) => update(i, { kind: e.target.value as AssetInterceptKind })}
             >
               {ASSET_INTERCEPT_KIND_OPTIONS.map((o) => (
                 <NativeSelectOption key={o.value} value={o.value}>
-                  {o.label}
+                  {translate(`taskUI.assetRule.${o.value}`)}
                 </NativeSelectOption>
               ))}
             </NativeSelect>
             <Input
               className="flex-1"
+              aria-label={translate("taskUI.assetRule.pattern")}
               placeholder={ph}
               value={r.pattern}
               onChange={(e) => update(i, { pattern: e.target.value })}
             />
             <Input
               className="w-[120px] shrink-0"
-              placeholder="メモ(任意)"
+              placeholder={translate("taskUI.assetRule.noteOptional")}
               value={r.note}
               onChange={(e) => update(i, { note: e.target.value })}
             />
@@ -88,6 +96,7 @@ export function AssetInterceptRulesEditor({
               size="icon"
               variant="ghost"
               className="text-destructive hover:text-destructive size-8 shrink-0"
+              aria-label={translate("taskUI.assetRule.remove")}
               onClick={() => remove(i)}
             >
               <Trash2Icon className="size-4" />
@@ -96,7 +105,7 @@ export function AssetInterceptRulesEditor({
         );
       })}
       <Button type="button" size="sm" variant="outline" className="w-fit" onClick={add}>
-        <PlusIcon className="size-4" /> 1 件追加
+        <PlusIcon className="size-4" /> {translate("taskUI.assetRule.add")}
       </Button>
     </div>
   );

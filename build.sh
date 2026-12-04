@@ -29,19 +29,19 @@ die() { printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 
 usage() {
   cat <<'EOF'
-使い方:
-  ./build.sh                         今の OS とアーキテクチャをビルドする
-  ./build.sh --target linux/amd64   指定した 1 つの対象をビルドする
-  ./build.sh --release               対応する対象をすべてビルドしてパッケージ化する
+Usage:
+  ./build.sh                         Build for the current OS and architecture
+  ./build.sh --target linux/amd64   Build a single specified target
+  ./build.sh --release               Build and package all supported targets
 
-オプション:
-  --release              Linux、macOS、Windows の amd64/arm64 をビルドして zip を作る
-  --target OS/ARCH       対象を 1 つ指定する。例: windows/amd64
-  --upx                  UPX でバイナリを圧縮する（一部の Linux 環境と相性が悪いことがある）
-  --no-compress          UPX を使わず、Go のリンカで削ったうえで zip だけを圧縮する
-  --help                 ヘルプを表示する
+Options:
+  --release              Build Linux, macOS, and Windows amd64/arm64 targets and create zips
+  --target OS/ARCH       Set a single target, e.g. windows/amd64
+  --upx                  Force UPX binary compression (may affect compatibility in some Linux environments)
+  --no-compress          Do not use UPX; rely on the Go linker and zip compression only
+  --help                 Show help
 
-複数対象の一覧は ARTEX_TARGETS で上書きできる。例:
+The multi-target list can be overridden via ARTEX_TARGETS, e.g.:
   ARTEX_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
 EOF
 }
@@ -59,7 +59,7 @@ while [ "$#" -gt 0 ]; do
       shift
       ;;
     --target)
-      [ "$#" -ge 2 ] || die "--target には OS/ARCH が必要です"
+      [ "$#" -ge 2 ] || die "--target requires an OS/ARCH argument"
       target_arg="$2"
       case "$target_arg" in
         */*)
@@ -67,7 +67,7 @@ while [ "$#" -gt 0 ]; do
           ARTEX_TARGET_ARCH="${target_arg##*/}"
           ARTEX_TARGETS="$target_arg"
           ;;
-        *) die "対象は OS/ARCH です。例: linux/amd64" ;;
+        *) die "target must be OS/ARCH, e.g. linux/amd64" ;;
       esac
       shift 2
       ;;
@@ -83,11 +83,11 @@ while [ "$#" -gt 0 ]; do
       usage
       exit 0
       ;;
-    *) die "不明な引数です: $1（--help で使い方を表示します）" ;;
+    *) die "unknown argument: $1 (use --help for usage)" ;;
   esac
 done
 
-command -v go >/dev/null 2>&1 || die "Go が見つかりません（このプロジェクトには Go 1.26 以上が必要です）"
+command -v go >/dev/null 2>&1 || die "Go not found (the project needs Go 1.26 or newer)"
 
 ARTEX_GOSUMDB="${ARTEX_GOSUMDB:-sum.golang.org}"
 if [ -z "${ARTEX_BUILD_VERSION:-}" ]; then
@@ -112,16 +112,16 @@ else
 fi
 
 if [ "${ARTEX_SKIP_FRONTEND:-0}" = "1" ]; then
-  [ -d server/webui/dist ] || die "ARTEX_SKIP_FRONTEND=1 ですが server/webui/dist がありません"
+  [ -d server/webui/dist ] || die "ARTEX_SKIP_FRONTEND=1 but server/webui/dist does not exist"
 else
-  command -v npm >/dev/null 2>&1 || die "npm が見つかりません（フロントの静的ビルドには Node.js と npm が必要です）"
-  command -v rsync >/dev/null 2>&1 || die "rsync が見つかりません"
-  info "フロントの静的ファイルをビルドします"
+  command -v npm >/dev/null 2>&1 || die "npm not found (the frontend static build needs Node.js/npm)"
+  command -v rsync >/dev/null 2>&1 || die "rsync not found"
+  info "Building frontend static assets"
   if [ "${ARTEX_SKIP_NPM_CI:-0}" != "1" ]; then
     (cd web && npm ci)
   fi
   (cd web && npm run build:static)
-  info "フロントのファイルを server/webui/dist へ同期します"
+  info "Syncing frontend assets to server/webui/dist"
   mkdir -p server/webui/dist
   rsync -a --delete web/out/ server/webui/dist/
 fi
@@ -131,18 +131,18 @@ compress_binary() {
   goos="$2"
   case "$ARTEX_COMPRESS" in
     0|off|false|none)
-      info "UPX をスキップします: $binary"
+      info "Skipping UPX: $binary"
       return 0
       ;;
     auto|required|true|1) ;;
-    *) die "ARTEX_COMPRESS は off、auto、required のいずれかです" ;;
+    *) die "ARTEX_COMPRESS must be off, auto, or required" ;;
   esac
 
   if ! command -v upx >/dev/null 2>&1; then
     if [ "$ARTEX_COMPRESS" = "required" ]; then
-      die "ARTEX_COMPRESS=required ですが upx が見つかりません"
+      die "ARTEX_COMPRESS=required but upx was not found"
     fi
-    warn "upx が見つからないため、リンカで圧縮した結果を残します: $binary"
+    warn "upx not found; keeping the linker-compressed result: $binary"
     return 0
   fi
 
@@ -152,13 +152,13 @@ compress_binary() {
   # shellcheck disable=SC2086
   if ! upx $upx_args -- "$binary"; then
     if [ "$ARTEX_COMPRESS" = "required" ]; then
-      die "UPX の圧縮に失敗しました: $binary"
+      die "UPX compression failed: $binary"
     fi
-    warn "UPX がこの形式に対応していないため、未圧縮のバイナリを残します: $binary"
+    warn "UPX does not support this target format; keeping the uncompressed binary: $binary"
     return 0
   fi
   after=$(wc -c < "$binary" | tr -d ' ')
-  ok "UPX の圧縮が完了しました: $binary (${before} -> ${after} bytes)"
+  ok "UPX compression complete: $binary (${before} -> ${after} bytes)"
 }
 
 package_binary() {
@@ -169,12 +169,13 @@ package_binary() {
   package_root="${ARTEX_PACKAGE_DIR}/${package_name}"
   archive="${ARTEX_PACKAGE_DIR}/${package_name}.zip"
 
-  command -v zip >/dev/null 2>&1 || die "パッケージ化には zip が必要です"
+  command -v zip >/dev/null 2>&1 || die "packaging requires zip"
   rm -rf "$package_root" "$archive"
   mkdir -p "$package_root"
   cp "$binary" "$package_root/"
-  # 起動スクリプトが正式な入口です。画面のワンクリック更新は、プロセス終了後にこのスクリプトが再度起動します。
-  # artex 本体を直接実行すると、更新後に二度と起動できません。対象 OS のスクリプトだけを同梱します。
+  # The supervisor startup script is the official entry point: the one-click update in the UI relies on it
+  # to restart the process after exit. Running the artex binary directly would leave it down after an update.
+  # Ship only the variant matching the target OS.
   if [ "$goos" = "windows" ]; then
     cp start.bat "$package_root/"
   else
@@ -186,20 +187,20 @@ package_binary() {
   if [ -f README.md ]; then cp README.md "$package_root/"; fi
   (cd "$ARTEX_PACKAGE_DIR" && zip -q -r -9 "$(basename "$archive")" "$(basename "$package_root")")
   rm -rf "$package_root"
-  ok "リリースアーカイブ: $archive"
+  ok "Release archive: $archive"
 }
 
 build_target() {
   target="$1"
   case "$target" in
     */*) ;;
-    *) die "無効な対象です: $target（OS/ARCH である必要があります）" ;;
+    *) die "invalid target: $target (must be OS/ARCH)" ;;
   esac
   goos="${target%%/*}"
   goarch="${target##*/}"
   case "$goos" in
     linux|darwin|windows) ;;
-    *) die "未対応の OS です: $goos（対応しているのは linux、darwin、windows です）" ;;
+    *) die "unsupported OS: $goos (supported: linux, darwin, windows)" ;;
   esac
 
   binary_name="artex"
@@ -211,7 +212,7 @@ build_target() {
   fi
   mkdir -p "$(dirname "$output")"
 
-  info "${goos}/${goarch} をビルドします。バージョン ${ARTEX_BUILD_VERSION}"
+  info "Building ${goos}/${goarch}, version ${ARTEX_BUILD_VERSION}"
   GOSUMDB="$ARTEX_GOSUMDB" \
   CGO_ENABLED=0 \
   GOOS="$goos" \
@@ -226,7 +227,7 @@ build_target() {
   compress_binary "$output" "$goos"
   if command -v file >/dev/null 2>&1; then file "$output"; fi
   if [ "$ARTEX_PACKAGE" = "1" ]; then package_binary "$output" "$goos" "$goarch"; fi
-  ok "ビルドが完了しました: $output"
+  ok "Build complete: $output"
 }
 
 write_checksums() {
@@ -237,10 +238,10 @@ write_checksums() {
   elif command -v shasum >/dev/null 2>&1; then
     (cd "$ARTEX_PACKAGE_DIR" && for archive in *.zip; do shasum -a 256 "$archive"; done > "$(basename "$checksum_file")")
   else
-    warn "sha256sum も shasum も見つからないため、SHA256SUMS をスキップします"
+    warn "sha256sum or shasum not found; skipping SHA256SUMS"
     return 0
   fi
-  ok "チェックサムファイル: $checksum_file"
+  ok "Checksum file: $checksum_file"
 }
 
 mkdir -p "$ARTEX_OUTPUT_DIR"
@@ -250,7 +251,7 @@ old_ifs="$IFS"
 IFS=','
 read -r -a targets <<< "$ARTEX_TARGETS"
 IFS="$old_ifs"
-[ "${#targets[@]}" -gt 0 ] || die "ARTEX_TARGETS は空にできません"
+[ "${#targets[@]}" -gt 0 ] || die "ARTEX_TARGETS cannot be empty"
 for target in "${targets[@]}"; do
   target="${target//[[:space:]]/}"
   [ -n "$target" ] || continue
@@ -259,5 +260,5 @@ done
 
 if [ "$ARTEX_PACKAGE" = "1" ]; then
   write_checksums
-  info "リリースパッケージの出力先: $ARTEX_PACKAGE_DIR"
+  info "Release packages written to: $ARTEX_PACKAGE_DIR"
 fi

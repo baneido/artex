@@ -22,25 +22,29 @@ const (
 	jwtTTL         = 7 * 24 * time.Hour
 	keyChars       = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
-	// 下限は setup ページのフロントの検証と揃える。検証をフロントだけに置くのは、置いていないのと同じで、API を直接呼べば
-	// 迂回できる。上限は bcrypt のハードな制限で、72 バイトを超えると GenerateFromPassword は
-	// ErrPasswordTooLong を返す。先に止めた方が、意味の分からない「パスワードの暗号化に失敗しました」をユーザーに返すよりよい。
+	// The lower bound matches the frontend validation on the setup page: validating only
+	// in the frontend is no validation at all, since hitting the API directly bypasses
+	// it. The upper bound is bcrypt's hard limit: beyond 72 bytes GenerateFromPassword
+	// returns ErrPasswordTooLong, and rejecting early beats handing the user an opaque
+	// "password hashing failed".
 	minPasswordRunes = 8
 	maxPasswordBytes = 72
 )
 
-// errDataSourceUnavailable は、パスワードの読み取りに失敗したときの共通の応答である。これらの handler は
-// 「読めない」を「未設定」と扱ってはいけない。authInit は以前、データベースのエラーで通してしまい、未認証のリクエストが
-// 既存の管理者パスワードを上書きした。
-const errDataSourceUnavailable = "データソースを一時的に利用できません。しばらくしてから再試行してください"
+// errDataSourceUnavailable is the uniform reply when a password-related read fails.
+// These handlers must never treat "could not read" as "not set": authInit once let
+// requests through on a database error for exactly that reason, allowing an
+// unauthenticated request to overwrite the existing admin password.
+const errDataSourceUnavailable = "data source temporarily unavailable, please try again later"
 
-// validatePassword は、通るときは空文字を返し、それ以外はユーザーにそのまま見せられる日本語の理由を返す。
+// validatePassword returns an empty string on success, otherwise a reason that can be
+// shown to the user as-is.
 func validatePassword(pw string) string {
 	if utf8.RuneCountInString(pw) < minPasswordRunes {
-		return fmt.Sprintf("パスワードは %d 文字以上で入力してください", minPasswordRunes)
+		return fmt.Sprintf("password must be at least %d characters", minPasswordRunes)
 	}
 	if len(pw) > maxPasswordBytes {
-		return fmt.Sprintf("パスワードは %d バイト以内で入力してください", maxPasswordBytes)
+		return fmt.Sprintf("password must not exceed %d bytes", maxPasswordBytes)
 	}
 	return ""
 }
@@ -60,7 +64,7 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 			if data, rerr := os.ReadFile(legacy); rerr == nil {
 				if werr := os.WriteFile(path, data, 0o600); werr == nil {
 					_ = os.Remove(legacy)
-					log.Printf("[auth] JWT key を %s から %s へ移しました（閲覧できる作業領域の外です）", legacy, path)
+					log.Printf("[auth] JWT key migrated from %s to %s (moved out of the browsable workspace)", legacy, path)
 				}
 			}
 		}
@@ -79,7 +83,7 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 	if err := os.WriteFile(path, buf, 0600); err != nil {
 		return nil, fmt.Errorf("write jwt key: %w", err)
 	}
-	log.Printf("[auth] 新しい JWT key を %s に書き込みました", path)
+	log.Printf("[auth] new JWT key written to %s", path)
 	return buf, nil
 }
 
@@ -116,21 +120,21 @@ func extractToken(r *http.Request) string {
 }
 
 // requireAuth wraps h with JWT validation.
-// /api/auth/* and /api/health are exempt.
+// /api/auth/*, /api/health and the Basic Auth gate check are exempt.
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" {
+		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" || p == "/api/basic-auth/check" {
 			h.ServeHTTP(w, r)
 			return
 		}
 		tok := extractToken(r)
 		if tok == "" {
-			writeErr(w, 401, "未認証")
+			writeProductError(w, 401, "unauthorized", "unauthorized", nil)
 			return
 		}
 		if !verifyJWT(tok, s.jwtKey) {
-			writeErr(w, 401, "token が無効か、期限切れです")
+			writeProductError(w, 401, "token_expired", "token is invalid or expired", nil)
 			return
 		}
 		h.ServeHTTP(w, r)
@@ -138,9 +142,9 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 }
 
 // GET /api/auth/status — reports whether the admin password has been initialised.
-// 読み取り失敗は initialized:false にせず 503 を返す。フロントは initialized:false のときユーザーを
-// /setup へ送りパスワードを設定させる（login/page.tsx）。データベース障害を 200 にすると、ユーザーを
-// 既存パスワードの上書きへ進めてしまう。
+// A read failure must return 503, not initialized:false: on initialized:false the
+// frontend sends the user to /setup to set a password (login/page.tsx), so wrapping a
+// database fault as a 200 pushes the user toward overwriting the existing password.
 func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -148,7 +152,7 @@ func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	hash, _, err := pg.GetSetting(authPassKey)
 	if err != nil {
-		writeErr(w, 503, errDataSourceUnavailable)
+		writeProductError(w, 503, "data_unavailable", errDataSourceUnavailable, nil)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"initialized": hash != ""})
@@ -162,44 +166,47 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	}
 	existing, _, err := pg.GetSetting(authPassKey)
 	if err != nil {
-		writeErr(w, 503, errDataSourceUnavailable)
+		writeProductError(w, 503, "data_unavailable", errDataSourceUnavailable, nil)
 		return
 	}
 	if existing != "" {
-		writeErr(w, 403, "パスワードはすでに設定されています")
+		writeProductError(w, 403, "password_already_set", "password already set", nil)
 		return
 	}
 	var req struct {
 		Password string `json:"password"`
 	}
 	if err := decode(r, &req); err != nil || req.Password == "" {
-		writeErr(w, 400, "パスワードは空にできません")
+		writeProductError(w, 400, "password_required", "password must not be empty", nil)
 		return
 	}
 	if msg := validatePassword(req.Password); msg != "" {
-		writeErr(w, 400, msg)
+		code, params := passwordValidationCode(req.Password)
+		writeProductError(w, 400, code, msg, params)
 		return
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
-		writeErr(w, 500, "パスワードの暗号化に失敗しました")
+		writeProductError(w, 500, "password_hash_failed", "password hashing failed", nil)
 		return
 	}
-	// INSERT ... ON CONFLICT DO NOTHING を使う。upsert にはしない。上の GetSetting は
-	// 早く失敗させる経路にすぎない。本当に「初回だけ設定できる」保証は主キー制約にある。bcrypt は数十ミリ秒かかり、
-	// その間に別のリクエストが先にパスワードを設定できる。読み取りチェック自体も障害で効かなくなる。
+	// Use INSERT ... ON CONFLICT DO NOTHING rather than an upsert: the GetSetting above
+	// is only the fail-fast path, and the real "settable only once" guarantee rests on
+	// the primary-key constraint. bcrypt takes tens of milliseconds, during which another
+	// request may well set the password first, and the read check itself can be defeated
+	// by a fault.
 	inserted, err := pg.InsertSettingIfAbsent(authPassKey, string(hash))
 	if err != nil {
-		writeErr(w, 500, "保存に失敗しました: "+err.Error())
+		writeProductError(w, 500, "save_failed", "save failed: "+err.Error(), nil)
 		return
 	}
 	if !inserted {
-		writeErr(w, 403, "パスワードはすでに設定されています")
+		writeProductError(w, 403, "password_already_set", "password already set", nil)
 		return
 	}
 	tok, err := signJWT(s.jwtKey)
 	if err != nil {
-		writeErr(w, 500, "token の生成に失敗しました")
+		writeProductError(w, 500, "token_failed", "token generation failed", nil)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"token": tok})
@@ -214,7 +221,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !verifyJWT(extractToken(r), s.jwtKey) {
-		writeErr(w, 401, "未認証")
+		writeProductError(w, 401, "unauthorized", "unauthorized", nil)
 		return
 	}
 	var req struct {
@@ -222,37 +229,38 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		NewPassword string `json:"new_password"`
 	}
 	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, "リクエストの形式が正しくありません")
+		writeProductError(w, 400, "invalid_request", "malformed request", nil)
 		return
 	}
 	if req.NewPassword == "" {
-		writeErr(w, 400, "新しいパスワードは空にできません")
+		writeProductError(w, 400, "new_password_required", "new password must not be empty", nil)
 		return
 	}
 	if msg := validatePassword(req.NewPassword); msg != "" {
-		writeErr(w, 400, msg)
+		code, params := passwordValidationCode(req.NewPassword)
+		writeProductError(w, 400, code, msg, params)
 		return
 	}
 	hash, ok, err := pg.GetSetting(authPassKey)
 	if err != nil {
-		writeErr(w, 503, errDataSourceUnavailable)
+		writeProductError(w, 503, "data_unavailable", errDataSourceUnavailable, nil)
 		return
 	}
 	if !ok || hash == "" {
-		writeErr(w, 403, "パスワードが初期化されていません。先にパスワードを設定してください")
+		writeProductError(w, 403, "password_not_initialized", "password not initialized; set a password first", nil)
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.OldPassword)); err != nil {
-		writeErr(w, 401, "現在のパスワードが正しくありません")
+		writeProductError(w, 401, "current_password_incorrect", "current password is incorrect", nil)
 		return
 	}
 	newHash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
 	if err != nil {
-		writeErr(w, 500, "パスワードの暗号化に失敗しました")
+		writeProductError(w, 500, "password_hash_failed", "password hashing failed", nil)
 		return
 	}
 	if err := pg.SetSetting(authPassKey, string(newHash)); err != nil {
-		writeErr(w, 500, "保存に失敗しました: "+err.Error())
+		writeProductError(w, 500, "save_failed", "save failed: "+err.Error(), nil)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
@@ -269,30 +277,37 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 	}
 	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, "リクエストの形式が正しくありません")
+		writeProductError(w, 400, "invalid_request", "malformed request", nil)
 		return
 	}
 	if req.Username != "ARTEX" {
-		writeErr(w, 401, "ユーザー名またはパスワードが正しくありません")
+		writeProductError(w, 401, "invalid_credentials", "incorrect username or password", nil)
 		return
 	}
 	hash, ok, err := pg.GetSetting(authPassKey)
 	if err != nil {
-		writeErr(w, 503, errDataSourceUnavailable)
+		writeProductError(w, 503, "data_unavailable", errDataSourceUnavailable, nil)
 		return
 	}
 	if !ok || hash == "" {
-		writeErr(w, 403, "パスワードが初期化されていません。先にパスワードを設定してください")
+		writeProductError(w, 403, "password_not_initialized", "password not initialized; set a password first", nil)
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)); err != nil {
-		writeErr(w, 401, "ユーザー名またはパスワードが正しくありません")
+		writeProductError(w, 401, "invalid_credentials", "incorrect username or password", nil)
 		return
 	}
 	tok, err := signJWT(s.jwtKey)
 	if err != nil {
-		writeErr(w, 500, "token の生成に失敗しました")
+		writeProductError(w, 500, "token_failed", "token generation failed", nil)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"token": tok})
+}
+
+func passwordValidationCode(password string) (string, map[string]any) {
+	if utf8.RuneCountInString(password) < minPasswordRunes {
+		return "password_too_short", map[string]any{"min": minPasswordRunes}
+	}
+	return "password_too_long", map[string]any{"max": maxPasswordBytes}
 }

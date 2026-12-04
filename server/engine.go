@@ -33,7 +33,7 @@ func dropReason(err error) string {
 	if errors.As(err, &pgErr) {
 		switch pgErr.Code {
 		case "23503":
-			return "fk_violation(23503,親の exploration が存在しない)"
+			return "fk_violation(23503, parent exploration not found)"
 		case "23505":
 			return "unique_violation(23505)"
 		default:
@@ -64,13 +64,15 @@ func preview(s string, n int) string {
 	return string(r)
 }
 
-// model_error（provider/API の故障。LLM 層の瞬間的な再試行を使い切り、またはストリーム開始後に途中で切れた）
-// 終わりの work は「試したが終わっていない」でもなく、本当の失敗でもない。外部の揺れである。デフォルトではこれを永久の
-// blocked として扱うとインテントを 1 件無駄にする。そこでこの終態は追加で数回やり直す。間にバックオフを置き、
-// provider が戻る時間を作る。再試行中に一時停止、終了、キャンセルされたら、すぐ対応する分岐へ譲る。
+// A work that ends in model_error (provider/API fault: the LLM layer's transient retries were
+// exhausted, or the stream broke midway after it had started) is neither "tried but not finished"
+// nor a real failure; it is external jitter. Treating it as permanently blocked by default would
+// throw an intent away for nothing, so this terminal state is re-run a few extra times, backing
+// off between runs to give the provider time to recover; if it is paused/killed/cancelled during
+// the retries it immediately yields to the corresponding branch.
 const (
-	modelErrorRetries      = 2               // model_error の終了後に追加で再試行する回数
-	modelErrorRetryBackoff = 3 * time.Second // 各再試行の前のバックオフ
+	modelErrorRetries      = 2               // extra retries after a model_error ending
+	modelErrorRetryBackoff = 3 * time.Second // backoff before each retry
 	workControlWaitTimeout = 30 * time.Second
 )
 
@@ -111,8 +113,9 @@ type Engine struct {
 	// Every long-lived task goroutine (planner, workers and deadline coordinator)
 	// runs under one task-scoped context. Successful deletion cancels that context,
 	// waits for all goroutines, then releases every task-level Engine reference.
-	runtimeMu sync.Mutex
-	runtimes  map[string]*taskRuntime
+	runtimeMu   sync.Mutex
+	runtimes    map[string]*taskRuntime
+	workerPools sync.Map // taskID -> *taskWorkerPool; each pool serializes claims with resizing
 
 	// per-task execution context: each planner.Plan / worker.Execute runs under it,
 	// so pausing can CANCEL an in-flight run (not just skip the next one). Recreated
@@ -136,21 +139,32 @@ type Engine struct {
 
 	plannerRound sync.Map // taskID -> int, planner round counter (for UI round separators)
 
-	// タスク単位のタイムアウト（docs/タスク単位のタイムアウトと終了処理の設計.md を参照）:
-	settling     sync.Map // taskID -> bool, タスクが終了処理に入った（新しいインテントの割り当てと受け取りを止める）
-	deadline     sync.Map // taskID -> int64 unix, 絶対の締め切り（最初の実行時に記録。0 または未設定は無制限）
-	stamped      sync.Map // taskID -> bool, first_run_at を記録済みか（このプロセスでは 1 回だけ）
-	inflight     sync.Map // taskID -> *int64, 実行中の planner.Plan + worker.Execute の件数（drain に使う）
-	coordStarted sync.Map // taskID -> bool, deadline コーディネーターを起動済みか（Run/reload の重複排除）
+	// Task-level timeout (see the task-level timeout and wrap-up design doc):
+	settling     sync.Map // taskID -> bool, the task has entered the wrap-up sequence (no more dispatching/claiming of new intents)
+	deadline     sync.Map // taskID -> int64 unix, absolute deadline (stamped on first run; 0/absent = unlimited)
+	stamped      sync.Map // taskID -> bool, whether first_run_at has been stamped (only once per process)
+	inflight     sync.Map // taskID -> *int64, count of in-flight planner.Plan + worker.Execute (used for drain)
+	coordStarted sync.Map // taskID -> bool, whether the deadline coordinator has started (dedupes Run/reload)
 
 	// resolve returns a task's dedicated planner/worker (wired by the server as the
 	// authoritative task-router). nil,nil means this task is deliberately unavailable
 	// (for example an exhausted failover chain) — there is no global-pair fallback.
 	resolve              func(t *Task) (*agent.Planner, *agent.Worker)
 	resolveAuthoritative bool
+	workerResolve        func(t *Task, slot WorkerSlot) (*agent.Worker, error)
+	slotState            sync.Map // task/slot -> slotAvailability
+	slotPlans            sync.Map // task -> immutable snapshot of slot name/profile routing
 	// readiness reports whether a global LLM provider is configured — the signal behind
 	// Ready()/the llm_configured indicator. Wired once at startup; nil → not ready.
-	readiness func() bool
+	readiness    func() bool
+	proxyFailure func(taskID string, err error)
+}
+
+func (e *Engine) SetProxyFailureHandler(fn func(string, error)) { e.proxyFailure = fn }
+
+type slotAvailability struct {
+	available bool
+	lastEmit  time.Time
 }
 
 type taskRuntime struct {
@@ -285,6 +299,15 @@ func (e *Engine) StopTask(taskID string) {
 	e.stamped.Delete(taskID)
 	e.inflight.Delete(taskID)
 	e.coordStarted.Delete(taskID)
+	e.slotPlans.Delete(taskID)
+	e.workerPools.Delete(taskID)
+	e.slotState.Range(func(key, _ any) bool {
+		keyText, ok := key.(string)
+		if ok && strings.HasPrefix(keyText, taskID+"/") {
+			e.slotState.Delete(key)
+		}
+		return true
+	})
 	e.deleteMu.Lock()
 	e.deleting.Delete(taskID)
 	e.deleteMu.Unlock()
@@ -387,10 +410,14 @@ func (e *Engine) ActiveLLMCalls(taskID string) int64 {
 func (e *Engine) touch(taskID string) { e.lastAct.Store(taskID, time.Now().Unix()) }
 
 func NewEngine(m *Manager) *Engine {
-	return &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(),
+	e := &Engine{m: m, debounce: 800 * time.Millisecond, bc: NewBroadcaster(),
 		execCancel: map[string]context.CancelCauseFunc{}, execCtx: map[string]context.Context{},
 		work: map[int64]*workExecution{}, steerBox: map[int64][]string{},
 		runtimes: map[string]*taskRuntime{}}
+	if m != nil {
+		m.SetWorkerConfigChangedCallback(e.ReconcileDefaultWorkers)
+	}
+	return e
 }
 
 // registerWork records the cancel for the work currently running intentID.
@@ -435,11 +462,11 @@ func (e *Engine) ControlWork(ctx context.Context, intentID int64, action string)
 	run := e.work[intentID]
 	if run == nil {
 		e.workMu.Unlock()
-		return fmt.Errorf("%w: インテント %d に実行中の work がありません（終了したか、まだ取得されていない可能性があります）", errWorkControlConflict, intentID)
+		return fmt.Errorf("%w: intent %d has no running work at the moment (it may have finished or was never claimed)", errWorkControlConflict, intentID)
 	}
 	if run.action != "" {
 		e.workMu.Unlock()
-		return fmt.Errorf("%w: インテント %d は %s の操作を実行中です", errWorkControlConflict, intentID, run.action)
+		return fmt.Errorf("%w: intent %d is already executing a %s operation", errWorkControlConflict, intentID, run.action)
 	}
 	run.action = action
 	done := run.done
@@ -457,10 +484,10 @@ func (e *Engine) ControlWork(ctx context.Context, intentID int64, action string)
 		return err
 	case <-ctx.Done():
 		e.releaseWorkControl(intentID, run, action)
-		return fmt.Errorf("インテント %d の %s のまとめを待機中: %w", intentID, action, ctx.Err())
+		return fmt.Errorf("waiting for intent %d %s to wrap up: %w", intentID, action, ctx.Err())
 	case <-timer.C:
 		e.releaseWorkControl(intentID, run, action)
-		return fmt.Errorf("インテント %d の %s のまとめを待機中: %w", intentID, action, context.DeadlineExceeded)
+		return fmt.Errorf("waiting for intent %d %s to wrap up: %w", intentID, action, context.DeadlineExceeded)
 	}
 }
 
@@ -482,7 +509,7 @@ func transitionIntentState(store *db.ExplorationStore, intentID int64, expected,
 		return err
 	}
 	if !changed {
-		return fmt.Errorf("%w: インテント %d はすでに %s の状態ではありません", db.ErrIntentStateConflict, intentID, expected)
+		return fmt.Errorf("%w: intent %d is no longer in the %s state", db.ErrIntentStateConflict, intentID, expected)
 	}
 	return nil
 }
@@ -492,13 +519,13 @@ func transitionIntentState(store *db.ExplorationStore, intentID int64, expected,
 // re-plans — no kill. Errors if no work is currently running that intent.
 func (e *Engine) SteerWork(intentID int64, msg string) error {
 	if strings.TrimSpace(msg) == "" {
-		return fmt.Errorf("軌道修正のメッセージは空にできません")
+		return fmt.Errorf("steering message must not be empty")
 	}
 	e.workMu.Lock()
 	running := e.work[intentID] != nil
 	e.workMu.Unlock()
 	if !running {
-		return fmt.Errorf("インテント %d に実行中の work がありません（終了したか、まだ取得されていない可能性があります）", intentID)
+		return fmt.Errorf("intent %d has no running work at the moment (it may have finished or was never claimed)", intentID)
 	}
 	e.steerMu.Lock()
 	e.steerBox[intentID] = append(e.steerBox[intentID], msg)
@@ -527,40 +554,46 @@ func (e *Engine) drainSteer(intentID int64) (string, bool) {
 // before each tool call it drains a queued course-correction (if any) and blocks the
 // call, handing the message back to the model — which re-plans its next step instead
 // of running the tool. No queued message → the guard behaves exactly as before.
-// 空転ターンの続きの実行もここで担う。Stop を参照。
+// It is also responsible for continuing "empty turns"; see Stop.
 type steerHooks struct {
 	inner harness.HookRunner
 	drain func() (string, bool)
-	// nudges は、このインテントへ注入済みの空転の続き回数。上限は limit。ポインタにする。harness が持つのは
-	// steerHooks の値コピーなので、カウントは同じ 1 つを共有する必要がある。
+	// nudges is the number of empty-turn continuations already injected for this intent, capped at
+	// limit. A pointer: the harness holds a value copy of steerHooks, so the count must be shared.
 	nudges *atomic.Int64
-	// limit は空転の続き回数の上限。Engine.emptyTurnNudgeLimit() が「空応答の再試行
-	// 回数」から解釈する。<=0 は介入しない（ユーザーがこの層を明示的にオフにした）。
+	// limit is the cap on empty-turn continuations, resolved by Engine.emptyTurnNudgeLimit() from
+	// the "empty response retry count". <=0 = do not intervene (the user explicitly turned this layer off).
 	limit int
-	// label は "worker-1 · #42" の形。ログ専用。
+	// label looks like "worker-1 · #42" and is only used for logging.
 	label string
 }
 
-// 空転ターン（思考だけで、本文もツール呼び出しもない）の続き回数のデフォルト。SDK の空応答再試行の
-// 組み込みデフォルト（norma/llm/openai.go の emptyResponseRetries）と揃える。2 層は同じ
-// つまみを使い、未設定のときの挙動も揃える。解釈は Engine.emptyTurnNudgeLimit。
+// Default number of continuations for an empty turn (thinking only, with neither text nor a tool
+// call); kept equal to the built-in default of the SDK's empty-response retry
+// (emptyResponseRetries in norma/llm/openai.go) -- the two layers share one knob, so their
+// unconfigured behaviour should line up too. Resolution: see Engine.emptyTurnNudgeLimit.
 //
-// この数は「1 件のインテントの総量」であり、「連続回数」ではない。harness 自身の stopHookActive が
-// 連続空転の押し込みを 1 回に限っている。押し終えたラウンドがまだ空転なら、Stop フックはもう呼ばれず、run はそのまま
-// 終わる。ツールのラウンドが本当に 1 回起きてから、枠が更新される（norma/harness/query.go:534）。この
-// 門が止めるのは「ツール → 空転 → 押す → ツール → 空転」という病的なループで、インテントの予算を使い切らせない。
+// Note that this number is "the total for one intent", not "N in a row": the harness's own
+// stopHookActive already limits consecutive empty turns to a single nudge -- if the turn after the
+// nudge is empty again the Stop hook is not called any more and the run simply ends; the quota is
+// only refreshed once a real tool turn has happened (norma/harness/query.go:534). So what this
+// gate blocks is the pathological loop "tool → empty → nudge → tool → empty", keeping it from
+// burning through the intent budget.
 const defaultEmptyTurnNudges = 2
 
-// emptyTurnNudge は空転ターンへ注入する続きの指示である。
+// emptyTurnNudge is the continuation instruction injected on an empty turn.
 //
-// この種のターンは harness から見ると自然な終了である（stop_reason=end_turn かつ tool_use なし）。5 層の
-// LLM 再試行はどれも当てはまらない。これはエラーではない。モデルが「考え終わったが手を動かしていない」状態である。SDK の空応答再試行も
-// 届かない。空かどうかは「イベントを yield したか」で判断し、思考の増分自体がイベントである（norma/llm/openai.go
-// の SEThinkingDelta）。thinking-only は空にならない。その層はプロンプト全体をそのまま再送する。
-// コンテキストの形で決まる空転に対して再送すると、モデルはもう一度考えるだけである。ここでは指示を 1 件足し、
-// すでに出した思考を持ったまま続けさせる。入力が変わって初めて、違う挙動になる理由がある。
-const emptyTurnNudge = "【空転の通知】前のターンでは思考過程だけを出力し、本文の返答もツール呼び出しもありませんでした。" +
-	"このターンは成果がありません。先ほど考えた次の一手をそのまま実行してください。ツールを呼ぶか、結論の文章を出してください。思考を繰り返さないでください。"
+// To the harness such a turn is a natural end (stop_reason=end_turn with no tool_use), and none
+// of the five LLM retry layers applies -- it is not an error, the model "finished thinking but
+// did not act". The SDK's empty-response retry cannot reach it either: it judges emptiness by
+// "was any event yielded", and a thinking delta is itself an event (SEThinkingDelta in
+// norma/llm/openai.go), so thinking-only does not count as empty. Besides, that layer resends the
+// whole prompt verbatim, and for an empty turn determined by the shape of the context a resend
+// only makes the model think it all over again. Here an instruction is appended instead, so the
+// model continues from the thinking it already produced; only a changed input gives it a reason
+// to behave differently.
+const emptyTurnNudge = "[Empty-turn reminder] Your previous turn only output your thinking: you gave no text reply and called no tool, " +
+	"so that turn produced nothing. Go straight to the next step you just decided on: either call a tool or write out your conclusion. Do not repeat your thinking."
 
 // isThinkingOnlyTurn reports whether the latest assistant turn produced neither
 // text nor a tool call — i.e. the model spent the whole round thinking.
@@ -577,8 +610,8 @@ func isThinkingOnlyTurn(messages []llm.Message) bool {
 
 func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
 	if msg, ok := h.drain(); ok {
-		return true, "【プランナーからの即時の修正】" + msg +
-			"\n（これはプランナーからこのインテントへの即時の指示です。今回のツール呼び出しは実行していません。これに合わせて次の一手を調整してください。今の方針と衝突する場合は、この指示に従ってください。）", nil
+		return true, "[Real-time steering from the Planner] " + msg +
+			"\n(This is an immediate instruction from the Planner for this intent; this tool call was NOT executed, so adjust your next step accordingly. If it conflicts with what you currently intend to do, this instruction takes precedence.)", nil
 	}
 	if h.inner != nil {
 		return h.inner.PreToolUse(ctx, name, input)
@@ -592,10 +625,11 @@ func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result 
 	}
 }
 
-// Stop は guard の元の意味の上に、「空転ターン」の続きを 1 層足す。モデルが思考だけを出し、本文も
-// ツールも呼ばなかったとき、harness は自然な終了として空の summary で終わらせる（query.go の
-// ReasonCompleted + asst.Text()）。まだ終わっていないインテントが途中で切れる。このとき
-// 続きの指示を 1 件注入し、モデルに既存の思考を持たせたまま先へ進ませる。
+// Stop adds an "empty turn" continuation layer on top of the guard's original semantics: when the
+// model only output thinking, with neither text nor a tool call, the harness treats it as a
+// natural end and finishes with an empty summary (ReasonCompleted + asst.Text() in query.go), so
+// an intent that was not actually finished breaks off halfway. In that case a continuation
+// instruction is injected so the model carries on from its existing thinking.
 func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []string, string) {
 	var (
 		prevent  bool
@@ -605,17 +639,18 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 	if h.inner != nil {
 		prevent, blocking, msg = h.inner.Stop(ctx, messages)
 	}
-	// inner がすでにハードストップを決めた、または自分の続きメッセージを注入する → それを尊重し、重ねない。
-	// limit<=0 は、ユーザーが「空応答の再試行回数」を -1 にしたとき。この層を明示的にオフにしたという意味である。
+	// inner already decided to hard-stop, or already wants to inject its own continuation message →
+	// respect it and do not stack. limit<=0 = the user set the "empty response retry count" to -1,
+	// i.e. explicitly turned this layer off.
 	if prevent || len(blocking) > 0 || h.nudges == nil || h.limit <= 0 || !isThinkingOnlyTurn(messages) {
 		return prevent, blocking, msg
 	}
 	n := h.nudges.Add(1)
 	if n > int64(h.limit) {
-		log.Printf("[work %s] 空転ターン（思考のみ。本文もツールもなし）が継続上限 %d に達したため、終了を許可します", h.label, h.limit)
+		log.Printf("[work %s] empty turn (thinking only, no text, no tool) reached the continuation limit %d, letting the run finish", h.label, h.limit)
 		return prevent, blocking, msg
 	}
-	log.Printf("[work %s] 空転ターン（思考のみ。本文もツールもなし）。継続の指示を注入します (%d/%d)", h.label, n, h.limit)
+	log.Printf("[work %s] empty turn (thinking only, no text, no tool), injecting a continuation instruction (%d/%d)", h.label, n, h.limit)
 	return false, []string{emptyTurnNudge}, ""
 }
 
@@ -626,7 +661,7 @@ func (e *Engine) KillWork(intentID int64) error {
 	run := e.work[intentID]
 	e.workMu.Unlock()
 	if run == nil {
-		return fmt.Errorf("インテント %d に実行中の work がありません（終了したか、まだ取得されていない可能性があります）", intentID)
+		return fmt.Errorf("intent %d has no running work at the moment (it may have finished or was never claimed)", intentID)
 	}
 	run.cancel(agent.AbortKilledByPlanner)
 	return nil
@@ -641,9 +676,9 @@ func (e *Engine) emitActivity(t *Task, r db.Activity) db.Activity {
 	id, err := e.appendActivity(t, r)
 	if err != nil {
 		// NO LONGER SILENT: dropping a record breaks command↔result pairing in the
-		// trace — a tool_use whose tool_result was lost shows as "実行中" forever, and
-		// a lost 'result'/'round' record leaves the session with no summary ("要約なし").
-		// Everything needed to原因を分析する goes into ONE error-level line: reason class,
+		// trace — a tool_use whose tool_result was lost shows as "running" forever, and
+		// a lost 'result'/'round' record leaves the session with no summary ("no summary").
+		// Everything needed for root-cause analysis goes into ONE error-level line: reason class,
 		// summary preview, running drop count for this task, and — on the FK case — a
 		// live probe of WHY the parent exploration is unreachable.
 		n := e.bumpDrop(t.ID)
@@ -653,13 +688,13 @@ func (e *Engine) emitActivity(t *Task, r db.Activity) db.Activity {
 		if isFKViolation(err) {
 			storeID := t.Store.ID()
 			if exists, refs, maxID, dErr := e.m.pg.ExplorationDiag(storeID); dErr != nil {
-				diag = fmt.Sprintf(" | FK 診断クエリに失敗しました(store.expID=%d task.ExpID=%d): %v", storeID, t.ExpID, dErr)
+				diag = fmt.Sprintf(" | FK diagnostic query failed (store.expID=%d task.ExpID=%d): %v", storeID, t.ExpID, dErr)
 			} else {
-				diag = fmt.Sprintf(" | FK 診断: store.expID=%d task.ExpID=%d exploration存在=%v それを参照する task 数=%d MAX(exploration.id)=%d",
+				diag = fmt.Sprintf(" | FK diagnostics: store.expID=%d task.ExpID=%d exploration_exists=%v tasks_referencing_it=%d MAX(exploration.id)=%d",
 					storeID, t.ExpID, exists, refs, maxID)
 			}
 		}
-		log.Printf("[activity] task %s のアクティビティを破棄しました（このタスクで累計 %d 件目） worker=%s kind=%s tool=%s tuid=%s reason=%s summary=%q: %v%s",
+		log.Printf("[activity] task %s dropped an activity record (drop #%d for this task) worker=%s kind=%s tool=%s tuid=%s reason=%s summary=%q: %v%s",
 			t.ID, n, r.Worker, r.Kind, r.Tool, r.ToolUseID, dropReason(err), preview(r.Summary, 80), err, diag)
 		e.touch(t.ID)
 		return r
@@ -684,12 +719,12 @@ func (e *Engine) appendActivity(t *Task, r db.Activity) (int64, error) {
 	for attempt := 1; attempt <= 3; attempt++ {
 		if id, err = t.Store.AppendActivity(r); err == nil {
 			if attempt > 1 {
-				log.Printf("[activity] task %s は %d 回目の再試行で書き込めました (worker=%s kind=%s tool=%s)",
+				log.Printf("[activity] task %s write succeeded on retry %d (worker=%s kind=%s tool=%s)",
 					t.ID, attempt, r.Worker, r.Kind, r.Tool)
 			}
 			return id, nil
 		}
-		log.Printf("[activity] task %s の書き込みに失敗しました (%d/3 回目, worker=%s kind=%s tool=%s expID=%d): %v",
+		log.Printf("[activity] task %s write failed (attempt %d/3, worker=%s kind=%s tool=%s expID=%d): %v",
 			t.ID, attempt, r.Worker, r.Kind, r.Tool, t.Store.ID(), err)
 		time.Sleep(time.Duration(attempt) * 25 * time.Millisecond)
 	}
@@ -713,6 +748,37 @@ func (e *Engine) SetAgentResolver(fn func(t *Task) (*agent.Planner, *agent.Worke
 func (e *Engine) SetAuthoritativeAgentResolver(fn func(t *Task) (*agent.Planner, *agent.Worker)) {
 	e.resolve = fn
 	e.resolveAuthoritative = true
+}
+
+func (e *Engine) SetWorkerResolver(fn func(t *Task, slot WorkerSlot) (*agent.Worker, error)) {
+	e.workerResolve = fn
+}
+
+func (e *Engine) reportSlotAvailability(t *Task, slot WorkerSlot, err error) {
+	key := t.ID + "/" + slot.Name
+	now := time.Now()
+	value, loaded := e.slotState.LoadOrStore(key, slotAvailability{available: err == nil, lastEmit: now})
+	state := value.(slotAvailability)
+	if err == nil {
+		if loaded && !state.available {
+			e.slotState.Store(key, slotAvailability{available: true, lastEmit: now})
+			e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: fmt.Sprintf("LLM profile #%d bound to %s is available again; it can resume claiming work", slot.ProfileID, slot.Name)})
+		}
+		return
+	}
+	if loaded && state.available {
+		state.available = false
+		state.lastEmit = now
+		e.slotState.Store(key, state)
+	} else if loaded && now.Sub(state.lastEmit) < 5*time.Minute {
+		return
+	} else {
+		state = slotAvailability{available: false, lastEmit: now}
+		e.slotState.Store(key, state)
+	}
+	summary := fmt.Sprintf("LLM profile #%d bound to %s is unavailable (deleted or invalid); this session stops claiming work and does not fall back to the default model", slot.ProfileID, slot.Name)
+	e.emitActivity(t, db.Activity{Worker: "system", Kind: "text", IsError: true, Summary: summary, Detail: err.Error()})
+	log.Printf("[worker %s] task %s pinned profile #%d unavailable: %v", slot.Name, t.ID, slot.ProfileID, err)
 }
 
 // snapshotFor returns the planner/worker a task should run on, from the task-router
@@ -746,7 +812,6 @@ func (e *Engine) ReadyFor(t *Task) bool {
 // but no-op until an LLM is configured (so a task created while idle picks up
 // automatically once LLM is set from the UI).
 func (e *Engine) Run(ctx context.Context, t *Task) {
-	workers := e.m.Workers()
 	e.deleteMu.RLock()
 	if e.IsDeleting(t.ID) {
 		e.deleteMu.RUnlock()
@@ -757,36 +822,60 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 		t.Notify() // already running — just nudge a planning round
 		return
 	}
-	rt := e.registerTaskRoutines(ctx, t.ID, 1+workers)
+	rt := e.registerTaskRoutines(ctx, t.ID, 1)
+	pool := &taskWorkerPool{runtime: rt, task: t, loops: make(map[string]*workerSlotRuntime)}
+	e.workerPools.Store(t.ID, pool)
 	e.deleteMu.RUnlock()
 	e.touch(t.ID)
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.plannerLoop(loopCtx, t) })
-	for i := 0; i < workers; i++ {
-		name := fmt.Sprintf("work#%d", i+1)
-		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, name) })
-	}
-	e.startDeadlineCoordinator(ctx, t) // タスク単位のタイムアウトタイマー（timeout>0 のときだけ。重複排除）
-	// 「活動中のインテント（open+running）がまったくない」ときだけ、最初の計画を kick する。種インテントのあるタスクでは、種はすでに
-	// open であるか、上で起動した worker が先に claim して running になっている。どちらも「やることがある」ので、一律で
-	// 最初の planner を飛ばす。worker は種インテントを直接受け取って走り、終わったら NotifyDone かハートビートが planner を起こす。
-	// ⚠️ Frontier（open だけを数える）は使えない。worker の受け取り（open→running）とこの確認は競合し、誤って kick する。
-	// 再起動の自動復帰でも running のインテントだけが残ることがあり、同じく飛ばす。
+	e.ReconcileWorkers(t)
+	e.startDeadlineCoordinator(ctx, t) // task-level timeout timer (only when timeout>0; deduplicated)
+	// Kick the first planning round only when there are "no active intents at all (open+running)".
+	// For a task with seed intents the seeds are already open, or were already claimed into running
+	// by the workers just started above -- both count as "there is work to do", so the first planner
+	// round is always skipped: workers claim the seed intents and start right away, and NotifyDone /
+	// the heartbeat wakes the planner once they finish.
+	// ⚠️ Frontier (which only counts open) must not be used: a worker claim (open→running) races with
+	// this check and would cause a spurious kick. On automatic recovery after a restart there may
+	// also be only running intents left, which should be skipped likewise.
 	if has, _ := t.Store.HasActiveIntent(); !has {
 		t.Notify() // kick the first planning round (acted on once LLM is ready)
 	}
 }
 
-// plannerHeartbeatInterval はタスクの planner ハートビート間隔を解釈する。db.CreateTask はすでに正規化している
-// （600 未満は一律 600 に上げる）。ここでもう一度下限を見る。メモリ上の異常値を防ぐ。
+// workerSlotsForTask preserves an explicit task concurrency override. Tasks
+// using the global default inherit its model pools and their pinned profiles.
+func workerSlotsForTask(t *Task, pools []WorkerPool, global int) ([]WorkerSlot, error) {
+	if t != nil && t.lifecycleSnapshot().WorkerCount > 0 {
+		return ExpandWorkerSlots(nil, workerCountForTask(t, global))
+	}
+	return ExpandWorkerSlots(pools, global)
+}
+
+func workerCountForTask(t *Task, global int) int {
+	if t != nil {
+		if count := t.lifecycleSnapshot().WorkerCount; count > 0 {
+			if count > db.MaxTaskWorkerCount {
+				return db.MaxTaskWorkerCount
+			}
+			return count
+		}
+	}
+	return global
+}
+
+// plannerHeartbeatInterval resolves the task's planner heartbeat interval. db.CreateTask already
+// normalizes it (anything below 600 is raised to 600); this is one more safety net against odd
+// in-memory values.
 func plannerHeartbeatInterval(t *Task) time.Duration {
 	sec := t.PlanHeartbeatSeconds
-	if sec < db.MinPlanHeartbeatSeconds { // 下限はデフォルトの 600（10min）
+	if sec < db.MinPlanHeartbeatSeconds { // lower bound = default = 600 (10min)
 		sec = db.MinPlanHeartbeatSeconds
 	}
 	return time.Duration(sec) * time.Second
 }
 
-// resetPlannerTimer は、発火済みかもしれない Timer を安全に再セットする（標準の Stop→drain→Reset）。
+// resetPlannerTimer safely re-arms a Timer that may already have fired (the standard Stop→drain→Reset pattern).
 func resetPlannerTimer(timer *time.Timer, d time.Duration) {
 	if !timer.Stop() {
 		select {
@@ -799,13 +888,15 @@ func resetPlannerTimer(timer *time.Timer, d time.Duration) {
 
 func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	interval := plannerHeartbeatInterval(t)
-	// ハートビートタイマーは loop の入口でセットする。タスクの start から計る。最初の planner を飛ばす seed タスクでも
-	// （Run では frontier が空でなければ最初を kick しない）、ここでブロックし続けても、ハートビートは「タスク start + interval」で
-	// 最初の計画を起こす。その後の起動（エッジまたはハートビート）のたびに再セットする。前回の計画トリガーからの時間である。
+	// The heartbeat timer is armed at loop entry = timed from task start: even for a seed task that
+	// skips the first planner round (Run does not kick the first round when the frontier is non-empty)
+	// and keeps blocking here, the heartbeat still triggers the first planning round at "task start +
+	// interval". After that every wake-up (edge/heartbeat) re-arms it = time since the last planning
+	// trigger of any kind.
 	heartbeat := time.NewTimer(interval)
 	defer heartbeat.Stop()
 
-	// runRound は計画を 1 ラウンド走らせる（debounce のまとめと各 guard を含む）。src はログでトリガー元を分けるためだけに使う。
+	// runRound runs one planning round (including debounce merging + the guards). src is only used to tell trigger sources apart in the logs.
 	runRound := func(src string) {
 		// debounce: coalesce a burst of changes into one planning round
 		timer := time.NewTimer(e.debounce)
@@ -833,45 +924,55 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		if isTerminalStatus(t.lifecycleSnapshot().Status) {
 			return
 		}
-		// タスク単位タイムアウトの終了処理中。普通の起動は捨てる。worker の終了処理の書き戻しも、Resume の Notify も
-		// 通常の計画ラウンドを起こさない。最後の 1 回はコーディネーター（settleTask）が直接駆動し、ここは通らない。
+		// Task-level timeout wrap-up in progress: drop ordinary wake-ups -- worker wrap-up write-backs
+		// and Resume's Notify no longer trigger regular planning rounds; the final round is driven
+		// directly by the coordinator (settleTask) and does not go through here.
 		if e.isSettling(t.ID) {
 			return
 		}
-		// goalless（人手の直接投入）の分岐。open の目標がもうないとき planner は走らない。走ると再判定して
-		// met→cancelExec が、ユーザーがメイン agent から直接投入したインテントを止める。終わるかどうかは frontier が決める。
-		// open/running のインテントが残っていれば running のまま静かに待つ。インテントが全部走り終わったら done にする。
-		// この区間は Go だけで、LLM 呼び出しはなく、計画ラウンドの marker も打たない。
+		// goalless (human direct-submit) branch: when the task has no open goals left the planner does
+		// not run -- if it did it would re-judge met→cancelExec and kill the intents the user submitted
+		// directly through the main agent. Whether to finish is decided by the frontier instead:
+		// open/running intents remain → stay running and wait silently; all intents drained → write done.
+		// The whole section is pure Go, triggers no LLM call and emits no planning-round marker.
 		if open, err := t.Store.HasOpenGoal(); err == nil && !open {
-			t.drainTriggers() // 溜まった done/finding のトリガーを捨てる。goalless の長いセッションで無制限に増えるのを避ける
+			t.drainTriggers() // drop accumulated done/finding triggers to avoid unbounded growth in a long goalless session
 			if active, err := t.Store.HasActiveIntent(); err == nil && !active {
-				// frontier が空で、実行中のインテントもない → 終了処理。Guarded 版で CAS し、並行する
-				// pause/delete/タイムアウト終了処理の状態遷移を踏まないようにする。
+				// Frontier drained and no running intents → wrap up. Use the Guarded variant as a CAS so we
+				// do not trample a concurrent pause/delete/timeout wrap-up state transition.
 				if won, err := e.m.SetTaskStatusGuarded(t.ID, "done"); err != nil {
-					log.Printf("[goalless] task %s の終了処理で done の保存に失敗しました: %v", t.ID, err)
+					log.Printf("[goalless] task %s failed to write done at wrap-up: %v", t.ID, err)
 				} else if won {
 					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
-						Summary: "目標はすべて達成され、直接投入したインテントの実行も終わったため、タスクを終了します"})
+						Summary: "All goals are met and the directly submitted intents have finished; task complete"})
 				}
 			}
-			return // goalless の分岐は planner.Plan に入らない
+			return // the goalless branch never enters planner.Plan
 		}
 		if !e.beginTaskOperation(t.ID) {
 			return
 		}
 		defer e.decInflight(t.ID)
-		e.stampFirstRun(t) // 最初の本計画 → first_run_at を記録し、deadline を計算する（timeout のあるタスクだけ）
+		if err := e.m.StartTaskRunSegment(t.ID); err != nil {
+			log.Printf("[runtime] task %s start segment failed: %v", t.ID, err)
+		}
+		e.stampFirstRun(t) // first real planning → stamp first_run_at + compute the deadline (only for tasks with a timeout)
 		e.touch(t.ID)
-		emit := func(r db.Activity) { e.emitActivity(t, r) }
-		ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; タスクの deadline を付ける
+		emit := func(r db.Activity) {
+			if r.Kind == "tool_result" && r.IsError && e.proxyFailure != nil && isGlobalProxyDialFailure(errors.New(r.Detail+" "+r.Summary)) {
+				e.proxyFailure(t.ID, errors.New(r.Detail+" "+r.Summary))
+			}
+			e.emitActivity(t, r)
+		}
+		ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; carries the task deadline
 		if ectx.Err() != nil || e.IsDeleting(t.ID) {
 			return
 		}
-		log.Printf("[planner] task %s を計画中…(%s がトリガー)", t.ID, src)
+		log.Printf("[planner] task %s planning... (triggered by %s)", t.ID, src)
 		// round marker: each Plan() is one planner round; emit a boundary so the
 		// UI can separate rounds in the transcript (kind='round').
 		e.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
-			Summary: fmt.Sprintf("第 %d ラウンドの計画", e.nextPlannerRound(t.ID))})
+			Summary: fmt.Sprintf("Planning round %d", e.nextPlannerRound(t.ID))})
 		// what fired this round (worker done / finding; may be several — debounce
 		// coalesces a burst; empty for time/heartbeat wakes).
 		triggers := t.drainTriggers()
@@ -881,19 +982,23 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		e.EndLLMCall(t.ID)
 		switch {
 		case err != nil && ectx.Err() == nil:
-			log.Printf("[planner] task %s の計画でエラー: %v", t.ID, err)
-		case met:
-			log.Printf("[planner] task %s は目標達成と判定しました: %s", t.ID, reason)
-			// すべての目標を達成 → タスク状態を done として永続化する（フロントの DTO はこの終態を優先して出す）。
-			if err := e.m.SetTaskStatus(t.ID, "done"); err != nil {
-				log.Printf("[planner] task %s の完了マークの保存に失敗しました: %v", t.ID, err)
+			log.Printf("[planner] task %s planning failed: %v", t.ID, err)
+			if e.proxyFailure != nil && isProxyFailure(err) {
+				e.proxyFailure(t.ID, err)
 			}
-			// タスクを完了と判定した → 実行中の worker をすぐキャンセルする。手元のインテントを走らせても意味がない。
-			// 次の worker ループは終態の門に当たり、新しいインテントを受け取らない。キャンセルされた分は下の「タスクを完了と判定した」分岐へ進み
-			// stopped にする（blocked にはしない）。
+		case met:
+			log.Printf("[planner] task %s judged goals met: %s", t.ID, reason)
+			// All goals met → persist the task status as done (the frontend DTO shows this terminal state first).
+			if err := e.m.SetTaskStatus(t.ID, "done"); err != nil {
+				log.Printf("[planner] task %s failed to persist the done status: %v", t.ID, err)
+			}
+			// The task was judged complete → cancel running workers right away: whatever their current
+			// intents produce no longer matters. On the next worker loop iteration they hit the
+			// terminal-state gate and claim no new intents; the cancelled batch goes through the
+			// "task already complete" branch below and is classified as stopped (not blocked).
 			e.cancelExec(t.ID, agent.AbortGoalMet)
 		default:
-			log.Printf("[planner] task %s の計画が終わりました", t.ID)
+			log.Printf("[planner] task %s planning finished", t.ID)
 		}
 		e.touch(t.ID)
 	}
@@ -903,32 +1008,51 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		case <-ctx.Done():
 			return
 		case <-t.notify:
-			runRound("edge") // worker の終了 / finding / kill / resume / seed の最初のラウンド
+			runRound("edge") // worker finished / finding / kill / resume / seed first round
 		case <-heartbeat.C:
-			// 周期的な保険。デッドロックの保険と、実行中の worker を監督するために起こす（steer/kill）と、周期的な再確認。
+			// Periodic safety net: deadlock fallback + wake up to supervise in-flight workers (steer/kill) + periodic re-check.
 			runRound("heartbeat")
 		}
-		// 起動（エッジまたはハートビート）のたびにハートビートを再セットする。計画のトリガーがあれば、この静置の計測をやり直す。
+		// Re-arm the heartbeat after every wake-up (edge or heartbeat): any planning trigger restarts this idle timer.
 		resetPlannerTimer(heartbeat, interval)
 	}
 }
 
-func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
+func (e *Engine) workerLoop(ctx context.Context, t *Task, slot WorkerSlot, control *workerSlotRuntime) {
+	name := slot.Name
+	idleCtx := control.idleCtx
 	for {
 		select {
-		case <-ctx.Done():
+		case <-idleCtx.Done():
 			return
 		default:
 		}
-		_, worker := e.snapshotFor(t)
+		var worker *agent.Worker
+		var resolveErr error
+		if slot.ProfileID > 0 {
+			if e.workerResolve == nil {
+				resolveErr = errors.New("pinned worker resolver unavailable")
+			} else {
+				worker, resolveErr = e.workerResolve(t, slot)
+				if worker == nil && resolveErr == nil {
+					resolveErr = errors.New("pinned worker resolver returned no worker")
+				}
+			}
+			e.reportSlotAvailability(t, slot, resolveErr)
+			if resolveErr != nil {
+				worker = nil
+			}
+		} else {
+			_, worker = e.snapshotFor(t)
+		}
 		if worker == nil {
-			if sleepCtx(ctx, 1500*time.Millisecond) {
+			if sleepCtx(idleCtx, 1500*time.Millisecond) {
 				return
 			}
 			continue
 		}
 		if e.IsPaused(t.ID) {
-			if sleepCtx(ctx, 1000*time.Millisecond) {
+			if sleepCtx(idleCtx, 1000*time.Millisecond) {
 				return
 			}
 			continue // user-paused: don't claim/execute intents
@@ -937,42 +1061,41 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 			return
 		}
 		if e.isSettling(t.ID) {
-			if sleepCtx(ctx, 1000*time.Millisecond) {
+			if sleepCtx(idleCtx, 1000*time.Millisecond) {
 				return
 			}
-			continue // タスクのタイムアウト終了処理中。新しいインテントは受け取らない（実行中のものは自分で終える。コーディネーターがその drain を待つ）
+			continue // task timeout wrap-up in progress: claim no new intents (running ones wrap up on their own; the coordinator waits for them to drain)
 		}
 		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
-			if sleepCtx(ctx, 1000*time.Millisecond) {
+			if sleepCtx(idleCtx, 1000*time.Millisecond) {
 				return
 			}
-			continue // タスクは終態（done/failed/timeout）。残ったインテントの受け取りを止める。完了後に frontier を空回りさせない
+			continue // task is terminal (done/failed/timeout): stop claiming leftover intents, do not spin on the frontier after completion
 		}
 		if !e.beginTaskOperation(t.ID) {
 			return
 		}
-		claimed := e.runWorkerStep(ctx, t, name, worker)
+		// A resize and the next claim share the pool lock. Once retirement is
+		// requested this loop cannot claim again; execution keeps the task context.
+		control.pool.mu.Lock()
+		var intent *db.Node
+		if idleCtx.Err() == nil {
+			intent = e.claimNext(t, name)
+		}
+		control.pool.mu.Unlock()
+		if intent != nil {
+			log.Printf("[worker %s] task %s claimed intent #%d", name, t.ID, intent.ID)
+			e.runIntent(ctx, t, name, worker, intent, "", "")
+		}
 		e.decInflight(t.ID)
-		if !claimed && sleepCtx(ctx, 800*time.Millisecond) {
+		if intent == nil && sleepCtx(idleCtx, 800*time.Millisecond) {
 			return
 		}
 	}
 }
 
-// runWorkerStep claims one intent from the frontier and fully settles it via
-// runIntent. Returns false when nothing was claimable. The pool worker loop is its
-// only caller.
-func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker *agent.Worker) bool {
-	intent := e.claimNext(t, name)
-	if intent == nil {
-		return false
-	}
-	log.Printf("[worker %s] task %s がインテント #%d を取得しました", name, t.ID, intent.ID)
-	return e.runIntent(ctx, t, name, worker, intent, "", "")
-}
-
 // runIntent executes and fully settles one already-claimed (state=running) intent.
-// Both the pool worker loop (via runWorkerStep) and the human-message handler (via
+// Both the pool worker loop and the human-message handler (via
 // runDetachedIntent, a dedicated goroutine outside the worker pool) call it, so the
 // execute/retry/state-write logic lives in exactly one place. A non-empty message
 // is injected as this turn's input through ExecuteWithMessage; requestID keys the
@@ -981,15 +1104,23 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker
 // cannot observe quiescence between the LLM return and the final DB writes.
 func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *agent.Worker, intent *db.Node, requestID, message string) bool {
 	hasChatMessage := message != ""
-	e.stampFirstRun(t) // 最初の本実行 → first_run_at を記録し、deadline を計算する（timeout のあるタスクだけ）
+	e.stampFirstRun(t) // first real execution → stamp first_run_at + compute the deadline (only for tasks with a timeout)
 	e.touch(t.ID)
-	emit := func(r db.Activity) { e.emitActivity(t, r) }
-	ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; タスクの deadline を付ける
+	emit := func(r db.Activity) {
+		if r.Kind == "tool_result" && r.IsError && e.proxyFailure != nil && isGlobalProxyDialFailure(errors.New(r.Detail+" "+r.Summary)) {
+			e.proxyFailure(t.ID, errors.New(r.Detail+" "+r.Summary))
+		}
+		e.emitActivity(t, r)
+	}
+	ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; carries the task deadline
 	if ectx.Err() != nil || e.IsDeleting(t.ID) {
 		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
-			log.Printf("[worker %s] task %s インテント #%d の取得後ロールバックに失敗しました: %v", name, t.ID, intent.ID, err)
+			log.Printf("[worker %s] task %s intent #%d failed to roll back after claim: %v", name, t.ID, intent.ID, err)
 		}
 		return true
+	}
+	if err := e.m.StartTaskRunSegment(t.ID); err != nil {
+		log.Printf("[runtime] task %s start segment failed: %v", t.ID, err)
 	}
 	// per-work child context so the planner's kill_work can stop just this work.
 	workCtx, workCancel := context.WithCancelCause(ectx)
@@ -1004,8 +1135,8 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	label := fmt.Sprintf("%s · #%d", name, iid)
 	workCtx = intercept.WithTaskContext(workCtx, t.ID, label, taskEmit)
-	// nudges は意図的に model_error のやり直しループの外に置く。空転の続きの上限は「このインテント」の総量で、
-	// 1 ラウンドやり直しても枠をゼロに戻して始め直さない。
+	// nudges is deliberately created outside the model_error re-run loop: the empty-turn continuation
+	// cap is a total for "this intent", and a re-run must not reset the quota.
 	hooks := steerHooks{
 		inner:  t.Guard.Hooks(),
 		drain:  func() (string, bool) { return e.drainSteer(iid) },
@@ -1023,18 +1154,22 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	} else {
 		reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding)
 	}
+	if err != nil && e.proxyFailure != nil && isProxyFailure(err) {
+		e.proxyFailure(t.ID, err)
+	}
 	e.EndLLMCall(t.ID)
-	// model_error の終了 → 追加で数回やり直す（バックオフの後にもう一度）。インテントがまだこの work に属し、タスクが
-	// 一時停止でも終了でもキャンセルでもなく、終了処理にも入っていないときだけ再試行する。そうでなければ対応する分岐へ譲る（終了処理中は
-	// 再試行しない。バックオフが他の worker の穏やかな終了の窓を潰さないようにする）。
+	// Ended in model_error → re-run a few extra times (retry after a backoff). Retry only while the
+	// intent still belongs to this work and the task is not paused/killed/cancelled AND has not
+	// entered wrap-up; otherwise yield to the corresponding branch (no retries during wrap-up, so the
+	// backoff does not eat into other workers' graceful wrap-up window).
 	maxRetries, retryBackoff := e.modelErrorRetryPolicy()
 	for attempt := 1; attempt <= maxRetries &&
 		retryableWorkerModelError(reason, err) &&
 		workCtx.Err() == nil && ectx.Err() == nil && !e.IsPaused(t.ID) && !e.isSettling(t.ID); attempt++ {
-		log.Printf("[worker %s] task %s インテント #%d は model_error で終わりました。%v 後に再試行します (%d/%d)",
+		log.Printf("[worker %s] task %s intent #%d ended in model_error, retrying in %v (%d/%d)",
 			name, t.ID, intent.ID, retryBackoff, attempt, maxRetries)
 		if sleepCtx(workCtx, retryBackoff) {
-			break // バックオフ中にキャンセルされた（終了または一時停止）→ 下の分岐へ渡す
+			break // cancelled during backoff (kill/pause) → handled by the branches below
 		}
 		e.BeginLLMCall(t.ID)
 		if hasChatMessage {
@@ -1068,10 +1203,10 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	if action == "pause" {
 		controlErr = transitionIntentState(t.Store, intent.ID, "running", "paused")
 		if controlErr != nil {
-			log.Printf("[worker %s] task %s インテント #%d の一時停止状態の保存に失敗しました: %v", name, t.ID, intent.ID, controlErr)
+			log.Printf("[worker %s] task %s intent #%d failed to persist the paused state: %v", name, t.ID, intent.ID, controlErr)
 			return true
 		}
-		log.Printf("[worker %s] task %s インテント #%d を一時停止しました", name, t.ID, intent.ID)
+		log.Printf("[worker %s] task %s intent #%d paused", name, t.ID, intent.ID)
 		e.touch(t.ID)
 		return true
 	}
@@ -1081,10 +1216,10 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		// a later cancel can finish cleanup instead of leaving a phantom running row.
 		controlErr = transitionIntentState(t.Store, intent.ID, "running", "paused")
 		if controlErr != nil {
-			log.Printf("[worker %s] task %s インテント #%d のキャンセルバリアの保存に失敗しました: %v", name, t.ID, intent.ID, controlErr)
+			log.Printf("[worker %s] task %s intent #%d failed to persist the cancel fence: %v", name, t.ID, intent.ID, controlErr)
 			return true
 		}
-		log.Printf("[worker %s] task %s インテント #%d を停止しました。キャンセルの後始末を待ちます", name, t.ID, intent.ID)
+		log.Printf("[worker %s] task %s intent #%d stopped, awaiting cancel cleanup", name, t.ID, intent.ID)
 		e.touch(t.ID)
 		return true
 	}
@@ -1093,36 +1228,38 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// conversation from its transcript instead of restarting from scratch.
 	if ectx.Err() != nil && taskExecutionPaused(context.Cause(ectx)) {
 		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
-			log.Printf("[worker %s] task %s インテント #%d はタスク一時停止のロールバックに失敗しました: %v", name, t.ID, intent.ID, err)
+			log.Printf("[worker %s] task %s intent #%d failed to roll back on task pause: %v", name, t.ID, intent.ID, err)
 		}
 		return true
 	}
-	// タスクのタイムアウト終了処理の硬い cancel（pause でも kill でもない）がこの run をキャンセルした → exhausted（終了処理済み）にする。
-	// blocked と誤って付けない。この時点で worker は通常、settlement で結果を書き戻している。
+	// The hard fallback cancel of the task timeout wrap-up (not pause, not kill) cancelled this run →
+	// classify as exhausted (wrapped up), do not mislabel it blocked. By now the worker has usually
+	// written its results back during the settlement phase.
 	if ectx.Err() != nil && e.isSettling(t.ID) {
 		if err := transitionIntentState(t.Store, intent.ID, "running", "exhausted"); err != nil {
-			log.Printf("[worker %s] task %s インテント #%d のタイムアウト終了状態の保存に失敗しました: %v", name, t.ID, intent.ID, err)
+			log.Printf("[worker %s] task %s intent #%d failed to persist the timeout wrap-up state: %v", name, t.ID, intent.ID, err)
 		}
-		log.Printf("[worker %s] task %s インテント #%d はタスクのタイムアウト終了で終わりました(exhausted)。書き戻し %s", name, t.ID, intent.ID, wrote)
+		log.Printf("[worker %s] task %s intent #%d ended by the task timeout wrap-up (exhausted), wrote back %s", name, t.ID, intent.ID, wrote)
 		e.touch(t.ID)
 		return true
 	}
-	// タスクを完了と判定した（done は通常の経路）→ 上の cancelExec がこの run をキャンセルした。インテントの結果に意味はなく、
-	// stopped にする（blocked ではない）。完了したタスクのインテント状態を汚さない。
+	// The task was judged complete (done via the regular path) → the cancelExec above cancelled this
+	// run. The intent's result no longer matters; mark it stopped (not blocked) so the intent states of
+	// a completed task are not polluted.
 	if ectx.Err() != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
 		if err := transitionIntentState(t.Store, intent.ID, "running", "stopped"); err != nil {
-			log.Printf("[worker %s] task %s インテント #%d の終了状態での停止の保存に失敗しました: %v", name, t.ID, intent.ID, err)
+			log.Printf("[worker %s] task %s intent #%d failed to persist the terminal stop: %v", name, t.ID, intent.ID, err)
 		}
-		log.Printf("[worker %s] task %s インテント #%d はタスク完了のため取り消しました(stopped)", name, t.ID, intent.ID)
+		log.Printf("[worker %s] task %s intent #%d cancelled because the task is complete (stopped)", name, t.ID, intent.ID)
 		e.touch(t.ID)
 		return true
 	}
 	// killed by the planner: mark stopped (don't write back results, don't auto-reclaim).
 	if killed {
 		if err := transitionIntentState(t.Store, intent.ID, "running", "stopped"); err != nil {
-			log.Printf("[worker %s] task %s インテント #%d の planner 停止の保存に失敗しました: %v", name, t.ID, intent.ID, err)
+			log.Printf("[worker %s] task %s intent #%d failed to persist the planner stop: %v", name, t.ID, intent.ID, err)
 		}
-		log.Printf("[worker %s] task %s インテント #%d を停止しました(stopped)", name, t.ID, intent.ID)
+		log.Printf("[worker %s] task %s intent #%d killed (stopped)", name, t.ID, intent.ID)
 		e.touch(t.ID)
 		t.Notify()
 		return true
@@ -1130,27 +1267,28 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	if err != nil {
 		log.Printf("[worker %s] intent %d: %v", name, intent.ID, err)
 	}
-	// terminal の振り分け。ステップ上限に当たることと完了は同じではない。max_turns→exhausted（プランナーは、この方向を
-	// 試したが本当には終わっていないので角度を変える必要があると知る。カバー済みとして永久に飛ばさない）。エラー→blocked。正常→done。
+	// Terminal triage: hitting the step limit ≠ done. max_turns→exhausted (so the Planner knows this
+	// direction was tried but not really finished and needs another angle, rather than treating it as
+	// covered and skipping it forever); error→blocked; normal→done.
 	state := "done"
 	switch {
 	case err != nil:
 		state = "blocked"
 	case reason == harness.ReasonMaxTurns:
 		state = "exhausted"
-		log.Printf("[worker %s] intent %d はステップ上限に達しました(exhausted)。今回の書き戻し %s", name, intent.ID, wrote)
+		log.Printf("[worker %s] intent %d hit the step limit (exhausted), wrote back %s this run", name, intent.ID, wrote)
 	case reason == harness.ReasonTimeout:
 		state = "exhausted"
-		log.Printf("[worker %s] intent %d は実行タイムアウトです(exhausted)。終了処理のあと書き戻し %s", name, intent.ID, wrote)
+		log.Printf("[worker %s] intent %d run timed out (exhausted), wrote back %s after wrap-up", name, intent.ID, wrote)
 	}
 	if state == "blocked" && isTaskLLMChainExhausted(err) {
 		_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedLLMQuota)
 	} else {
 		if stateErr := transitionIntentState(t.Store, intent.ID, "running", state); stateErr != nil {
-			log.Printf("[worker %s] task %s インテント #%d の終了状態 %s の保存に失敗しました: %v", name, t.ID, intent.ID, state, stateErr)
+			log.Printf("[worker %s] task %s intent #%d failed to persist terminal state %s: %v", name, t.ID, intent.ID, state, stateErr)
 		}
 	}
-	log.Printf("[worker %s] task %s インテント #%d が終了しました: %s (書き戻し %s)", name, t.ID, intent.ID, state, wrote)
+	log.Printf("[worker %s] task %s intent #%d finished: %s (wrote back %s)", name, t.ID, intent.ID, state, wrote)
 	e.touch(t.ID)
 	t.NotifyDone(intent.ID) // results changed the graph -> wake the planner (with the just-finished intent id)
 	return true
@@ -1178,10 +1316,6 @@ func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64,
 			e.decInflight(t.ID)
 		}
 	}()
-	_, worker := e.snapshotFor(t)
-	if worker == nil {
-		return fmt.Errorf("worker はまだ準備できていません")
-	}
 	node, err := t.Store.GetNode(intentID)
 	if err != nil {
 		return err
@@ -1189,12 +1323,36 @@ func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64,
 	if node == nil || node.Kind != db.KindIntent {
 		return fmt.Errorf("intent not found")
 	}
+	owner := node.Owner
+	var worker *agent.Worker
+	if value, ok := e.slotPlans.Load(t.ID); ok {
+		if plan, ok := value.(map[string]int64); ok {
+			if profileID, pinned := plan[owner]; pinned && profileID > 0 {
+				if e.workerResolve == nil {
+					return fmt.Errorf("the intent's LLM profile #%d is unavailable: pinned worker resolver unavailable", profileID)
+				}
+				worker, err = e.workerResolve(t, WorkerSlot{Name: owner, ProfileID: profileID})
+				if err != nil || worker == nil {
+					if err == nil {
+						err = errors.New("worker resolver returned no worker")
+					}
+					return fmt.Errorf("the intent's LLM profile #%d is unavailable: %w", profileID, err)
+				}
+			}
+		}
+	}
+	if worker == nil {
+		_, worker = e.snapshotFor(t)
+		if worker == nil {
+			return fmt.Errorf("worker is not ready yet")
+		}
+	}
 	changed, err := t.Store.CompareAndSetIntentState(intentID, "paused", "running")
 	if err != nil {
 		return err
 	}
 	if !changed {
-		return fmt.Errorf("%w: インテントはすでに paused の状態ではありません", db.ErrIntentStateConflict)
+		return fmt.Errorf("%w: intent is no longer in the paused state", db.ErrIntentStateConflict)
 	}
 	node.State, node.Owner = "running", "chat"
 	// Record the human turn as a visible activity BEFORE the run starts, so it is
@@ -1217,7 +1375,7 @@ func taskExecutionPaused(cause error) bool {
 		return false
 	}
 	switch abort.Code {
-	case "paused_by_user", "paused_by_orchestrator", "paused_on_reload", "paused_race_guard",
+	case "paused_by_schedule", "paused_by_user", "paused_by_orchestrator", "paused_by_proxy", "paused_on_reload", "paused_race_guard",
 		"queued_for_admission", "llm_unavailable_queued", "task_deleted":
 		return true
 	default:

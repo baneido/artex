@@ -37,9 +37,10 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
     if (auth.getToken()) {
       setAuthed(true);
     } else {
-      // クライアント側ガードが未ログインと判断したときは、cookie も同時に消す。そうしないと proxy.ts は
-      // 「cookie がある」だけで /login からメイン画面へ戻し、このガードと往復して
-      // 無限リダイレクトになり白画面になる（cookie と localStorage が食い違うときに起きる）。
+      // When the client-side guard considers the user logged out, the cookie must be
+      // cleared as well: otherwise proxy.ts sees "cookie exists" and redirects us from
+      // /login back to the main UI, bouncing against this guard in an infinite redirect
+      // loop → white screen (triggered when the cookie and localStorage disagree).
       auth.clearToken();
       window.location.href = "/login";
     }

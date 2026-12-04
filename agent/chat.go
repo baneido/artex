@@ -29,6 +29,7 @@ type ChatAgent struct {
 	tx             *transcript.Store
 	window         int
 	proxyAddr      string
+	proxyAddrFn    func() string
 	proxyCACert    string
 	webSearch      WebSearchOpts
 	guard          *guard.Guard // optional; nil disables intercept hooks for chat
@@ -65,7 +66,8 @@ func (c *ChatAgent) maxTokens() int {
 
 // SetProxy points the chat agent's WebFetch/Bash at the recording proxy plus the
 // CA cert it trusts (empty addr = direct). Kept for parity with the other agents.
-func (c *ChatAgent) SetProxy(addr, caCert string) { c.proxyAddr, c.proxyCACert = addr, caCert }
+func (c *ChatAgent) SetProxy(addr, caCert string)      { c.proxyAddr, c.proxyCACert = addr, caCert }
+func (c *ChatAgent) SetProxyProvider(fn func() string) { c.proxyAddrFn = fn }
 
 // SetWebSearch selects the web_search backend for the chat agent (off by default).
 func (c *ChatAgent) SetWebSearch(o WebSearchOpts) { c.webSearch = o }
@@ -76,9 +78,9 @@ func (c *ChatAgent) SetGuard(g *guard.Guard) { c.guard = g }
 
 // chatWorkDirSpec returns a working-directory notice appended to every chat
 // agent's system prompt. Mirrors artifactSpec but without pentest-specific
-// wording ("payload", "レスポンス本文の取得") that would be odd in a general assistant.
+// wording ("payload", "captured response bodies") that would be odd in a general assistant.
 func chatWorkDirSpec(workDir string) string {
-	return "\n\n**ファイル出力規約**：ファイルを書くときは、すべて作業ディレクトリ " + workDir + " に書いてください（ここが既定の CWD です。相対パスはここに落ち、この絶対パスも使えます）。/tmp や他の絶対パスには書かないでください。"
+	return "\n\n**File output rules**: when you need to write files, always write them to the working directory " + workDir + " (this is the default CWD; relative paths land here, and you may also use this absolute path) — do not write to /tmp or any other absolute path."
 }
 
 // chatSystem renders the DB-managed prompt body for agentKey. Custom agents have
@@ -118,47 +120,48 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// Pure assistant: DefaultTools as the base; AugmentTools layers in the key's
 	// visible skills/MCP and lets the DB tools table filter/override. DefaultTools
 	// have no tools-table rows, so they always pass through.
-	base := actool.DefaultTools()
-	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID})
+	base := guardedDefaultTools()
+	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID, WorkDir: sessionWorkDir})
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()
 
 	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir, sessionWorkDir), def)
+	proxyAddr := c.proxyAddr
+	if c.proxyAddrFn != nil {
+		proxyAddr = c.proxyAddrFn()
+	}
 	opts := agentcore.Options{
 		Provider:        c.prov,
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
-		Tools:           tools,
+		Tools:           append(tools, deepSeekTools(ws)...),
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  true, // 記録プロキシ経由で痕跡を残す。プロキシ CA を読み、MITM が再署名した HTTPS 証明書を検証する
-		WebFetchProxy:   c.proxyAddr,
+		EnableWebFetch:  true, // goes through the recording proxy so it is logged; loads the proxy CA to verify MITM-re-signed HTTPS certs
+		WebFetchProxy:   proxyAddr,
 		WebFetchCACert:  c.proxyCACert,
-		// ネット検索（任意）。ddgs は key 不要。brave-free は BraveKey、tavily は TavilyKey が必要。
-		// WebSearchProxy は独立した出口プロキシ（http/https/socks5）で、トラフィックを記録する MITM プロキシとは別。空なら直接接続。
-		EnableWebSearch:       ws.Enabled,
-		WebSearchBackend:      ws.Backend,
-		BraveSearchAPIKey:     ws.BraveKey,
-		TavilySearchAPIKey:    ws.TavilyKey,
-		DeepSeekSearchBaseURL: ws.DeepSeekBaseURL,
-		DeepSeekSearchAPIKey:  ws.DeepSeekAPIKey,
-		DeepSeekSearchModel:   ws.DeepSeekModel,
-		WebSearchProxy:        ws.Proxy,
-		BashEnv:               proxyEnv(c.proxyAddr, c.proxyCACert), // Bash の子コマンドは既定でプロキシ経由とし、CA を信頼する
-		WorkingDir:            sessionWorkDir,
-		MaxTurns:              maxTurns,
-		MaxDuration:           maxDuration,
-		Compaction:            compactionConfig(c.window),
-		Todos:                 actool.NewTodoStore(),
+		// Web search (optional). ddgs needs no key; brave-free needs BraveKey; tavily needs TavilyKey.
+		// WebSearchProxy is a separate egress proxy (http/https/socks5), unrelated to the traffic-recording MITM proxy; empty = direct.
+		EnableWebSearch:    ws.Enabled && ws.Backend != "deepseek",
+		WebSearchBackend:   ws.Backend,
+		BraveSearchAPIKey:  ws.BraveKey,
+		TavilySearchAPIKey: ws.TavilyKey,
+		WebSearchProxy:     ws.Proxy,
+		BashEnv:            proxyEnv(proxyAddr, c.proxyCACert), // Bash subcommands use the proxy and trust its CA by default
+		WorkingDir:         sessionWorkDir,
+		MaxTurns:           maxTurns,
+		MaxDuration:        maxDuration,
+		Compaction:         compactionConfig(c.window),
+		Todos:              actool.NewTodoStore(),
 		// large tool output spills to cmd-output/ under the session dir.
-		// 切り詰め上限は SDK の既定（tool.Capture の 30000 文字）。
+		// The truncation limit uses the SDK default (tool.Capture's 30000 characters).
 		ToolOutputDir: filepath.Join(sessionWorkDir, "cmd-output"),
-		// 予算（ステップ数）に達すると SDK が締めを実行し、要約を 1 文出す。プロンプトと締めのラウンド数は、この agent key ごとに管理画面で編集できる
-		// （カスタム agent はそれぞれ 1 つ。空または 0 なら共通の既定である 10 ラウンド）。
+		// Hitting the budget (turns) → the SDK runs wrap-up: output a one-sentence summary. The prompt and the wrap-up turn count are editable in the admin UI per agent key
+		// (each custom agent has its own; empty/0 uses the generic default: 10 turns).
 		Settlement:   wrapupSettlement(agentKey, nil),
-		NonStreaming: c.nonStreaming(), // この profile が非ストリーミングを選んだときは Provider.Complete を使う
-		MaxTokens:    c.maxTokens(),    // 0 = 上限を送らない。サーバーの既定値に任せる
+		NonStreaming: c.nonStreaming(), // uses Provider.Complete when the profile selects non-streaming
+		MaxTokens:    c.maxTokens(),    // 0 = send no cap; the server-side default decides
 	}
 	if c.guard != nil {
 		opts.Hooks = c.guard.Hooks()
@@ -167,10 +170,10 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		opts.Transcript = c.tx
 		opts.SessionID = sessionID
 	}
-	// 実験機能。有効にすると noa がコンテキスト圧縮を担う（アーカイブは <workDir>/noa/<SessionID> に集まり、永続）。
+	// Experimental: when enabled, noa takes over context compression (archives are kept persistently under <workDir>/noa/<SessionID>).
 	enableNoa(&opts, c.noaEnabledFn, c.workDir, "chat-"+sessionID, noaWarn("chat-"+sessionID))
 	ctx = attachSideCapture(ctx, &opts)
-	s := agentcore.NewSession(opts)
+	s := newAgentSession(opts)
 	defer s.Close()
 	// reload prior conversation so the agent has context across turns (each Chat is
 	// a fresh session). First turn: no file yet → Resume loads nothing and proceeds.

@@ -12,28 +12,36 @@ import (
 	"time"
 )
 
-// webhookChannel は汎用 Webhook アダプタです。URL、メソッド、ヘッダー、JSON テンプレートをユーザーが指定します。
-// これがあるので、Slack、Mattermost、Discord、自前システムのために実装を分けずに済みます。
-// それらのプラットフォームは、設定できるテンプレート 1 つで覆えます。
+// webhookChannel is the generic Webhook adapter: the user defines the URL, method,
+// request headers and JSON template. Its existence means this feature does not have
+// to write a separate implementation for each of Slack / Mattermost / Discord /
+// self-built systems -- all of those platforms can be covered by one configurable
+// template.
 type webhookChannel struct{}
 
 func (webhookChannel) Kind() string { return KindWebhook }
 
-// 汎用 Webhook に公式の制限はありません。0 は既定で制限しないことを示し、相手の能力に合わせて利用者が決めます。
+// A generic Webhook has no official limit; returning 0 means no rate limiting by
+// default, leaving users to set it according to what the peer can handle.
 func (webhookChannel) DefaultRatePerMin() int { return 0 }
 
-// url と headers をマスクします。宛先アドレス自体に token が付くことが多く、カスタムヘッダーには通常認証情報が入ります。
-// どちらも API の表示に出るので、両方止めます。
-// 代償として、編集時にヘッダーの 1 つを変えたいときはヘッダー一式を入れ直します（マスク値は「元の値を保つ」と解釈されます）。
-// この取捨は意図したものです。ブラウザへ認証情報を出さず、1 回多く記入します。
+// Mask url and headers: the target URL itself often carries a token, and custom
+// headers usually hold authentication credentials. Both show up in what the API
+// echoes back, so both must be blocked.
+// The cost is that to change one of the headers while editing, the whole set of
+// headers has to be re-entered (a masked value is interpreted as "keep the original
+// value") -- this trade-off is deliberate: better to fill it in once more than to
+// echo credentials to the browser.
 func (webhookChannel) SecretKeys() []string { return []string{"url", "headers"} }
 
-// 宛先は url です。url を変えるときは headers を改めて指定します。指定しないと、元の Authorization ヘッダーが
-// そのまま新しいアドレスへ送られます。これがマスク回避の主な経路です。
+// The destination is url. Changing url requires restating headers -- otherwise the
+// original Authorization header would be sent unchanged to the new address, which
+// is exactly the main path for bypassing the mask.
 func (webhookChannel) DestinationKeys() []string { return []string{"url"} }
 
-// webhookDefaultTemplate は、テンプレート未記入のときのリクエスト本文です。素直な JSON で、
-// 「JSON を 1 件受け取って保存する」自前の受信側のほとんどを覆います。
+// webhookDefaultTemplate is the fallback request body when no template is given: a
+// plain JSON structure that covers the vast majority of self-built receivers that
+// "take one JSON document and store it".
 const webhookDefaultTemplate = `{
   "title": {{json .Title}},
   "batch": {{.Batch}},
@@ -54,14 +62,14 @@ const webhookDefaultTemplate = `{
   ]
 }`
 
-// webhookTemplateData は、ユーザーのテンプレートに渡すコンテキストです。
+// webhookTemplateData is the context exposed to user templates.
 type webhookTemplateData struct {
 	Title   string
 	Batch   bool
 	Count   int
 	Items   []webhookItem
 	HomeURL string
-	// SentAt は今回の配信時刻（RFC3339）で、受信側の記録に使います。
+	// SentAt is the time of this delivery (RFC3339), for the receiver to record.
 	SentAt string
 }
 
@@ -76,24 +84,25 @@ type webhookItem struct {
 	DetailURL     string
 	FromStatus    string
 	ToStatus      string
-	// StatusLabel は状態変更の読みやすい説明です。例: 「未対応 から 修正済み」。状態変更でないときは空です。
+	// StatusLabel is a readable description of the status change, such as
+	// "Pending → Fixed"; it is empty when this is not a status change.
 	StatusLabel string
 }
 
 func (webhookChannel) Validate(cfg map[string]any) error {
 	raw := cfgString(cfg, "url")
 	if raw == "" {
-		return errors.New("目標 URL がありません")
+		return errors.New("missing target URL")
 	}
 	if err := validateHTTPURL(raw); err != nil {
-		return fmt.Errorf("目標 URL が無効です: %w", err)
+		return fmt.Errorf("invalid target URL: %w", err)
 	}
 	if m := strings.ToUpper(cfgString(cfg, "method")); m != "" && m != http.MethodGet && m != http.MethodPost && m != http.MethodPut && m != http.MethodPatch {
-		return fmt.Errorf("メソッド %s には対応していません（使えるのは GET/POST/PUT/PATCH です）", m)
+		return fmt.Errorf("unsupported method %s (allowed: GET/POST/PUT/PATCH)", m)
 	}
 	if tpl := cfgString(cfg, "body_template"); tpl != "" {
 		if _, err := parseWebhookTemplate(tpl); err != nil {
-			return fmt.Errorf("リクエスト本文テンプレートの構文が正しくありません: %w", err)
+			return fmt.Errorf("request body template syntax error: %w", err)
 		}
 	}
 	return nil
@@ -108,25 +117,28 @@ func (c webhookChannel) Send(ctx context.Context, cfg map[string]any, m Message)
 		method = http.MethodPost
 	}
 
-	// GET にはリクエスト本文を付けません。内容を query に入れるのはテンプレートの範囲外で、GET の意味にも合いません。
-	// GET は「当たったらフックを起動する」種類の受信側に向きます。
+	// GET carries no request body: stuffing the content into the query is beyond what
+	// the template can do and does not fit GET semantics either, so GET only suits
+	// receivers of the "a hit triggers the hook" kind.
 	var payload any
 	if method != http.MethodGet {
 		body, err := renderWebhookBody(cfgString(cfg, "body_template"), m)
 		if err != nil {
 			return 0, Permanent(err)
 		}
-		// テンプレートの描画結果は文字列の JSON です。ここでは json.RawMessage にしてそのまま送り、
-		// 二重エスケープで、ユーザーが組んだ構造を JSON 文字列の中へ包まないようにします。
+		// The template renders JSON in string form; here it is converted to
+		// json.RawMessage and sent as is, to avoid a second round of escaping that
+		// would wrap the user's carefully built structure inside a JSON string.
 		if !json.Valid([]byte(body)) {
-			return 0, Permanent(errors.New("リクエスト本文テンプレートの描画結果は正当な JSON ではありません"))
+			return 0, Permanent(errors.New("rendered request body template is not valid JSON"))
 		}
 		payload = json.RawMessage(body)
 	}
 
 	headers := cfgMap(cfg, "headers")
 	if ct := cfgString(cfg, "content_type"); ct != "" {
-		// 上書きは許可します。headers の後に適用し、明示した設定を優先します。
+		// Overriding is allowed, but it is applied after headers so that the
+		// explicit setting takes precedence.
 		if headers == nil {
 			headers = map[string]string{}
 		}
@@ -135,42 +147,48 @@ func (c webhookChannel) Send(ctx context.Context, cfg map[string]any, m Message)
 	if _, err := doJSON(ctx, method, cfgString(cfg, "url"), headers, payload); err != nil {
 		return 0, err
 	}
-	// 汎用 Webhook は本文を切りません（受信側はユーザー自身のサービスで、大きさは body_template が決めます）。
-	// そのためバッチ全体を届いたものとします。
+	// A generic Webhook does not truncate the body (the receiver is the user's own
+	// service, and the size is determined by body_template), so the whole batch
+	// counts as delivered.
 	return len(m.Items), nil
 }
 
-// renderWebhookBody は、ユーザーのテンプレート（または既定テンプレート）でリクエスト本文を描画します。
+// renderWebhookBody renders the request body with the user template (or the
+// default template).
 func renderWebhookBody(tpl string, m Message) (string, error) {
 	if strings.TrimSpace(tpl) == "" {
 		tpl = webhookDefaultTemplate
 	}
 	t, err := parseWebhookTemplate(tpl)
 	if err != nil {
-		return "", fmt.Errorf("リクエスト本文テンプレートの構文が正しくありません: %w", err)
+		return "", fmt.Errorf("request body template syntax error: %w", err)
 	}
 	var buf bytes.Buffer
 	if err := t.Execute(&buf, newWebhookTemplateData(m)); err != nil {
-		return "", fmt.Errorf("リクエスト本文テンプレートを描画できませんでした: %w", err)
+		return "", fmt.Errorf("failed to render request body template: %w", err)
 	}
 	return buf.String(), nil
 }
 
-// parseWebhookTemplate はテンプレートを解析します。
+// parseWebhookTemplate parses a template.
 //
-// missingkey=zero は、無い map キーをエラーにせずゼロ値として描画します。このファイルのコンテキストは構造体なので、
-// 主な効果は .Items が空のときに range がエラーにならないことです。本当に防ぐ必要があるのは .Items が nil のときです。
+// missingkey=zero makes missing map keys render as the zero value instead of
+// raising an error -- but the context in this file is a struct, so its main effect
+// is that range does not fail when .Items is empty. What really needs guarding
+// against is .Items being nil.
 func parseWebhookTemplate(tpl string) (*template.Template, error) {
 	return template.New("body").Funcs(webhookTemplateFuncs).Option("missingkey=zero").Parse(tpl)
 }
 
-// webhookTemplateFuncs は、テンプレートに出す補助関数です。
+// webhookTemplateFuncs are the helper functions exposed to templates.
 var webhookTemplateFuncs = template.FuncMap{
-	// json は任意の値を JSON にシリアライズします。
+	// json serializes any value to JSON.
 	//
-	// この関数は飾りではなく必須です。無いと、ユーザーは {{.Title}} で直接埋め込むしかなく、
-	// 脆弱性タイトルに引用符や改行が 1 つあるだけで、リクエスト本文全体が正当な JSON でなくなります。受信側は
-	// 拒否し、エラーは「JSON の解析に失敗」を指すので、タイトルの引用符が原因だと結び付きません。
+	// This function is not a nice-to-have but a necessity: without it users can only
+	// write {{.Title}} and interpolate directly, and as soon as a finding title
+	// contains a quote or a newline the whole request body is no longer valid
+	// JSON -- the receiver rejects it, and the error message points at "JSON parse
+	// failure", giving no hint at all that a quote in the title is the cause.
 	"json": func(v any) (string, error) {
 		raw, err := json.Marshal(v)
 		if err != nil {
@@ -178,7 +196,8 @@ var webhookTemplateFuncs = template.FuncMap{
 		}
 		return string(raw), nil
 	},
-	// jsons は、JSON 断片を別の JSON 文字列値の中へ埋めます（文字列エスケープを 1 段かけます）。
+	// jsons is for embedding a JSON fragment inside another JSON string value (it
+	// applies one layer of string escaping).
 	"jsons": func(v any) (string, error) {
 		raw, err := json.Marshal(v)
 		if err != nil {
@@ -188,7 +207,7 @@ var webhookTemplateFuncs = template.FuncMap{
 		if err != nil {
 			return "", err
 		}
-		// 外側の引用符を外します。引用符を付けるかは呼び出し側が決めます。
+		// Strip the outer quotes: the caller decides whether to add quotes.
 		return string(quoted[1 : len(quoted)-1]), nil
 	},
 }
@@ -216,7 +235,7 @@ func newWebhookTemplateData(m Message) webhookTemplateData {
 			ToStatus:      it.ToStatus,
 		}
 		if it.IsStatusChange() {
-			wi.StatusLabel = StatusLabel(it.FromStatus) + " から " + StatusLabel(it.ToStatus)
+			wi.StatusLabel = StatusLabel(it.FromStatus) + " → " + StatusLabel(it.ToStatus)
 		}
 		d.Items = append(d.Items, wi)
 	}

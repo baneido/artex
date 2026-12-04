@@ -14,18 +14,19 @@ import (
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
-// Go の archive/zip が組み込みで展開できるのは Store(0) と Deflate(8) だけである。ほかの方式では
-// "zip: unsupported compression algorithm" を返す。圧縮ソフトはデフォルト以外の設定で別の方式を書くことが多く
-// （7-Zip の bzip2、WinZip の zstd）、純 Go で展開できる 2 方式をここへ足す。本当に展開できないもの
-// （Deflate64、LZMA、XZ、PPMd、暗号化されたアーカイブ）は、展開の前に日本語で案内する。下位の
-// エラーをそのままユーザーへ返さない。
+// Go's archive/zip ships only two decompressors, Store(0) and Deflate(8), and returns
+// "zip: unsupported compression algorithm" for anything else. Archivers often emit other
+// methods at non-default settings (7-Zip's bzip2, WinZip's zstd), so the two that pure Go
+// can decode are added here; the ones we truly cannot decode (Deflate64 / LZMA / XZ /
+// PPMd / encrypted archives) get a readable message before extraction instead of the raw
+// low-level error being thrown at the user.
 const (
 	zipMethodStore     = 0
 	zipMethodDeflate   = 8
 	zipMethodDeflate64 = 9
 	zipMethodBzip2     = 12
 	zipMethodLZMA      = 14
-	zipMethodZstdPKW   = 20 // PKWARE が初期に zstd へ割り当てた番号
+	zipMethodZstdPKW   = 20 // the id PKWARE originally assigned to zstd
 	zipMethodZstd      = 93
 	zipMethodXZ        = 95
 	zipMethodJPEG      = 96
@@ -46,14 +47,14 @@ var zipMethodNames = map[uint16]string{
 	zipMethodJPEG:      "JPEG",
 	zipMethodWavPack:   "WavPack",
 	zipMethodPPMd:      "PPMd",
-	zipMethodAES:       "AES 暗号化",
+	zipMethodAES:       "AES encryption",
 }
 
 func zipMethodName(m uint16) string {
 	if n, ok := zipMethodNames[m]; ok {
 		return n
 	}
-	return "不明"
+	return "unknown"
 }
 
 // newSkillZipReader parses an uploaded archive and registers the extra decompressors
@@ -61,7 +62,7 @@ func zipMethodName(m uint16) string {
 func newSkillZipReader(buf []byte) (*zip.Reader, error) {
 	zr, err := zip.NewReader(bytes.NewReader(buf), int64(len(buf)))
 	if err != nil {
-		return nil, fmt.Errorf("圧縮ファイルを解析できません(zip 形式にしてください)：%w", err)
+		return nil, fmt.Errorf("cannot parse archive (must be zip format): %w", err)
 	}
 	zr.RegisterDecompressor(zipMethodBzip2, func(r io.Reader) io.ReadCloser {
 		return io.NopCloser(bzip2.NewReader(r))
@@ -90,16 +91,17 @@ func skillZipEntries(zr *zip.Reader) []skillZipEntry {
 		name := zipEntryName(f)
 		if strings.HasPrefix(name, "__MACOSX/") || strings.Contains(name, "/__MACOSX/") ||
 			path.Base(name) == ".DS_Store" {
-			continue // macOS のアーカイブに混ざる不要ファイル
+			continue // macOS archiver leftovers
 		}
 		out = append(out, skillZipEntry{f: f, name: name})
 	}
 	return out
 }
 
-// zipEntryName returns the entry path as UTF-8. Windows の 7-Zip、WinRAR、エクスプローラーは
-// UTF-8 フラグを立てないとき、中国語のファイル名を GBK で zip に書く。Go はそのバイトをそのまま残すので、名前は
-// 正しい UTF-8 でもなく、パス検証も通らない。ここでは GBK で予備のデコードをする。
+// zipEntryName returns the entry path as UTF-8. On Windows, 7-Zip / WinRAR / File Explorer
+// write Chinese file names into the zip as GBK when the UTF-8 flag bit is not set; Go keeps
+// those bytes as-is, so the name is neither valid UTF-8 nor able to pass path validation.
+// Fall back to decoding as GBK here.
 func zipEntryName(f *zip.File) string {
 	if utf8.ValidString(f.Name) {
 		return f.Name
@@ -115,14 +117,14 @@ func zipEntryName(f *zip.File) string {
 func checkSkillZipMethods(entries []skillZipEntry) error {
 	for _, e := range entries {
 		if e.f.Flags&0x1 != 0 || e.f.Method == zipMethodAES {
-			return fmt.Errorf("圧縮ファイルは暗号化されています(%s)。暗号化していない zip をアップロードしてください", e.name)
+			return fmt.Errorf("archive is encrypted (%s); please upload an unencrypted zip", e.name)
 		}
 		switch e.f.Method {
 		case zipMethodStore, zipMethodDeflate, zipMethodBzip2, zipMethodZstd, zipMethodZstdPKW:
 		default:
-			return fmt.Errorf("圧縮ファイルが未対応の圧縮方式 %s(method %d)を使っています：%s。"+
-				"「無圧縮（Store）」または「Deflate」で圧縮し直してください(7-Zip/WinRAR は圧縮方式に Deflate を選ぶか、"+
-				"OS 標準の「圧縮」や「送る > 圧縮フォルダー」、コマンドラインの zip -r を使ってください)",
+			return fmt.Errorf("archive uses an unsupported compression method %s (method %d): %s. "+
+				"Repack it with \"Store\" or \"Deflate\" (choose Deflate as the compression method in 7-Zip/WinRAR, "+
+				"or use the system's built-in \"Compress / Send to compressed folder\", or zip -r on the command line)",
 				zipMethodName(e.f.Method), e.f.Method, e.name)
 		}
 	}

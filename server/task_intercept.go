@@ -7,8 +7,8 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-// タスク単位の資産インターセプトと許可ルールの CRUD。ルールは task_id に属し、そのタスクだけで効く。
-// action=block はインターセプト（テストを禁止）、action=allow は許可（許可リスト）。実行時の判定は db.EvaluateAssetGate。
+// CRUD for task-level asset intercept/allow rules. Rules belong to a task_id and apply only to that task:
+// action=block intercepts (testing forbidden), action=allow permits (allowlist). For the enforcement decision see db.EvaluateAssetGate.
 
 type taskInterceptRuleReq struct {
 	Enabled bool   `json:"enabled"`
@@ -18,23 +18,23 @@ type taskInterceptRuleReq struct {
 	Note    string `json:"note"`
 }
 
-// validateTaskInterceptRuleReq は正規化して検証する。全体ルールの kind/pattern の検証を使う。
+// validateTaskInterceptRuleReq normalizes and validates; it reuses the global rules' kind/pattern validator.
 func validateTaskInterceptRuleReq(req *taskInterceptRuleReq) error {
 	if req.Action == "" {
 		req.Action = "block"
 	}
 	if req.Action != "block" && req.Action != "allow" {
-		return fmt.Errorf("action は block または allow にしてください")
+		return fmt.Errorf("action must be block or allow")
 	}
 	v := assetInterceptRuleReq{Enabled: req.Enabled, Kind: req.Kind, Pattern: req.Pattern, Note: req.Note}
 	if err := validateAssetInterceptRuleReq(&v); err != nil {
 		return err
 	}
-	req.Pattern = v.Pattern // trim 済み
+	req.Pattern = v.Pattern // already trimmed
 	return nil
 }
 
-// buildTaskInterceptRules は、タスク作成時に入ったタスク単位のルールを検証し、db の入力形へ変換する。
+// buildTaskInterceptRules validates the task-level rules entered at task creation and converts them to the db input shape.
 func buildTaskInterceptRules(reqs []taskInterceptRuleReq) ([]db.TaskInterceptRuleInput, error) {
 	if len(reqs) == 0 {
 		return nil, nil

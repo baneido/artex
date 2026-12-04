@@ -12,7 +12,7 @@ func TestActivityPageSessions(t *testing.T) {
 	}
 	defer d.Close()
 
-	expID, err := d.CreateExploration("test", "ページングの履歴")
+	expID, err := d.CreateExploration("test", "paging history")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestListByKindPage(t *testing.T) {
 	}
 	defer d.Close()
 
-	expID, err := d.CreateExploration("test", "インテントのページング")
+	expID, err := d.CreateExploration("test", "intent paging")
 	if err != nil {
 		t.Fatal(err)
 	}

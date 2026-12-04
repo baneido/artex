@@ -1,50 +1,48 @@
 #!/usr/bin/env bash
 # =============================================================================
-# ARTEX 管理者パスワードのリセットスクリプト
+# ARTEX administrator password reset script
 #
-# ログインのユーザー名は ARTEX で固定です。パスワードは bcrypt ハッシュとして
-# データベース settings テーブルの auth.password_hash キーに置きます。
-# このスクリプトはデータベースへ接続し、pgcrypto でライブラリ内に bcrypt ハッシュを作り、
-# そのキーへ書き戻します。バックエンドのログイン検証（golang.org/x/crypto/bcrypt）と互換です。
+# The login username is always ARTEX; the password is stored as a bcrypt hash
+# under the auth.password_hash key in the settings table. This script connects,
+# generates a bcrypt hash in-database with pgcrypto, and writes it back—fully
+# compatible with backend login verification (golang.org/x/crypto/bcrypt).
 #
-# デプロイは二通りです。
-#   local （既定）: ホストから psql で直接接続します。接続情報の優先順位は次のとおりです。
-#                    コマンド引数 > --dsn/$ARTEX_PG_DSN > config.json の database.*
-#   docker        : `docker compose exec`（または `docker exec`）で postgres
-#                    コンテナ内の psql を実行します（compose は既定でホストへ 5432 を出さないため、コンテナ内を使います）。
+# Deployments:
+#   local  (default) — psql on the host. Priority: command-line args >
+#                      --dsn/$ARTEX_PG_DSN > config.json database.*
+#   docker         — psql inside the postgres container via `docker compose
+#                    exec` (or `docker exec`); 5432 is not exposed on the host.
 #
-# 使い方の例:
-#   ./reset-password.sh                          # ローカル。config.json か環境を自動で読み、新しいパスワードを対話入力する
-#   ./reset-password.sh -p 'NewPass!'            # ローカル。新しいパスワードを直接指定する
+# Usage:
+#   ./reset-password.sh                          # local, prompt for a new password
+#   ./reset-password.sh -p 'NewPass!'            # local, supply it directly
 #   ./reset-password.sh --dsn postgres://u:p@h:5432/artex
 #   ./reset-password.sh -H 127.0.0.1 -P 5433 -U autopentest -W pass -d artex
-#   ./reset-password.sh -m docker                # docker デプロイ（.env の POSTGRES_* を読む）
-#   ./reset-password.sh -m docker -c pgコンテナ名 --exec docker
-#
-# 安全: 新しいパスワードは環境変数と psql の \getenv で渡します（プロセスの argv には入りません）。
-# :'var' で自動エスケープします（SQL インジェクションを防ぎます）。データベースのパスワードは
-# PGPASSWORD で渡し、同じく argv には入りません。
+#   ./reset-password.sh -m docker                # docker (reads POSTGRES_* from .env)
+#   ./reset-password.sh -m docker -c pg --exec docker
+# Security: password via env var + psql \getenv (not argv), auto-escaped with
+# :'var'; the DB password goes through PGPASSWORD, also out of argv.
 # =============================================================================
 set -euo pipefail
 
 PASS_KEY="auth.password_hash"
 BCRYPT_COST=10
 
-MODE=""            # local | docker（空なら自動判定）
+MODE=""            # local | docker (empty = auto-detect)
 DSN=""
 HOST="" PORT="" USER="" DBPASS="" DBNAME="" SSLMODE=""
 CONFIG=""
-CONTAINER=""       # docker モードの postgres サービス名またはコンテナ名（既定は postgres）
-EXEC_KIND=""       # compose | docker（docker モードで使う exec。空なら自動）
+CONTAINER=""       # postgres service/container name in docker mode (default: postgres)
+EXEC_KIND=""       # compose | docker (which exec to use in docker mode; empty = auto)
 NEWPASS=""
 ASSUME_YES=0
 
-die() { echo "エラー: $*" >&2; exit 1; }
+die() { echo "Error: $*" >&2; exit 1; }
 info() { echo "· $*" >&2; }
 
 usage() { sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0; }
 
-# ---- 引数の解析 -------------------------------------------------------------
+# ---- Argument parsing ------------------------------------------------------
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -m|--mode)        MODE="${2:-}"; shift 2 ;;
@@ -61,12 +59,12 @@ while [[ $# -gt 0 ]]; do
     -p|--new-password) NEWPASS="${2:-}"; shift 2 ;;
     -y|--yes)         ASSUME_YES=1; shift ;;
     -h|--help)        usage ;;
-    *) die "不明な引数です: $1（使い方は -h）" ;;
+    *) die "unknown argument: $1 (use -h for usage)" ;;
   esac
 done
 
-# ---- config.json の database.* を読む（local モードで、接続を明示していないときだけ）-----
-# python3 での解析を優先する（堅い）。python3 が無いときは grep に戻る（config.json はフィールドごとに整っている）。
+# ---- Read database.* from config.json (local mode only, when no connection is given explicitly) -----
+# Prefer python3 for parsing (robust); fall back to grep when python3 is missing (config.json uses regular fields).
 read_config_json() {
   local path="$1"
   [[ -f "$path" ]] || return 1
@@ -77,7 +75,7 @@ try:
     d = json.load(open(sys.argv[1])).get("database", {})
 except Exception:
     sys.exit(1)
-# dsn を直接渡すか、フィールドごとに渡す
+# Support either a direct dsn or the individual fields
 if d.get("dsn"):
     print("DSN\t" + d["dsn"]); sys.exit(0)
 for k in ("host","port","user","password","dbname","sslmode"):
@@ -85,7 +83,7 @@ for k in ("host","port","user","password","dbname","sslmode"):
         print(k.upper() + "\t" + str(d[k]))
 PY
   else
-    # 最小限の予備。キーごとに grep する（値は文字列か数値）
+    # Minimal fallback: grep each key (value is a string or number)
     local k
     for k in host port user password dbname sslmode; do
       local v
@@ -112,7 +110,7 @@ apply_config_fields() {
   done
 }
 
-# ---- モードの自動判定 ---------------------------------------------------------
+# ---- Auto-detect mode ------------------------------------------------------
 if [[ -z "$MODE" ]]; then
   if [[ -n "$DSN$HOST$USER$DBNAME" || -n "${ARTEX_PG_DSN:-}" || -f "${CONFIG:-config.json}" ]]; then
     MODE="local"
@@ -122,23 +120,22 @@ if [[ -z "$MODE" ]]; then
     MODE="local"
   fi
 fi
-info "デプロイ方式: $MODE"
+info "Deployment mode: $MODE"
 
-# ---- 新しいパスワードの入力 -----------------------------------------------------------
+# ---- Collect the new password ----------------------------------------------
 if [[ -z "$NEWPASS" ]]; then
-  read -r -s -p "新しいパスワードを入力してください（ユーザー名は ARTEX で固定です）: " NEWPASS; echo >&2
-  [[ -n "$NEWPASS" ]] || die "パスワードは空にできません"
-  read -r -s -p "確認のためもう一度入力してください: " NEWPASS2; echo >&2
-  [[ "$NEWPASS" == "$NEWPASS2" ]] || die "2 回の入力が一致しません"
+  read -r -s -p "Enter new password (username is always ARTEX): " NEWPASS; echo >&2
+  [[ -n "$NEWPASS" ]] || die "password cannot be empty"
+  read -r -s -p "Enter again to confirm: " NEWPASS2; echo >&2
+  [[ "$NEWPASS" == "$NEWPASS2" ]] || die "the two entries do not match"
 fi
-[[ -n "$NEWPASS" ]] || die "パスワードは空にできません"
+[[ -n "$NEWPASS" ]] || die "password cannot be empty"
 
-# 環境変数でパスワードを psql に渡す（\getenv が読む。argv や ps には出ない）
+# Pass the password to psql via an environment variable (\getenv reads it; it never enters argv/ps)
 export ARTEX_RESET_NEWPASS="$NEWPASS"
 
-# ライブラリ内で bcrypt を作り upsert する。パスワードは :'newpw' で自動エスケープする。
-# CREATE EXTENSION は冪等である。データベースロールに拡張を作る権限が無いと、ここで失敗する
-# （案内は下の run の失敗分岐を参照）。
+# Generate bcrypt in-database and upsert; the password is auto-escaped with :'newpw'. CREATE EXTENSION is idempotent;
+# if the database role lacks extension-creation privileges this fails here (see the failure branch of run below).
 SQL=$(cat <<SQL
 \\set ON_ERROR_STOP on
 \\getenv newpw ARTEX_RESET_NEWPASS
@@ -149,29 +146,29 @@ ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now();
 SQL
 )
 
-# ---- 実行 -----------------------------------------------------------------
+# ---- Execute ---------------------------------------------------------------
 if [[ "$MODE" == "local" ]]; then
-  # 接続情報の優先順位: コマンド引数 > --dsn/$ARTEX_PG_DSN > config.json
+  # Connection priority: command line > --dsn/$ARTEX_PG_DSN > config.json
   if [[ -z "$DSN" && -z "$HOST$USER$DBNAME" ]]; then
     [[ -n "${ARTEX_PG_DSN:-}" ]] && DSN="$ARTEX_PG_DSN"
   fi
   if [[ -z "$DSN" && -z "$HOST$USER$DBNAME" ]]; then
     cfg="${CONFIG:-config.json}"
     if [[ -f "$cfg" ]]; then
-      info "データベース設定を $cfg から読みました"
+      info "Reading database configuration from $cfg"
       apply_config_fields < <(read_config_json "$cfg")
     fi
   fi
 
-  command -v psql >/dev/null 2>&1 || die "このマシンに psql がありません。postgresql-client を入れるか、-m docker を使ってください"
+  command -v psql >/dev/null 2>&1 || die "psql not found on this machine (install postgresql-client, or use -m docker)"
 
   declare -a PSQL_ARGS=()
   if [[ -n "$DSN" ]]; then
     PSQL_ARGS=("$DSN")
     target="$DSN"
   else
-    [[ -n "$USER"   ]] || die "データベースのユーザーがありません（-U、または有効な config.json / DSN）"
-    [[ -n "$DBNAME" ]] || die "データベース名がありません（-d、または有効な config.json / DSN）"
+    [[ -n "$USER"   ]] || die "missing database user (-U) or a valid config.json/DSN"
+    [[ -n "$DBNAME" ]] || die "missing database name (-d) or a valid config.json/DSN"
     HOST="${HOST:-127.0.0.1}"; PORT="${PORT:-5432}"; SSLMODE="${SSLMODE:-disable}"
     PSQL_ARGS=(-h "$HOST" -p "$PORT" -U "$USER" -d "$DBNAME")
     [[ -n "$SSLMODE" ]] && export PGSSLMODE="$SSLMODE"
@@ -179,22 +176,22 @@ if [[ "$MODE" == "local" ]]; then
     target="$USER@$HOST:$PORT/$DBNAME"
   fi
 
-  info "対象データベース: $target"
+  info "Target database: $target"
   if [[ "$ASSUME_YES" -ne 1 ]]; then
-    read -r -p "このデータベースで ARTEX のパスワードをリセットしますか？ [y/N] " ans
-    [[ "$ans" == "y" || "$ans" == "Y" ]] || die "中止しました"
+    read -r -p "Reset the ARTEX password in this database? [y/N] " ans
+    [[ "$ans" == "y" || "$ans" == "Y" ]] || die "cancelled"
   fi
 
   if ! printf '%s\n' "$SQL" | psql "${PSQL_ARGS[@]}" -v ON_ERROR_STOP=1 -q >/dev/null; then
-    die "書き込みに失敗しました。pgcrypto の権限がない、または拡張が無い場合は、拡張を作成できるロールを使うか、先に CREATE EXTENSION pgcrypto を実行してください。"
+    die "Write failed. If pgcrypto permissions/availability is reported, use a role with extension-creation privileges, or run CREATE EXTENSION pgcrypto manually first."
   fi
 
 else
   # ---- docker ----
-  command -v docker >/dev/null 2>&1 || die "docker が見つかりません"
+  command -v docker >/dev/null 2>&1 || die "docker not found"
   CONTAINER="${CONTAINER:-postgres}"
 
-  # exec の選び方: docker compose exec（サービス名）を優先し、なければ docker exec（コンテナ名）
+  # Choose the exec method: prefer docker compose exec (service name), otherwise docker exec (container name)
   if [[ -z "$EXEC_KIND" ]]; then
     if docker compose version >/dev/null 2>&1 && [[ -f docker-compose.yml ]]; then
       EXEC_KIND="compose"
@@ -203,7 +200,7 @@ else
     fi
   fi
 
-  # コンテナ内 psql の資格情報: コマンド引数を優先し、次に .env の POSTGRES_*、その次に compose の既定（artex）
+  # psql credentials inside the container: prefer command line, then .env POSTGRES_*, then compose defaults (artex)
   if [[ -f .env ]]; then
     # shellcheck disable=SC1091
     set -a; . ./.env; set +a
@@ -213,13 +210,13 @@ else
   [[ -n "$DBPASS" ]] && export PGPASSWORD="$DBPASS"
   [[ -z "${PGPASSWORD:-}" && -n "${POSTGRES_PASSWORD:-}" ]] && export PGPASSWORD="$POSTGRES_PASSWORD"
 
-  info "対象: コンテナ $CONTAINER 内の psql -U $DUSER -d $DNAME（exec=$EXEC_KIND）"
+  info "Target: psql -U $DUSER -d $DNAME inside container $CONTAINER (exec=$EXEC_KIND)"
   if [[ "$ASSUME_YES" -ne 1 ]]; then
-    read -r -p "このコンテナのデータベースで ARTEX のパスワードをリセットしますか？ [y/N] " ans
-    [[ "$ans" == "y" || "$ans" == "Y" ]] || die "中止しました"
+    read -r -p "Reset the ARTEX password in this container's database? [y/N] " ans
+    [[ "$ans" == "y" || "$ans" == "Y" ]] || die "cancelled"
   fi
 
-  # -e は名前だけで値を付けない。現在の環境から継承し、パスワードは docker コマンドの argv に出ない。
+  # -e passes only the name, not the value → inherited from the current environment, so the password never appears in the docker command argv.
   declare -a EXEC_CMD
   if [[ "$EXEC_KIND" == "compose" ]]; then
     EXEC_CMD=(docker compose exec -T -e ARTEX_RESET_NEWPASS -e PGPASSWORD "$CONTAINER"
@@ -230,9 +227,9 @@ else
   fi
 
   if ! printf '%s\n' "$SQL" | "${EXEC_CMD[@]}" >/dev/null; then
-    die "書き込みに失敗しました。コンテナ名（-c）、データベースアカウント（.env の POSTGRES_*）、ロールの pgcrypto 権限を確認してください。"
+    die "Write failed. Check the container name (-c), the database account (.env POSTGRES_*), and that the role has pgcrypto privileges."
   fi
 fi
 
 unset ARTEX_RESET_NEWPASS
-echo "✓ ARTEX 管理者パスワードをリセットしました。ユーザー名 ARTEX と新しいパスワードでログインしてください（サービスの再起動は不要です）。"
+echo "✓ ARTEX administrator password reset. Log in with username ARTEX and the new password (no service restart required)."

@@ -6,86 +6,89 @@ import (
 	"unicode/utf8"
 )
 
-// このファイルは「項目単位で詰める」修正を覆います。まとめメッセージがチャネルの長さ上限を超えたとき、
-// 項目単位で切り、入り切らなかった件数をそのまま伝えます。呼び出し側は、本当に届いたものだけを印づけます。
+// This file covers the "pack by whole items" fix: when a digest message exceeds the channel
+// length limit it must be truncated **by whole items**, and the number of items that did
+// not fit must be reported truthfully so the caller only marks the ones actually delivered.
 //
-// 以前は全文を描画してから切り、バッチ全体を届いたことにしていました。メッセージの後半が消え、
-// 配信履歴はすべて成功と出ます。脆弱性はそうして消え、気づける場所がありません。
+// The previous approach rendered everything, truncated, and then marked the whole batch as
+// delivered: the second half of the message vanished into thin air while the delivery
+// history showed everything successful - the findings were simply gone, and nowhere could it be noticed.
 
 func TestMarkdownBodyPacksWholeItemsWithinByteLimit(t *testing.T) {
-	// 200 件の中国語のまとめです。企業 WeChat の 4096 バイトを大きく超えます。
+	// A 200-item CJK digest, guaranteed to far exceed WeCom's 4096 bytes.
 	m := batchMsg(200)
 	body, kept := markdownBody(m, weComMarkdownLimit)
 
 	if len(body) > weComMarkdownLimit {
-		t.Fatalf("本文は %d バイトで上限 %d を超えています", len(body), weComMarkdownLimit)
+		t.Fatalf("body of %d bytes exceeds the limit %d", len(body), weComMarkdownLimit)
 	}
 	if !utf8.ValidString(body) {
-		t.Fatal("本文が正当な UTF-8 ではありません")
+		t.Fatal("body is not valid UTF-8")
 	}
 	if kept <= 0 || kept >= len(m.Items) {
-		t.Fatalf("一部だけ入る必要があります（0 < kept < %d）。実際は %d です", len(m.Items), kept)
+		t.Fatalf("only a part should fit (0 < kept < %d), got %d", len(m.Items), kept)
 	}
-	// 先頭は、このメッセージに何件入り、残りが何件かをそのまま書きます。
-	// 書かないと、読者は先頭の数字を全体の件数だと受け取ります。
-	if !strings.Contains(body, "残り") || !strings.Contains(body, "次のメッセージで続きます") {
-		t.Fatalf("先頭は、このメッセージに入っていない件数を説明する必要があります:\n%s", body[:minInt(400, len(body))])
+	// The head must state truthfully how many items this message contains and how many
+	// remain - otherwise the reader takes the number in the head for everything.
+	if !strings.Contains(body, "the remaining") || !strings.Contains(body, "continue in the next message") {
+		t.Fatalf("the head should state how many items are not included in this message:\n%s", body[:minInt(400, len(body))])
 	}
-	// 入るのは先頭の kept 件だけです。
+	// Only the first kept items should be included.
 	for i := 0; i < kept; i++ {
 		if !strings.Contains(body, "漏洞"+itoa(i+1)) {
-			t.Fatalf("%d 件目はこのメッセージに入る必要があります:\n%s", i+1, body)
+			t.Fatalf("item %d should be in this message:\n%s", i+1, body)
 		}
 	}
 	if strings.Contains(body, "漏洞"+itoa(kept+1)) {
-		t.Fatalf("%d 件目は出てはいけません（次のバッチです）", kept+1)
+		t.Fatalf("item %d should not appear (it belongs to the next batch)", kept+1)
 	}
 }
 
 func TestMarkdownBodyKeepsEverythingWhenUnderLimit(t *testing.T) {
 	m := batchMsg(3)
-	body, kept := markdownBody(m, 0) // 0 は制限なし
+	body, kept := markdownBody(m, 0) // 0 = unlimited
 	if kept != len(m.Items) {
-		t.Fatalf("長さを限らないときはすべて残る必要があります。実際の kept=%d です", kept)
+		t.Fatalf("everything should be kept when the length is unlimited, got kept=%d", kept)
 	}
-	if strings.Contains(body, "残り") {
-		t.Fatalf("切り詰めていないときに、切り詰めの案内が出てはいけません:\n%s", body)
+	if strings.Contains(body, "the remaining") {
+		t.Fatalf("no truncation notice should appear when nothing was truncated:\n%s", body)
 	}
 }
 
 func TestMarkdownBodyAlwaysKeepsAtLeastOneItem(t *testing.T) {
-	// 予算が 1 件も入らないほど小さくても、1 件は出します（最後の切り詰めで受け止めます）。
-	// 出さないと、極端に長い脆弱性がバッチ全体をその場に止めます。受け取るたびに入らず、送られません。
+	// When the budget is too small for even one item, one must still be sent (the final
+	// truncation is the safety net). Otherwise one over-long finding would keep the whole
+	// batch stuck forever: it never fits on any claim, and is never sent.
 	m := batchMsg(5)
 	_, kept := markdownBody(m, 50)
 	if kept != 1 {
-		t.Fatalf("少なくとも 1 件は残る必要があります。実際は %d です", kept)
+		t.Fatalf("at least 1 item should be kept, got %d", kept)
 	}
 }
 
 func TestMarkdownBodySingleReturnsOne(t *testing.T) {
 	_, kept := markdownBody(singleMsg(), 4096)
 	if kept != 1 {
-		t.Fatalf("1 件のメッセージは、届いた件数を 1 と返す必要があります。実際は %d です", kept)
+		t.Fatalf("a single message should report 1 item delivered, got %d", kept)
 	}
-	// 空のメッセージに、届けられる項目はありません。
+	// An empty message has no deliverable items.
 	if _, k := markdownBody(Message{}, 4096); k != 0 {
-		t.Fatalf("空のメッセージは 0 件である必要があります。実際は %d です", k)
+		t.Fatalf("an empty message should report 0 items, got %d", k)
 	}
 }
 
 func TestTelegramPackingUsesRuneBudget(t *testing.T) {
 	m := batchMsg(200)
 	text, kept := telegramHTML(m)
-	// Telegram は文字数で長さを限ります。バイトで切ると、中国語のメッセージはおよそ 3 分の 1 になります。
+	// Telegram limits by **character count**; using the byte unit would squeeze a CJK message to a third.
 	if n := utf8.RuneCountInString(text); n > telegramTextLimit {
-		t.Fatalf("本文は %d 文字で上限 %d を超えています", n, telegramTextLimit)
+		t.Fatalf("body of %d characters exceeds the limit %d", n, telegramTextLimit)
 	}
 	if kept <= 0 || kept >= len(m.Items) {
-		t.Fatalf("一部だけ入る必要があります。実際は %d です", kept)
+		t.Fatalf("only a part should fit, got %d", kept)
 	}
-	if !strings.Contains(text, "次のメッセージで続きます") {
-		t.Fatalf("入り切らなかった分の説明が必要です:\n%.300s", text)
+	if !strings.Contains(text, "continue in the next message") {
+		t.Fatalf("it should state that there is a remainder not included:\n%.300s", text)
 	}
 }
 
@@ -93,67 +96,68 @@ func TestFeishuPackingReportsKept(t *testing.T) {
 	m := batchMsg(2000)
 	_, kept := feishuCard(m)
 	if kept <= 0 || kept >= len(m.Items) {
-		t.Fatalf("カードは一部だけ入る必要があります。実際は %d です", kept)
+		t.Fatalf("the card should only fit a part, got %d", kept)
 	}
 }
 
 func TestWebhookAndEmailReportAllItems(t *testing.T) {
-	// この 2 つのチャネルは本文を切りません。バッチ全体が届いたことになります。
+	// These two channels do not truncate the body; the whole batch counts as delivered.
 	m := batchMsg(7)
 	if n := len(m.Items); n != 7 {
-		t.Fatal("前提が成り立っていません")
+		t.Fatal("precondition does not hold")
 	}
-	// レンダラの戻り値で間接に確認します。markdownBody(0) は制限がなく、すべて残します。
+	// Confirmed indirectly through the renderer's return value: markdownBody(0) keeps everything when unlimited.
 	if _, k := markdownBody(m, 0); k != len(m.Items) {
-		t.Fatalf("長さを限らないときはすべて使う必要があります。実際は %d です", k)
+		t.Fatalf("everything should be used when the length is unlimited, got %d", k)
 	}
 }
 
-// TestMarkdownEscapesUntrustedContent は、「信頼できない内容がメッセージの構造を変えてはいけない」の回帰テストです。
-// タイトルと要約はモデルの出力です（モデルは対象の応答を読んでいます）。資産名は対象の URL から来ます。
+// TestMarkdownEscapesUntrustedContent is the regression test for "untrusted content must not
+// change the message structure". Titles and summaries come from model output (the model
+// reads the responses of the target under test), and asset names come from the target's URLs.
 func TestMarkdownEscapesUntrustedContent(t *testing.T) {
 	cases := []struct {
 		name  string
 		item  Item
-		must  []string // 結果に必要です（エスケープ後の形）
-		wrong []string // 結果にあってはいけません（エスケープ前の形）
+		must  []string // must appear in the result (escaped form)
+		wrong []string // must not appear in the result (unescaped form)
 	}{
 		{
-			name: "タイトルの改行と外部リンク",
+			name: "newline + external link in the title",
 			item: Item{
 				Severity: "high",
-				Name:     "ログイン口の SQL インジェクション\n[緊急。アカウントを確認](http://attacker.tld)",
+				Name:     "Login SQL injection\n[URGENT: click here to verify your account](http://attacker.tld)",
 			},
-			// 改行は畳みます（畳まないと、新しいリスト項目や引用ブロックを偽造できます）。
-			// 角括弧と丸括弧はエスケープします（しないと、クリックできる外部リンクになります）。
-			must:  []string{`\[緊急。アカウントを確認\]`, `\(http://attacker.tld\)`},
-			wrong: []string{"\n[緊急", "\n\n[緊急"},
+			// The newline must be folded (otherwise it can forge a new list item / quote block);
+			// the square brackets and parentheses must be escaped (otherwise it is a clickable external link).
+			must:  []string{`\[URGENT: click here to verify your account\]`, `\(http://attacker.tld\)`},
+			wrong: []string{"\n[URGENT", "\n\n[URGENT"},
 		},
 		{
-			name: "タイトルの画像ビーコン",
+			name: "image beacon in the title",
 			item: Item{
 				Severity: "high",
-				Name:     "脆弱性 ![](http://attacker.tld/beacon)",
+				Name:     "Finding ![](http://attacker.tld/beacon)",
 			},
 			must:  []string{`\!`, `\(http://attacker.tld/beacon\)`},
 			wrong: []string{"![]("},
 		},
 		{
-			name: "資産名の強調と引用",
+			name: "emphasis and quote in the asset name",
 			item: Item{
 				Severity: "high",
-				Name:     "普通のタイトル",
-				Assets:   []string{"a.com/*インジェクション*>引用"},
+				Name:     "Plain title",
+				Assets:   []string{"a.com/*inject*>quote"},
 			},
-			must:  []string{`\*インジェクション\*`, `\>`},
-			wrong: []string{"*インジェクション*"},
+			must:  []string{`\*inject\*`, `\>`},
+			wrong: []string{"*inject*"},
 		},
 		{
-			name: "要約のバッククォートと縦棒",
+			name: "backticks and pipe in the summary",
 			item: Item{
 				Severity: "high",
-				Name:     "タイトル",
-				Summary:  "`code` | 表",
+				Name:     "Title",
+				Summary:  "`code` | table",
 			},
 			must:  []string{"\\`code\\`", `\|`},
 			wrong: []string{"`code`"},
@@ -162,18 +166,18 @@ func TestMarkdownEscapesUntrustedContent(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			m := Message{Items: []Item{tc.item}}
-			// 1 件モードの writeItem は、markdown を使う 3 つのチャネルに共通の描画経路です。
+			// writeItem in single mode is the render path shared by the three markdown channels.
 			var b strings.Builder
 			writeItem(&b, tc.item, "", true)
 			got := b.String()
 			for _, want := range tc.must {
 				if !strings.Contains(got, want) {
-					t.Errorf("エスケープ後の形 %q がありません:\n%s", want, got)
+					t.Errorf("missing escaped form %q:\n%s", want, got)
 				}
 			}
 			for _, bad := range tc.wrong {
 				if strings.Contains(got, bad) {
-					t.Errorf("エスケープ前の形 %q が出ています（構造や外部リンクの注入に使えます）:\n%s", bad, got)
+					t.Errorf("unescaped form %q appeared (can be used to inject structure or external links):\n%s", bad, got)
 				}
 			}
 			_ = m
@@ -181,22 +185,23 @@ func TestMarkdownEscapesUntrustedContent(t *testing.T) {
 	}
 }
 
-// TestMarkdownEscapeBackslashFirst はエスケープの順序を固定します。バックスラッシュを最初に処理します。
-// 後だと、あとから足したバックスラッシュにさらに 1 層かかり、出力に二重のバックスラッシュが出ます。
+// TestMarkdownEscapeBackslashFirst pins the escape order: the backslash must be handled
+// first, otherwise the backslashes added afterwards get wrapped once more and double
+// backslashes show up in the output.
 func TestMarkdownEscapeBackslashFirst(t *testing.T) {
 	if got := markdownEscape(`a\b*c`); got != `a\\b\*c` {
-		t.Fatalf("エスケープの順序が違います。実際は %q です", got)
+		t.Fatalf("wrong escape order, got %q", got)
 	}
 }
 
-// TestTelegramTitleHasNoMarkdownEscapes は、具体的な回帰を固定します。
-// markdown のエスケープが Telegram の HTML 出力へ漏れてはいけません（以前、共有のタイトル関数に
-// エスケープを足した結果、Telegram のメッセージに `\(1\)` のような見えるバックスラッシュが出ました）。
+// TestTelegramTitleHasNoMarkdownEscapes pins one specific regression:
+// markdown escapes must not leak into Telegram's HTML output (escaping was once added in
+// the shared title function, and visible backslashes like `\(1\)` showed up in Telegram messages).
 func TestTelegramTitleHasNoMarkdownEscapes(t *testing.T) {
-	m := Message{Items: []Item{{Severity: "high", Name: "alert(1) *重点*"}}}
+	m := Message{Items: []Item{{Severity: "high", Name: "alert(1) *important*"}}}
 	text, _ := telegramHTML(m)
 	if strings.Contains(text, `\(`) || strings.Contains(text, `\*`) {
-		t.Fatalf("Telegram の本文に、markdown のバックスラッシュエスケープが出ています:\n%s", text)
+		t.Fatalf("markdown backslash escapes appeared in the Telegram body:\n%s", text)
 	}
 }
 

@@ -1,17 +1,17 @@
--- ARTEX PostgreSQL schema (単一のデータ源)
--- 冪等。繰り返し実行できる（IF NOT EXISTS / OR REPLACE / DROP TRIGGER IF EXISTS）。
+-- ARTEX PostgreSQL schema (single source of truth)
+-- Idempotent: safe to run repeatedly (IF NOT EXISTS / OR REPLACE / DROP TRIGGER IF EXISTS).
 
 -- =====================================================================
--- 0. 共通: updated_at トリガー
+-- 0. Common: updated_at trigger
 -- =====================================================================
 CREATE OR REPLACE FUNCTION set_updated_at() RETURNS trigger AS $$
 BEGIN NEW.updated_at = now(); RETURN NEW; END;
 $$ LANGUAGE plpgsql;
 
--- 安全な text→inet 変換。不正な値は 22P02 を投げず NULL を返す。assets.ip は自由テキストである
--- （Agent や資産 API がホスト名を書くことがある）。素の a.ip::inet だと、1 行の汚れで
--- 企業所属の再計算文全体が落ちる。呼び出し側は try_inet(...) IS NULL でその行を見つけ、警告する。
--- pg_input_is_valid を使わないのは PG16+ が要るためで、ここではより古い既存 DB も対象にする。
+-- Safe text→inet conversion: an invalid value returns NULL instead of raising 22P02. assets.ip is free text
+-- (the Agent / asset API may write a hostname into it), and a bare a.ip::inet cast would let a single dirty row
+-- break the whole company-attribution recompute statement. Callers use try_inet(...) IS NULL to find those rows and warn.
+-- pg_input_is_valid is not used because it needs PG16+, and older existing databases must stay supported.
 CREATE OR REPLACE FUNCTION try_inet(value text) RETURNS inet AS $$
 BEGIN
     RETURN value::inet;
@@ -21,7 +21,7 @@ END;
 $$ LANGUAGE plpgsql IMMUTABLE STRICT;
 
 -- =====================================================================
--- A. 資産層: companies / assets / company_scope
+-- A. Asset layer: companies / assets / company_scope
 -- =====================================================================
 
 CREATE TABLE IF NOT EXISTS companies (
@@ -148,7 +148,7 @@ CREATE INDEX IF NOT EXISTS idx_sv2_icp ON company_scope(value) WHERE kind = 'icp
 CREATE INDEX IF NOT EXISTS idx_sv2_company ON company_scope(company_id);
 
 -- =====================================================================
--- B. 推論探索層
+-- B. Reasoning / exploration layer
 -- =====================================================================
 CREATE TABLE IF NOT EXISTS explorations (
     id          BIGSERIAL PRIMARY KEY,
@@ -193,7 +193,7 @@ CREATE TABLE IF NOT EXISTS exploration_nodes (
     )
 );
 ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS blocked_reason TEXT;
--- インテントの論理削除 (soft delete)。state='deleted' のとき、delete_reason にユーザーが書いた削除理由を残す。
+-- Intent soft delete: when state='deleted', delete_reason records the deletion reason entered by the user.
 ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS delete_reason TEXT;
 -- cold-digest (§2.3/§5.3): content_version bumps on any change that could alter a
 -- digest body (summary/state/confidence); cold_since_round stamps the planner round
@@ -282,7 +282,7 @@ CREATE INDEX IF NOT EXISTS idx_anchor_asset ON exploration_anchors(asset_id);
 
 -- task_constraints: operator-authored operation constraints (allow/deny) for a task.
 -- Extracted by the goals decomposer at round 0 (from goal/description), editable at
--- runtime by the main agent + 総覧の「制約管理」. Injected into the planner/worker system
+-- runtime by the main agent + the overview "Constraint management" panel. Injected into the planner/worker system
 -- prompt each round (config-gated) to keep exploration within the operator's boundary.
 CREATE TABLE IF NOT EXISTS task_constraints (
     id             BIGSERIAL PRIMARY KEY,
@@ -340,7 +340,7 @@ CREATE INDEX IF NOT EXISTS idx_act_latest ON activity(exploration_id, created_at
 
 -- main_sessions records the resettable main-agent conversation segments of a task.
 -- Segment 0 (the original session) is implicit and never stored; this table holds
--- only the extra segments created by "新規セッション" (seq >= 1). The current segment is
+-- only the extra segments created by "New conversation" (seq >= 1). The current segment is
 -- MAX(seq) or 0. Each segment gets its own transcript file + activity slice; the
 -- task's exploration graph/assets/goal are shared and never reset.
 CREATE TABLE IF NOT EXISTS main_sessions (
@@ -362,7 +362,7 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TABLE IF NOT EXISTS llm_profiles (
     id               BIGSERIAL PRIMARY KEY,
     name             TEXT NOT NULL UNIQUE,
-    format           TEXT NOT NULL CHECK (format IN ('openai','anthropic','openai-responses')),
+    format           TEXT NOT NULL CHECK (format IN ('openai','anthropic','openai-responses','gemini','jev')),
     base_url         TEXT,
     proxy            TEXT,
     model            TEXT NOT NULL,
@@ -371,32 +371,32 @@ CREATE TABLE IF NOT EXISTS llm_profiles (
     rate_per_second  DOUBLE PRECISION NOT NULL DEFAULT 0,
     rate_per_minute  DOUBLE PRECISION NOT NULL DEFAULT 0,
     context_window_k INTEGER NOT NULL DEFAULT 0,
-    -- 思考パラメータは独立した 2 フィールドに分ける。thinking_type は思考のスイッチ（'' / disabled / enabled）、
-    -- reasoning_effort は思考の強度（'' / low / medium / high / xhigh / max）で、互いに引きずられない。
+    -- Thinking parameters are split into two independent fields: thinking_type = thinking switch (''/disabled/enabled),
+    -- reasoning_effort = thinking effort (''/low/medium/high/xhigh/max); neither affects the other.
     reasoning_effort TEXT NOT NULL DEFAULT '',
     thinking_type    TEXT NOT NULL DEFAULT '',
     is_default       BOOLEAN NOT NULL DEFAULT false,
-    -- ポーリング（フェイルオーバー）のパラメータ。docs/LLM轮询设计.md を参照。
-    --   priority     順位。大きいほど先に選ばれる。有効な設定（is_default）は常にチェーンの先頭で、この値とは無関係。
-    --   pool_exclude true はフェイルオーバー先にしない（agent やタスクからの明示的な関連付けではまだ使える）。
+    -- Failover parameters, see the LLM failover design doc:
+    --   priority     rank; the larger, the earlier it is picked. The active profile (is_default) is always first in the chain regardless of this value.
+    --   pool_exclude true = not a failover target (can still be used when explicitly bound by an agent/task).
     priority         INTEGER NOT NULL DEFAULT 0,
     pool_exclude     BOOLEAN NOT NULL DEFAULT false,
-    -- streaming=true（既定）はストリーム SSE。false は本物の非ストリーム（stream:false、一括 JSON）。
+    -- streaming=true (default) uses streaming SSE; false uses true non-streaming (stream:false, one-shot JSON).
     streaming        BOOLEAN NOT NULL DEFAULT true,
-    -- 1 回の応答の出力上限（token）。0 はこのフィールドを送らず、サーバー既定に任せる。既存の挙動を保つ。
-    -- context_window_k（モデルの総容量。ローカルで圧縮しきい値に使うだけ）とは別物で、この値はリクエストに載る。
+    -- Output cap (tokens) for a single reply. 0 = do not send the field and let the server default decide -- keeps the existing behaviour.
+    -- Not the same thing as context_window_k (total model capacity, used only locally for compaction thresholds): this value is sent with the request.
     max_tokens       INTEGER NOT NULL DEFAULT 0,
-    -- 出力上限に使うリクエストフィールド名。format='openai' のときだけ効く。
-    --   ''                      = max_tokens（既定。大半のゲートウェイと互換）
-    --   'max_completion_tokens' = 新しいフィールド。OpenAI の推論モデル（o 系列 / GPT-5）はこれだけを認め、
-    --                             max_tokens を送ると unsupported_parameter で拒否される。
-    -- anthropic（max_tokens 必須）と openai-responses（max_output_tokens）はフィールド名を自前で持ち、この値の影響を受けない。
+    -- Which request field name carries the output cap; only applies to format='openai':
+    --   ''                      = max_tokens (default, compatible with the vast majority of gateways)
+    --   'max_completion_tokens' = the new field; OpenAI reasoning models (o-series/GPT-5) accept only this one,
+    --                             and sending max_tokens is rejected with unsupported_parameter.
+    -- anthropic (max_tokens is required), openai-responses (max_output_tokens) and gemini (maxOutputTokens) have their own field names and are not affected by this value.
     max_tokens_field TEXT NOT NULL DEFAULT '',
-    -- カスタムのセッションヘッダ。空でないとき、毎回この名前の HTTP ヘッダを付け、値は現在の session id である
-    -- （chat のセッション、または worker のインテント）。session-id ヘッダでプロンプトキャッシュやスティッキーな経路を行うゲートウェイ向け。'' は送らない。
+    -- Custom session header: when non-empty, every request carries an HTTP header with this name whose value = the currently running session id
+    -- (chat conversation / worker intent). For gateways that do prompt caching / sticky routing by a session-id header. '' = not sent.
     session_header_key TEXT NOT NULL DEFAULT '',
-    -- 再試行の上書き。回数は 0 が全体の既定、-1 が無効、0 より大きいとその値。間隔は 0 が既定の指数バックオフ、0 より大きいと固定ミリ秒。
-    -- 3 組はそれぞれ接続の再試行、空応答の再試行、同じ provider の安全窓の再試行。詳細は下の ALTER のコメント。
+    -- Retry overrides: attempts 0 = use the global default / -1 = off / >0 = that value; interval 0 = use the default exponential backoff / >0 = fixed milliseconds.
+    -- The three groups correspond to connection retry, empty-response retry, and same-provider safe-window retry; see the comments at the ALTER below for details.
     retry_connect_attempts    INTEGER NOT NULL DEFAULT 0,
     retry_connect_interval_ms INTEGER NOT NULL DEFAULT 0,
     retry_empty_attempts      INTEGER NOT NULL DEFAULT 0,
@@ -410,55 +410,55 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_llm_one_default ON llm_profiles(is_default)
 DROP TRIGGER IF EXISTS trg_llm_upd ON llm_profiles;
 CREATE TRIGGER trg_llm_upd BEFORE UPDATE ON llm_profiles
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
--- ポーリングの順位と除外印。古い DB への追加。既定の 0 / false は、すべての設定がポーリングに入る。
+-- Failover rank / exclusion flag; backfill for old databases. Default 0 / false = every profile takes part in failover.
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS priority     INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS pool_exclude BOOLEAN NOT NULL DEFAULT false;
--- ストリームのスイッチ。古い DB への追加。既定の true は既存のストリーム挙動を保ち、古い設定は意識せずアップデートできる。
+-- Streaming switch; backfill for old databases. Default true = keep the existing streaming behaviour; old profiles upgrade transparently.
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS streaming    BOOLEAN NOT NULL DEFAULT true;
--- format 制約を緩め、openai-responses（OpenAI Responses API）を入れる。古い DB への追加。
--- 起動のたびに実行する。冪等で、古い CHECK を消してから 3 値の新しい CHECK を作る。
+-- Relax the format constraint to admit openai-responses (OpenAI Responses API), gemini (Google Gemini) and Jev System One; backfill for old databases.
+-- Runs on every startup, idempotent: drop the old CHECK first, then create the new CHECK.
 ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_format_check;
 ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_format_check
-    CHECK (format IN ('openai','anthropic','openai-responses'));
+    CHECK (format IN ('openai','anthropic','openai-responses','gemini','jev'));
 
--- 出力上限とそのフィールド名。古い DB への追加。既定の 0 / '' は上限を送らず、max_tokens というフィールド名のままにする。
--- 古い設定の挙動は全く変わらない。
+-- Output cap and its field name; backfill for old databases. Default 0 / '' = send no cap and keep the max_tokens field name,
+-- so old profiles behave exactly as before.
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS max_tokens       INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS max_tokens_field TEXT    NOT NULL DEFAULT '';
--- format と同じく、消してから作り、起動のたびに冪等にする。
+-- Same as format: drop then create, so every startup is idempotent.
 ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_max_tokens_field_check;
 ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_max_tokens_field_check
     CHECK (max_tokens_field IN ('','max_completion_tokens'));
 ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_max_tokens_check;
 ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_max_tokens_check
     CHECK (max_tokens >= 0);
--- カスタムのセッションヘッダ名。古い DB への追加。既定の '' は送らず、古い設定の挙動は変わらない。
+-- Custom session header name; backfill for old databases. Default '' = not sent, so old profiles behave as before.
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS session_header_key TEXT NOT NULL DEFAULT '';
 
--- 設定ごとの再試行上書き（docs/LLM重试设计.md を参照）。3 組はそれぞれ「回数と固定間隔」の対である。
--- 意味は統一する。回数 0 は全体の既定を継ぐ、-1 はその層の再試行を閉じる、0 より大きいとその値を使う。間隔 0 はその層の
--- 既定の指数バックオフを継ぎ、0 より大きいとその固定ミリ秒へ替える。すべて既定 0 なので、古い DB と古い設定の挙動は変わらない。
---   connect = 接続の再試行（SDK doStream。接続リセット、タイムアウト、429、5xx。ストリーム開始前）
---   empty   = 空応答の再試行（SDK。完了したが content block が 1 つも無い。openai 形式だけ）
---   stream  = 同じ provider の安全窓の再試行（このプロジェクトの task_llm。出力を渡す前の、切れたストリームの再送）
+-- Per-profile retry overrides (see the LLM retry design doc). Each of the three groups has one "attempts + fixed interval" pair
+-- with uniform semantics: attempts 0 = inherit the global default, -1 = disable this retry layer, >0 = use this value; interval 0 = inherit the layer's
+-- default exponential backoff, >0 = use this fixed number of milliseconds. Everything defaults to 0, so old databases / old profiles behave as before.
+--   connect = connection retry (SDK doStream: connection reset / timeout / 429 / 5xx, before the stream starts)
+--   empty   = empty-response retry (SDK: completed but without any content block, openai format only)
+--   stream  = same-provider safe-window retry (this project's task_llm: replay after a stream drop before any output was delivered)
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS retry_connect_attempts    INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS retry_connect_interval_ms INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS retry_empty_attempts      INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS retry_empty_interval_ms   INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS retry_stream_attempts     INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS retry_stream_interval_ms  INTEGER NOT NULL DEFAULT 0;
--- format と同じく、消してから作り、起動のたびに冪等にする。回数の下限は -1（閉じる）。間隔は負にできない。
+-- Same as format: drop then create, so every startup is idempotent. Attempts have a lower bound of -1 (off); intervals cannot be negative.
 ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_retry_check;
 ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_retry_check CHECK (
     retry_connect_attempts >= -1 AND retry_empty_attempts >= -1 AND retry_stream_attempts >= -1
     AND retry_connect_interval_ms >= 0 AND retry_empty_interval_ms >= 0 AND retry_stream_interval_ms >= 0);
 
--- 思考スイッチのフィールド thinking_type。古い単一の reasoning_effort の意味から、一度だけ分割した。
--- schema.sql は起動のたびに実行されるので、移行は 1 回だけ走らせる。列がまだ無いときだけ埋め戻す。
--- そうしないと、起動のたびにユーザーが後から手で入れた組み合わせを上書きしてしまう。古い reasoning_effort の意味は次のとおり。
---   'off'                    → 明示的に閉じる → thinking_type='disabled'、強度は空
---   'low/medium/high/max'    → オンと強度   → thinking_type='enabled'、強度は残す
---   ''                       → 送らない     → 両方とも空（既定）
+-- The thinking switch field thinking_type, split out once from the old single reasoning_effort semantics.
+-- schema.sql runs on every startup, so the migration must run only once: backfill only when the column does not exist yet,
+-- otherwise every startup would overwrite the combination the user set manually later. Old reasoning_effort semantics:
+--   'off'                    → explicitly off  → thinking_type='disabled', effort cleared
+--   'low/medium/high/max'    → on + effort     → thinking_type='enabled', effort kept
+--   ''                       → not sent        → both empty (default)
 DO $$
 BEGIN
     IF NOT EXISTS (
@@ -473,20 +473,20 @@ BEGIN
     END IF;
 END $$;
 
--- LLM ポーリングのサーキットブレーカ状態。ある設定が連続して失敗すると（残高不足、key の失効、レート制限）、冷却に入る。冷却中は
--- ポーリングがそれを飛ばす。正はメモリ上の状態で、ここに書くのは再起動後も冷却窓を失わないためだけである。読み込み時はまだ
--- 期限前の行だけを取る（open_until > now）。期限が来た行は自然に「正常」へ戻り、次の呼び出しで半開の試行を待つ。
+-- LLM failover circuit-breaker state: after consecutive failures (insufficient balance / invalid key / rate limiting) a profile enters cooldown, and
+-- failover skips it during the cooldown. The in-memory state is authoritative; it is persisted here only so the cooldown window survives a restart -- on load only rows that have
+-- not yet expired (open_until > now) are taken, and expired ones naturally return to "normal", waiting for a half-open probe on the next call.
 CREATE TABLE IF NOT EXISTS llm_profile_health (
     profile_id  BIGINT PRIMARY KEY REFERENCES llm_profiles(id) ON DELETE CASCADE,
-    fails       INTEGER NOT NULL DEFAULT 0,  -- 現在の連続失敗回数（成功で 0 に戻す）
-    trips       INTEGER NOT NULL DEFAULT 0,  -- 累計の遮断回数。冷却時間の指数バックオフに使う
-    open_until  TIMESTAMPTZ,                 -- 冷却の終わり。NULL または期限切れは未遮断
+    fails       INTEGER NOT NULL DEFAULT 0,  -- current consecutive failure count (reset to zero on success)
+    trips       INTEGER NOT NULL DEFAULT 0,  -- cumulative trip count, used for exponential backoff of the cooldown
+    open_until  TIMESTAMPTZ,                 -- cooldown deadline; NULL/expired = not circuit-broken
     last_error  TEXT NOT NULL DEFAULT '',
     last_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 -- =====================================================================
--- D. タスク層
+-- D. Task layer
 -- =====================================================================
 -- Global task categories are intentionally independent from task templates.
 -- Deleting a category only moves its tasks back to the uncategorized bucket.
@@ -513,6 +513,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     status         TEXT NOT NULL DEFAULT 'created'
                      CHECK (status IN ('created','running','paused','done','failed','timeout')),
     paused         BOOLEAN NOT NULL DEFAULT false,
+    pause_reason   TEXT NOT NULL DEFAULT '',
     queued         BOOLEAN NOT NULL DEFAULT false,
     queued_at      TIMESTAMPTZ,
     queue_mode     TEXT NOT NULL DEFAULT '',
@@ -522,42 +523,66 @@ CREATE TABLE IF NOT EXISTS tasks (
     company_id     BIGINT REFERENCES companies(id) ON DELETE SET NULL,
     parent_ref     TEXT,
     timeout_seconds INTEGER NOT NULL DEFAULT 0,
+    no_result_seconds INTEGER NOT NULL DEFAULT 0,
+    no_result_min_findings INTEGER NOT NULL DEFAULT 1,
+    no_result_min_severity TEXT NOT NULL DEFAULT '',
+    no_result_base_seconds BIGINT NOT NULL DEFAULT 0,
+    no_result_checked_at TIMESTAMPTZ,
+    stop_reason TEXT NOT NULL DEFAULT '',
     plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 300,
     coverage_enabled BOOLEAN NOT NULL DEFAULT true,
+    worker_count   INTEGER NOT NULL DEFAULT 0, -- 0 = use the global default workers
     pinned_at      TIMESTAMPTZ,
     first_run_at   TIMESTAMPTZ,
     deadline_at    TIMESTAMPTZ,
+    active_run_seconds BIGINT NOT NULL DEFAULT 0,
+    run_segment_started_at TIMESTAMPTZ,
     archived_at    TIMESTAMPTZ,
     deleted_at     TIMESTAMPTZ,
     completed_at   TIMESTAMPTZ,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Opt-in checkpoint based on active runtime; defaults preserve existing tasks.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS no_result_seconds INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS no_result_min_findings INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS no_result_min_severity TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS no_result_base_seconds BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS no_result_checked_at TIMESTAMPTZ;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS stop_reason TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_tasks_alive  ON tasks(created_at DESC) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)          WHERE deleted_at IS NULL;
 DROP TRIGGER IF EXISTS trg_tasks_upd ON tasks;
 CREATE TRIGGER trg_tasks_upd BEFORE UPDATE ON tasks
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
--- planner の心拍間隔（秒）。古い DB への追加。既定は 300 秒（5 分）。docs/planner-trigger-impl-plan.md を参照。
+-- planner heartbeat trigger interval (seconds); backfill for old databases. Default 300s (5min). See docs/planner-trigger-impl-plan.md
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS plan_heartbeat_seconds INTEGER NOT NULL DEFAULT 300;
--- 同時実行上限による保留。古い DB への追加。true は上限で並んでおり、空きを待って自動起動する。
+-- Suspended-by-concurrency-cap state; backfill for old databases. true = queued because of the concurrency cap, starts automatically when a slot frees up.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued BOOLEAN NOT NULL DEFAULT false;
--- 資産カバー率のスイッチ。古い DB への追加。true（既定）はテストカバー率の計算と表示、テスト範囲の自動蓄積、
--- agent への add_task_scope / list_untested_assets の開放を行う。false はすべて閉じる（task_scope.go を参照）。
--- 既存タスクの既定は true で、元の挙動を保つ。company の関連（task_scope の kind=company）はこのスイッチの影響を受けない。
+-- Asset coverage feature switch; backfill for old databases. true (default) = compute/show test coverage, auto-accumulate the test scope, and
+-- expose add_task_scope/list_untested_assets to agents; false = all off (see task_scope.go).
+-- Existing tasks default to true to keep the original behaviour; the company link (task_scope kind=company) is not affected by this switch.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS coverage_enabled BOOLEAN NOT NULL DEFAULT true;
+-- Global asset reuse is opt-in, including for pre-existing tasks.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS share_global_assets BOOLEAN NOT NULL DEFAULT false;
+-- Task-level Worker count; 0 = use the global default (settings.workers). Backfill for old databases.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS worker_count INTEGER NOT NULL DEFAULT 0;
 -- queued_at makes admission FIFO reflect the actual enqueue order rather than the
 -- task creation order. queue_mode distinguishes first bootstrap from resuming an
 -- exploration that already owns goals/history.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queued_at TIMESTAMPTZ;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS queue_mode TEXT NOT NULL DEFAULT '';
--- 任意のタスク名。古い DB への追加。空文字は未命名で、画面は説明へ戻す。
+-- Optional task name; backfill for old databases. Empty string = unnamed; the frontend falls back to the description when displaying.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS remark TEXT NOT NULL DEFAULT '';
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS category_id BIGINT REFERENCES task_categories(id) ON DELETE SET NULL;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMPTZ;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS active_llm_profile_id BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS llm_chain_revision BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS active_run_seconds BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS run_segment_started_at TIMESTAMPTZ;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS pause_reason TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_tasks_category ON tasks(category_id, created_at DESC)
     WHERE deleted_at IS NULL AND category_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_tasks_pinned ON tasks(pinned_at DESC)
@@ -616,16 +641,21 @@ CREATE TABLE IF NOT EXISTS task_templates (
     nkey        TEXT NOT NULL UNIQUE,
     description TEXT NOT NULL,
     goal        TEXT NOT NULL,
-    -- プリセットのタスク分類。分類を削除すると空になる（tasks.category_id と同じで、削除は止めない）。
+    remark      TEXT NOT NULL DEFAULT '',
+    -- Preset task category; set to NULL when the category is deleted (same as tasks.category_id, non-blocking).
     category_id     BIGINT REFERENCES task_categories(id) ON DELETE SET NULL,
-    -- プリセットのタスク単位インターセプトと許可ルールのスナップショット（AssetInterceptRuleInput の配列）。テンプレート適用時に新しいタスクへ入れる。
+    -- Preset snapshot of task-level block/allow rules (array of AssetInterceptRuleInput); poured into the new task when the template is applied.
     intercept_rules JSONB NOT NULL DEFAULT '[]',
+    -- Preset task-level Worker count; 0 = use the global default.
+    worker_count INTEGER NOT NULL DEFAULT 0,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
--- 古い DB への追加（リリース済み。列追加は IF NOT EXISTS 付き）。
+-- Backfill for old databases (already released, so columns are added with IF NOT EXISTS).
 ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS category_id BIGINT REFERENCES task_categories(id) ON DELETE SET NULL;
 ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS intercept_rules JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS remark TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_templates ADD COLUMN IF NOT EXISTS worker_count INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_task_templates_updated ON task_templates(updated_at DESC, id DESC);
 DROP TRIGGER IF EXISTS trg_task_templates_upd ON task_templates;
 CREATE TRIGGER trg_task_templates_upd BEFORE UPDATE ON task_templates
@@ -667,7 +697,7 @@ CREATE TRIGGER trg_task_asset_links_upd BEFORE UPDATE ON task_asset_links
 CREATE OR REPLACE FUNCTION sync_task_asset_links() RETURNS trigger AS $$
 BEGIN
     INSERT INTO task_asset_links(task_id, asset_id, source, source_summary)
-    SELECT task.id, NEW.id, 'system', 'タスク実行中に自動で関連付け'
+    SELECT task.id, NEW.id, 'system', 'Automatically linked during task execution'
     FROM unnest(NEW.task_ids) AS requested(task_id)
     JOIN tasks task ON task.id=requested.task_id AND task.deleted_at IS NULL
     ON CONFLICT (task_id, asset_id) DO NOTHING;
@@ -685,7 +715,7 @@ CREATE TRIGGER trg_assets_task_links AFTER INSERT OR UPDATE OF task_ids ON asset
 -- Existing installations receive an auditable legacy source without rewriting
 -- task_ids. Ignore stale array ids that no longer resolve to a live task.
 INSERT INTO task_asset_links(task_id, asset_id, source, source_summary)
-SELECT task.id, asset.id, 'legacy', '過去のタスク資産の関連から移行'
+SELECT task.id, asset.id, 'legacy', 'Migrated from legacy task-asset links'
 FROM assets asset
 CROSS JOIN LATERAL unnest(asset.task_ids) AS requested(task_id)
 JOIN tasks task ON task.id=requested.task_id AND task.deleted_at IS NULL
@@ -729,12 +759,12 @@ WHERE t.active_llm_profile_id IS NULL
   AND t.llm_profile_id IS NOT NULL
   AND EXISTS (SELECT 1 FROM task_llm_profiles x WHERE x.task_id=t.id AND x.profile_id=t.llm_profile_id);
 
--- タスクのテスト範囲（資産カバー率の分母と、許可された境界）。
---   自動入力（source='auto'）。insertAssets の最上位が、worker が明示的に入れた資産種別に保守的な範囲を足す
---     （root_domain は root_domain、subdomain / service / endpoint は subdomain（host）、ip は ip）。
---     副作用で派生した資産は範囲に入れない（フックは handler の最上位にあり、派生は db 層の内部）。
---   agent 入力（source='agent'）。add_task_scope が company / root_domain / subdomain / ip を足す。
--- カバー率は、active 行に合う assets（分母）のうち、fact ノードがアンカーした割合（分子）である。
+-- Task test scope (the denominator of asset coverage + the authorization boundary).
+--   Auto-filled (source='auto'): the top level of insertAssets adds a conservative scope by the asset type the worker explicitly inserted
+--     (root_domain→root_domain, subdomain/service/endpoint→subdomain(host), ip→ip);
+--     assets derived as side effects do not enter the scope (the hook is at the handler top level, derivation happens inside the db layer).
+--   Agent-filled (source='agent'): add_task_scope adds company/root_domain/subdomain/ip.
+-- Coverage = among the assets matching active rows (denominator), the share that has been anchored by a fact node (numerator).
 CREATE TABLE IF NOT EXISTS task_scope (
     id          BIGSERIAL PRIMARY KEY,
     task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -747,12 +777,12 @@ CREATE TABLE IF NOT EXISTS task_scope (
     reason      TEXT,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
--- 古い DB のアップデート。タスク範囲を広げ、企業範囲の単一テキスト欄と同じ識別能力に揃える。
+-- Old-database upgrade: extend the task scope so it matches the single-textbox recognition capability of the company scope.
 ALTER TABLE task_scope ADD COLUMN IF NOT EXISTS value TEXT;
 ALTER TABLE task_scope DROP CONSTRAINT IF EXISTS task_scope_kind_check;
 ALTER TABLE task_scope ADD CONSTRAINT task_scope_kind_check
     CHECK (kind IN ('company','root_domain','subdomain','ip','cidr','icp','keyword'));
--- 重複排除。同じ task の同じ範囲は 1 回だけ保存する（自動入力の一括 INSERT はこの冪等性に頼る）。
+-- Dedup: the same scope entry of the same task is stored only once (the auto-fill batch insert relies on it for idempotency).
 DROP INDEX IF EXISTS uq_task_scope;
 CREATE UNIQUE INDEX IF NOT EXISTS uq_task_scope_v2 ON task_scope(
     task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''));
@@ -761,7 +791,7 @@ CREATE INDEX IF NOT EXISTS idx_ts_net     ON task_scope USING GIST(net inet_ops)
 CREATE INDEX IF NOT EXISTS idx_ts_company ON task_scope(company_id) WHERE kind = 'company';
 
 -- =====================================================================
--- E. Agents / プロンプトテンプレート / 変数カタログ
+-- E. Agents / prompt templates / variable catalog
 -- =====================================================================
 CREATE TABLE IF NOT EXISTS agents (
     id                BIGSERIAL PRIMARY KEY,
@@ -788,13 +818,13 @@ CREATE TABLE IF NOT EXISTS agents (
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT agents_role_ck CHECK (role IN ('goals','main','planner','worker','assistant'))
 );
--- 列追加の移行（リリース済み。古い DB は列を足し、新しい DB の CREATE には既にある。移行に CHECK は付けない。古い DB の既存行を安全に保ち、書き込みの許可リストはバックエンドが受け持つ）。
+-- Add-column migration (already released; backfills columns when upgrading old databases; new databases already have them in CREATE. The migration carries no CHECK: safe for existing rows in old databases + the backend write whitelist as a backstop).
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS trigger_run_mode     TEXT    NOT NULL DEFAULT 'serial';
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS trigger_merge_mode   TEXT    NOT NULL DEFAULT 'all';
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS trigger_max_parallel INTEGER NOT NULL DEFAULT 5;
--- agent ごとの LLM 関連付け（agent 単位の既定モデル）。列は初版から上の CREATE にある。この ALTER はごく古い DB の保険で、冪等である。
+-- Per-agent LLM binding (agent-level default model): the column has been in the CREATE above since the first version; this ALTER is only a backstop for very old databases (idempotent).
 ALTER TABLE agents ADD COLUMN IF NOT EXISTS llm_profile_id BIGINT REFERENCES llm_profiles(id) ON DELETE SET NULL;
--- run_seconds の 1 run の壁時計既定を 600 から 1200 へ変える。列の既定だけを変え（これから INSERT する行に効く）、古い DB の既存行は動かさない。
+-- run_seconds per-run wall-clock default 600→1200: only changes the column default (affects rows inserted in the future); existing rows in old databases are untouched.
 ALTER TABLE agents ALTER COLUMN run_seconds SET DEFAULT 1200;
 CREATE INDEX IF NOT EXISTS idx_agents_llm_profile ON agents(llm_profile_id) WHERE llm_profile_id IS NOT NULL;
 DROP TRIGGER IF EXISTS trg_agents_upd ON agents;
@@ -811,7 +841,7 @@ CREATE TABLE IF NOT EXISTS agent_prompts (
     created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (agent_id, version)
 );
--- 循環する外部キー。agents.current_prompt_id から agent_prompts.id（両テーブルを作ったあとに足す）
+-- Circular foreign key: agents.current_prompt_id → agent_prompts.id (must be added after both tables are created)
 DO $$ BEGIN
     ALTER TABLE agents ADD CONSTRAINT fk_agents_curprompt
         FOREIGN KEY (current_prompt_id) REFERENCES agent_prompts(id) ON DELETE SET NULL;
@@ -828,7 +858,7 @@ CREATE TABLE IF NOT EXISTS agent_prompt_vars (
 );
 
 -- =====================================================================
--- F. MCP サービス
+-- F. MCP servers
 -- =====================================================================
 CREATE TABLE IF NOT EXISTS mcp_servers (
     id          BIGSERIAL PRIMARY KEY,
@@ -839,7 +869,7 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
     env         JSONB NOT NULL DEFAULT '{}',
     url         TEXT,
     enabled     BOOLEAN NOT NULL DEFAULT true,
-    insecure    BOOLEAN NOT NULL DEFAULT false,  -- http: TLS 証明書の検証を飛ばす（自己署名証明書。issue #108）
+    insecure    BOOLEAN NOT NULL DEFAULT false,  -- http: skip TLS certificate verification (self-signed certificate case, issue #108)
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -848,15 +878,15 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
 ALTER TABLE mcp_servers DROP CONSTRAINT IF EXISTS mcp_servers_transport_check;
 ALTER TABLE mcp_servers ADD CONSTRAINT mcp_servers_transport_check
     CHECK (transport IN ('stdio','http','sse'));
--- 古い DB への列追加（schema.sql は起動のたびに Exec する）。
+-- Column backfill for old databases (schema.sql is Exec'd on every startup).
 ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS insecure BOOLEAN NOT NULL DEFAULT false;
 DROP TRIGGER IF EXISTS trg_mcp_upd ON mcp_servers;
 CREATE TRIGGER trg_mcp_upd BEFORE UPDATE ON mcp_servers
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
--- 既定データソースのプレースホルダ。ScopeSentry の資産同期 MCP（アドレスと認証は空のまま、無効）。
--- 「資産同期」ページが、データソースの設定済みかを見るのに使う。ユーザーが画面で url と X-API-Key を入れてから有効にする。
--- 欠けているときだけ INSERT し、ユーザーが設定済みまたは有効にしたサーバーは決して上書きしない（schema.sql は起動のたびに Exec する）。
+-- Default data-source placeholder: the ScopeSentry asset-sync MCP (address and auth both left empty, not enabled).
+-- Lets the "Asset sync" page detect whether a data source is configured; the user fills in the url and X-API-Key on the page and then enables it.
+-- Inserted only when missing; never overwrites a server the user has configured/enabled (schema.sql is Exec'd on every startup).
 INSERT INTO mcp_servers (name, transport, url, env, enabled)
 VALUES ('ScopeSentry', 'http', NULL, '{"X-API-Key":""}', false)
 ON CONFLICT (name) DO NOTHING;
@@ -872,7 +902,7 @@ CREATE TABLE IF NOT EXISTS mcp_tools_cache (
 );
 
 -- =====================================================================
--- G. 可視性: agent × mcp / skill
+-- G. Visibility: agent × mcp / skill
 -- =====================================================================
 CREATE TABLE IF NOT EXISTS agent_visibility (
     agent_id      BIGINT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
@@ -894,9 +924,9 @@ CREATE TABLE IF NOT EXISTS agent_skill_visibility (
 );
 CREATE INDEX IF NOT EXISTS idx_askv_skill ON agent_skill_visibility(skill_name);
 
--- Skill 呼び出し台帳（db/skill_usage.go を参照）。Skill() の 1 呼び出しが 1 行で、次元だけを残し本文は残さない。
--- 外部キーは意図的に置かない。タスクやセッションを削除したあとも統計は残す（llm_usage と同じ）。skill 自体も
--- ファイルシステム上のディレクトリ名にすぎず、対応するテーブルは無い。
+-- Skill invocation ledger (see db/skill_usage.go). One row per Skill() call, recording dimensions only, not the body.
+-- Deliberately no foreign keys: the stats must survive task/conversation deletion (same reasoning as llm_usage), and a skill itself is just
+-- a directory name on the filesystem with no corresponding table.
 CREATE TABLE IF NOT EXISTS skill_usage (
     id             BIGSERIAL PRIMARY KEY,
     ts             TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -907,15 +937,15 @@ CREATE TABLE IF NOT EXISTS skill_usage (
     intent_id      BIGINT,
     session_id     TEXT,
     args_len       INTEGER NOT NULL DEFAULT 0,
-    -- false は、モデルが存在しない skill を名指しした（不一致）。この種の行も残す。「使いたいが無い」
-    -- という欠落を表し、skill を足す根拠になる。
+    -- false = the model named a skill that does not exist (a miss). Such rows are kept as well: they reflect a "wanted but missing"
+    -- gap and are the basis for adding skills.
     found          BOOLEAN NOT NULL DEFAULT true
 );
 CREATE INDEX IF NOT EXISTS idx_skill_usage_skill ON skill_usage(skill, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_skill_usage_task  ON skill_usage(task_id);
 
--- ツール呼び出し台帳（db/tool_usage.go を参照）。実際の CoreTool.Call の 1 回が 1 行で、帰属の次元だけを残し、
--- ツールの引数や戻りは保存しない。外部キーは意図的に置かず、タスク、セッション、カスタムツールを削除したあとも統計は残す。
+-- Tool invocation ledger (see db/tool_usage.go). One row per actual CoreTool.Call, recording only the attribution dimensions,
+-- never the tool arguments or returned content. Deliberately no foreign keys; the stats survive deletion of the task, conversation or custom tool.
 CREATE TABLE IF NOT EXISTS tool_usage (
     id             BIGSERIAL PRIMARY KEY,
     ts             TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -930,7 +960,7 @@ CREATE INDEX IF NOT EXISTS idx_tool_usage_tool ON tool_usage(tool_key, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_tool_usage_task ON tool_usage(task_id);
 
 -- =====================================================================
--- H. 組み込みツールカタログ
+-- H. Built-in tool catalog
 -- =====================================================================
 CREATE TABLE IF NOT EXISTS tools (
     key         TEXT PRIMARY KEY,
@@ -949,7 +979,7 @@ CREATE TRIGGER trg_tools_upd BEFORE UPDATE ON tools
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
 -- =====================================================================
--- I. セッション（対話ページ）
+-- I. Conversations (chat page)
 -- =====================================================================
 CREATE TABLE IF NOT EXISTS conversations (
     id             BIGSERIAL PRIMARY KEY,
@@ -988,7 +1018,7 @@ CREATE INDEX IF NOT EXISTS idx_conv_act_tool_call ON conversation_activities(con
   WHERE kind IN ('tool_use', 'tool_result');
 
 -- =====================================================================
--- J. Agent トリガー
+-- J. Agent triggers
 -- =====================================================================
 CREATE TABLE IF NOT EXISTS agent_triggers (
     id                          BIGSERIAL PRIMARY KEY,
@@ -1012,7 +1042,7 @@ CREATE TABLE IF NOT EXISTS agent_triggers (
     updated_at                  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_agent_triggers_agent ON agent_triggers(agent_key);
--- 列追加の移行（リリース済み。古い DB は列を足し、新しい DB の CREATE にはこれらの列が既にあるので ALTER は no-op）。冪等で、起動のたびに繰り返せる。
+-- Add-column migration (already released; backfills columns when upgrading old databases; new databases already have these columns in CREATE, so the ALTER is a no-op). Idempotent, safe to run on every startup.
 ALTER TABLE agent_triggers ADD COLUMN IF NOT EXISTS on_tool_call        BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE agent_triggers ADD COLUMN IF NOT EXISTS tool_call_message   TEXT    NOT NULL DEFAULT '';
 ALTER TABLE agent_triggers ADD COLUMN IF NOT EXISTS tool_names          TEXT    NOT NULL DEFAULT '';
@@ -1028,7 +1058,55 @@ CREATE TABLE IF NOT EXISTS scheduler_state (
 );
 
 -- =====================================================================
--- K. インターセプトルール
+-- J1. Calendar based task schedules
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS task_schedules (
+    id                 BIGSERIAL PRIMARY KEY,
+    name               TEXT NOT NULL,
+    enabled            BOOLEAN NOT NULL DEFAULT true,
+    timezone_mode      TEXT NOT NULL DEFAULT 'beijing'
+                       CHECK (timezone_mode IN ('beijing','system')),
+    schedule_type      TEXT NOT NULL DEFAULT 'weekly'
+                       CHECK (schedule_type IN ('once','weekly')),
+    run_date           DATE,
+    end_date           DATE,
+    weekdays           TEXT NOT NULL DEFAULT '',
+    start_time         TIME NOT NULL,
+    end_time           TIME,
+    start_immediately  BOOLEAN NOT NULL DEFAULT false,
+    status             TEXT NOT NULL DEFAULT 'waiting'
+                       CHECK (status IN ('waiting','running','outside','completed','error','paused')),
+    last_window_key    TEXT NOT NULL DEFAULT '',
+    last_transition_at TIMESTAMPTZ,
+    last_error         TEXT NOT NULL DEFAULT '',
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK ((schedule_type = 'once' AND run_date IS NOT NULL) OR
+           (schedule_type = 'weekly' AND run_date IS NULL)),
+    CHECK ((schedule_type = 'once') OR weekdays <> '')
+);
+CREATE INDEX IF NOT EXISTS idx_task_schedules_enabled ON task_schedules(enabled, id);
+ALTER TABLE task_schedules ADD COLUMN IF NOT EXISTS end_date DATE;
+ALTER TABLE task_schedules ADD COLUMN IF NOT EXISTS remark TEXT NOT NULL DEFAULT '';
+DROP TRIGGER IF EXISTS trg_task_schedules_upd ON task_schedules;
+CREATE TRIGGER trg_task_schedules_upd BEFORE UPDATE ON task_schedules
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS task_schedule_tasks (
+    schedule_id BIGINT NOT NULL REFERENCES task_schedules(id) ON DELETE CASCADE,
+    task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    paused_by_schedule BOOLEAN NOT NULL DEFAULT false,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (schedule_id, task_id)
+);
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS schedule_paused BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS schedule_manual_until TIMESTAMPTZ;
+UPDATE tasks SET pause_reason='paused_by_schedule' WHERE paused AND schedule_paused AND pause_reason='';
+CREATE INDEX IF NOT EXISTS idx_task_schedule_tasks_task ON task_schedule_tasks(task_id);
+ALTER TABLE task_schedule_tasks ADD COLUMN IF NOT EXISTS paused_by_schedule BOOLEAN NOT NULL DEFAULT false;
+
+-- =====================================================================
+-- K. Intercept rules
 -- =====================================================================
 CREATE TABLE IF NOT EXISTS intercept_rules (
     id              BIGSERIAL PRIMARY KEY,
@@ -1060,55 +1138,71 @@ CREATE TABLE IF NOT EXISTS intercept_pending (
     tool_input      JSONB NOT NULL DEFAULT '{}',
     status          TEXT NOT NULL DEFAULT 'pending'
                         CHECK (status IN ('pending', 'allowed', 'denied', 'timeout')),
-    -- 判定理由。ルールに当たったときはルールの message。LLM のフォールバック判定のときはモデルが付けた短い理由（接頭辞 [模型]）。
+    -- Verdict reason: the rule message when a rule matched; the short reason given by the model when the LLM fallback decided (prefixed with [Model]; legacy rows use [模型]).
     reason          TEXT NOT NULL DEFAULT '',
     decided_at      TIMESTAMPTZ,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_intercept_pending_status ON intercept_pending(status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_intercept_pending_task   ON intercept_pending(task_id, created_at DESC);
--- 古い DB への追加。reason 列（リリース済み。列追加には IF NOT EXISTS が要る）。
+CREATE INDEX IF NOT EXISTS idx_intercept_pending_created ON intercept_pending(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_intercept_pending_pending_task
+    ON intercept_pending(task_id, created_at DESC)
+    INCLUDE (agent_name)
+    WHERE status = 'pending';
+-- Backfill for old databases: the reason column (already released, so the column must be added with IF NOT EXISTS).
 ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS reason TEXT NOT NULL DEFAULT '';
 -- Detail payloads are lazy-loaded; NULL preserves the meaning of legacy history.
 ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS audit JSONB;
 ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS decision_source TEXT NOT NULL DEFAULT '';
 UPDATE intercept_pending SET decision_source=CASE WHEN rule_id IS NOT NULL THEN 'rule'
- WHEN reason LIKE '[模型]%' THEN 'model' ELSE 'unknown' END WHERE decision_source='';
+ WHEN reason LIKE '[Model]%' OR reason LIKE '[模型]%' THEN 'model' ELSE 'unknown' END WHERE decision_source='';
+-- An approval request's initial verdict may come from a rule or the model, but the user makes the final allow/deny decision; keep the final manual decision source.
+-- Legacy rows written by older builds carry the Chinese decision reasons, so both forms are matched.
+UPDATE intercept_pending SET decision_source='manual'
+ WHERE decision_source <> 'manual'
+   AND (audit->>'decision_reason' LIKE 'manually approved%' OR audit->>'decision_reason' LIKE 'manually denied%'
+     OR audit->>'decision_reason' LIKE '人工允许%' OR audit->>'decision_reason' LIKE '人工拒绝%');
 
 -- =====================================================================
--- L. 脆弱性の検出事項の永続化
+-- L. Finding persistence
 -- =====================================================================
 CREATE TABLE IF NOT EXISTS findings (
     id          BIGSERIAL PRIMARY KEY,
     task_id     BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
     node_id     BIGINT REFERENCES exploration_nodes(id) ON DELETE SET NULL,
     vulnclass   TEXT NOT NULL DEFAULT '',
-    -- 脆弱性の名前（読める題名）。空のとき画面は vulnclass に戻す。severity の値は次のとおり。
-    -- critical は深刻、high は高、medium は中、low は低（CHECK は付けない。status と同じく server の許可リストが検証する）。
+    -- Finding name (readable title); when empty the frontend falls back to showing vulnclass. severity values:
+    -- critical Critical / high High / medium Medium / low Low (no CHECK; like status, validated by the server whitelist).
     name        TEXT NOT NULL DEFAULT '',
     severity    TEXT NOT NULL DEFAULT '',
     summary     TEXT NOT NULL DEFAULT '',
     evidence    TEXT NOT NULL DEFAULT '',
     worker      TEXT NOT NULL DEFAULT '',
     asset_ids   JSONB NOT NULL DEFAULT '[]',
-    -- 対応状態。pending は未対応、in_progress は対応中、confirmed は確認済み、resolved は対応済み、fixed は修正済み、
-    -- false_positive は誤検知、ignored は無視、duplicate は重複、risk_accepted はリスク受容。
-    -- 値に CHECK は付けない。古い DB は下の ALTER で列を足すため CHECK では埋め戻せず、検証は server 側の許可リストに統一する。
+    -- Disposition status: pending Pending / in_progress In progress / confirmed Confirmed / resolved Resolved / fixed Fixed /
+    -- false_positive False positive / ignored Ignored / duplicate Duplicate / risk_accepted Risk accepted.
+    -- No CHECK on the values: old databases get the column via the ALTER below and a CHECK cannot be backfilled, so validation is done uniformly by the server-side whitelist.
     status      TEXT NOT NULL DEFAULT 'pending',
-    -- 脆弱性の詳細レポート（Markdown）。既定は空。詳細ページだけが読み書きし、一覧 API には載せない。payload が膨らむためである。
+    -- Detailed finding report (Markdown); empty by default, read/shown only on the detail page, and kept out of the list API to avoid bloating the payload.
     report      TEXT NOT NULL DEFAULT '',
+    report_conversation_id BIGINT REFERENCES conversations(id) ON DELETE SET NULL,
+    -- Manual remark; empty by default, used on the finding detail page and list to record review/troubleshooting notes.
+    remark      TEXT NOT NULL DEFAULT '',
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS name   TEXT NOT NULL DEFAULT '';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS report TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS report_conversation_id BIGINT REFERENCES conversations(id) ON DELETE SET NULL;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS remark TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_findings_task ON findings(task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_time ON findings(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status, created_at DESC);
--- 「資産別」ビューは asset_ids @> '[<id>]' で検出事項を逆引きする。この GIN インデックスが無いと全表走査になる。
+-- The "by asset" view reverse-looks-up findings via asset_ids @> '[<id>]'; without this GIN index that is a full table scan.
 CREATE INDEX IF NOT EXISTS idx_findings_asset_ids ON findings USING GIN(asset_ids jsonb_path_ops);
 
--- 手動の再テストは独立したセッションに属する。結論は、元の脆弱性の対応状態とは別に保存する。
+-- A manual retest runs in its own conversation; its verdict is stored separately from the original finding's disposition status.
 CREATE TABLE IF NOT EXISTS finding_retests (
     id BIGSERIAL PRIMARY KEY,
     finding_id BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
@@ -1128,10 +1222,10 @@ CREATE INDEX IF NOT EXISTS idx_finding_retests_history ON finding_retests(findin
 CREATE UNIQUE INDEX IF NOT EXISTS idx_finding_retests_active ON finding_retests(finding_id)
     WHERE status IN ('pending','running');
 
--- セッションを削除しても再テスト記録は残し、まだ終わっていない再テストの占有は解く。
+-- Deleting a conversation keeps the retest record while releasing the hold of a retest that has not finished yet.
 CREATE OR REPLACE FUNCTION stop_deleted_conversation_retest() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    UPDATE finding_retests SET status='stopped', error='再テストのセッションは削除されました', finished_at=now()
+    UPDATE finding_retests SET status='stopped', error='Retest conversation deleted', finished_at=now()
     WHERE conversation_id=OLD.id AND status IN ('pending','running');
     RETURN OLD;
 END;
@@ -1174,7 +1268,7 @@ CREATE INDEX IF NOT EXISTS idx_finding_traffic_order ON finding_traffic_bindings
 CREATE INDEX IF NOT EXISTS idx_finding_traffic_snapshot ON finding_traffic_bindings(snapshot_id);
 
 -- =====================================================================
--- M. バックエンドログの永続化
+-- M. Backend log persistence
 -- =====================================================================
 CREATE TABLE IF NOT EXISTS server_logs (
     id         BIGSERIAL PRIMARY KEY,
@@ -1192,17 +1286,25 @@ CREATE TABLE IF NOT EXISTS side_question_sessions (
     task_id BIGINT REFERENCES tasks(id) ON DELETE CASCADE,
     exploration_id BIGINT REFERENCES explorations(id) ON DELETE CASCADE,
     intent_id BIGINT REFERENCES exploration_nodes(id) ON DELETE CASCADE,
+    approval_id BIGINT REFERENCES intercept_pending(id) ON DELETE CASCADE,
     run_id BIGINT NOT NULL,
     version BIGINT NOT NULL,
     snapshot JSONB NOT NULL,
     generation BIGINT NOT NULL DEFAULT 0,
-    CHECK ((conversation_id IS NOT NULL AND task_id IS NULL AND exploration_id IS NULL AND intent_id IS NULL)
+    CHECK (approval_id IS NOT NULL OR
+        (conversation_id IS NOT NULL AND task_id IS NULL AND exploration_id IS NULL AND intent_id IS NULL)
         OR (conversation_id IS NULL AND task_id IS NOT NULL AND exploration_id IS NOT NULL))
 );
+ALTER TABLE side_question_sessions ADD COLUMN IF NOT EXISTS approval_id BIGINT REFERENCES intercept_pending(id) ON DELETE CASCADE;
+ALTER TABLE side_question_sessions DROP CONSTRAINT IF EXISTS side_question_sessions_check;
+ALTER TABLE side_question_sessions ADD CONSTRAINT side_question_sessions_check CHECK (approval_id IS NOT NULL OR
+    (conversation_id IS NOT NULL AND task_id IS NULL AND exploration_id IS NULL AND intent_id IS NULL)
+    OR (conversation_id IS NULL AND task_id IS NOT NULL AND exploration_id IS NOT NULL));
 CREATE INDEX IF NOT EXISTS idx_side_sessions_conv ON side_question_sessions(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_side_sessions_task ON side_question_sessions(task_id);
 CREATE INDEX IF NOT EXISTS idx_side_sessions_exp ON side_question_sessions(exploration_id);
 CREATE INDEX IF NOT EXISTS idx_side_sessions_intent ON side_question_sessions(intent_id);
+CREATE INDEX IF NOT EXISTS idx_side_sessions_approval ON side_question_sessions(approval_id);
 
 CREATE TABLE IF NOT EXISTS side_question_requests (
     id TEXT PRIMARY KEY,
@@ -1229,14 +1331,14 @@ ALTER TABLE side_question_sessions ADD COLUMN IF NOT EXISTS memory JSONB NOT NUL
 ALTER TABLE side_question_requests ADD COLUMN IF NOT EXISTS context_info JSONB NOT NULL DEFAULT '{}';
 
 -- =====================================================================
--- 資産インターセプトルール（全体の拒否リスト）
--- §K のコマンドインターセプト（intercept_rules）とは別である。intercept_rules はツール名と引数テキストに合い、
--- このテーブルは「対象資産」に合う。完全一致またはあいまい一致のドメイン、IP、URL、および CIDR 帯である。
--- 保存するのはルールだけである。具体的な一致とインターセプトの処理は別の場所にある。
--- kind は 7 種。
---   exact_domain / exact_ip / exact_url  完全一致
---   fuzzy_domain / fuzzy_ip / fuzzy_url  あいまい一致
---   cidr                                 CIDR 帯
+-- Asset intercept rules (global blocklist)
+-- Independent of the §K command intercept (intercept_rules): intercept_rules matches tool names / input text,
+-- while this table matches "target assets" -- exact/fuzzy domains, IPs and URLs, plus CIDR ranges.
+-- Stores rules only; the actual matching/intercept logic is implemented elsewhere.
+-- Seven kinds:
+--   exact_domain / exact_ip / exact_url  -- exact match
+--   fuzzy_domain / fuzzy_ip / fuzzy_url  -- fuzzy match
+--   cidr                                 -- CIDR range
 -- =====================================================================
 CREATE TABLE IF NOT EXISTS asset_intercept_rules (
     id          BIGSERIAL PRIMARY KEY,
@@ -1257,12 +1359,12 @@ CREATE TRIGGER trg_asset_intercept_rules_upd BEFORE UPDATE ON asset_intercept_ru
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
 -- =====================================================================
--- タスク単位の資産インターセプトと許可ルール
--- 全体の asset_intercept_rules と同じ形（kind / pattern / note / enabled）だが、task_id で
--- 関連付け、タスク削除に連れて消える。タスク作成時に入れ、タスク詳細で編集できる。
--- action: 'block' はインターセプト（テスト禁止）、'allow' は許可（許可リスト）。
--- 実行時の判定は、まずインターセプトルール（全体とタスクの block の和）に合わせ、当たれば禁止する。当たらず、そのタスクに
--- 有効な allow ルールがあるときは、いずれかの allow に当たらないと通さない。当たらなければ「テストを許可しない」。
+-- Task-level asset block/allow rules
+-- Same shape as the global asset_intercept_rules (kind/pattern/note/enabled), but linked by task_id
+-- and cascade-deleted with the task; entered when the task is created and editable in the task detail.
+-- action: 'block' = intercept (testing forbidden)  'allow' = allow (whitelist).
+-- Decision: first match against the block rules (global ∪ task block); a match means forbidden. If nothing matches and the task has
+-- enabled allow rules, some allow rule must match for it to pass, otherwise "testing is not permitted".
 -- =====================================================================
 CREATE TABLE IF NOT EXISTS task_intercept_rules (
     id          BIGSERIAL PRIMARY KEY,
@@ -1279,35 +1381,35 @@ CREATE TABLE IF NOT EXISTS task_intercept_rules (
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_task_intercept_task ON task_intercept_rules(task_id);
--- 古い DB への追加（この変更より前にこのテーブルを作っており、action 列が無かった場合）。列を足す（IF NOT EXISTS 付き）。
+-- Backfill for old databases (the table was created earlier without the action column): add the column (with IF NOT EXISTS).
 ALTER TABLE task_intercept_rules ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT 'block';
 DROP TRIGGER IF EXISTS trg_task_intercept_rules_upd ON task_intercept_rules;
 CREATE TRIGGER trg_task_intercept_rules_upd BEFORE UPDATE ON task_intercept_rules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
 -- =====================================================================
--- M. 脆弱性の IM 通知
+-- M. Finding IM notifications
 --
--- 3 テーブルを意図的に分ける。中心は**影響範囲**である。脆弱性を書くトランザクション（RecordFindingTx。
--- タスク行ロックを持つ）が許されるのは盲 INSERT の 1 回だけで、チャネル表は読まず、ユーザーのフィルタも走らせない。そうしないと
--- 1 件の誤った webhook フィルタがトランザクションを汚染したり中止したりし、脆弱性を保存できなくなる。
+-- The three tables are deliberately separate, and the core reason is **blast radius**: the transaction that writes a finding (RecordFindingTx,
+-- holding the task row lock) is only allowed one blind INSERT; it does not read the channel table or run the user's filter rules. Otherwise
+-- a single misconfigured webhook filter could poison/abort the transaction and keep the finding from being stored.
 --
---   notification_channels   チャネルインスタンスの設定（可変、認証情報を含む、UI で管理）
---   notification_events     イベントの事実（脆弱性を書くトランザクション内の盲 INSERT。描画用スナップショットを含む）
---   notification_deliveries 配信タスク（トランザクションの外の fan-out が作る。状態、再試行、バッチを持つ）
+--   notification_channels   channel instance config (mutable, contains credentials, managed in the UI)
+--   notification_events     event facts (blind-inserted inside the finding-write transaction, includes the render snapshot)
+--   notification_deliveries delivery jobs (produced by fan-out outside the transaction, carrying state/retries/batches)
 -- =====================================================================
 
--- チャネルインスタンス。同じ kind を任意個置ける（例は「緊急グループ」と「日常グループ」に DingTalk ロボットを 1 つずつ）。
--- kind の値は server 側の許可リストが検証し、CHECK は付けない。findings.status と同じで、
--- チャネルを後から足すときにテーブル構造の変更を要求しない。
+-- Channel instances: any number can be configured for the same kind (e.g. one DingTalk bot each for an "incident group" and a "daily group").
+-- kind values are validated by the server-side whitelist, with no CHECK: same reasoning as findings.status,
+-- adding a channel later should not require a table change.
 CREATE TABLE IF NOT EXISTS notification_channels (
     id           BIGSERIAL PRIMARY KEY,
     name         TEXT NOT NULL,
-    -- dingtalk は DingTalk、feishu は Feishu、wecom は企業 WeChat、webhook は汎用、telegram、email
+    -- dingtalk DingTalk / feishu Feishu (Lark) / wecom WeCom / webhook generic / telegram / email
     kind         TEXT NOT NULL,
     enabled      BOOLEAN NOT NULL DEFAULT true,
-    -- 認証情報（平文で保存し、UI はマスクして返す。server 側の maskChannelSecrets を参照）。6 種のチャネルでフィールドの差が大きく、
-    -- JSONB に統一し Go 側で kind ごとに厳密に検証する。チャネルごとに NULL 列を増やさない。
+    -- Credentials (stored in plaintext, echoed masked in the UI; see maskChannelSecrets on the server side). The six channel kinds differ wildly in fields,
+    -- so a single JSONB + strict per-kind validation on the Go side avoids adding a pile of NULL columns per channel:
     --   dingtalk {webhook,secret}
     --   feishu   {webhook,secret}
     --   wecom    {webhook}
@@ -1315,16 +1417,16 @@ CREATE TABLE IF NOT EXISTS notification_channels (
     --   telegram {bot_token,chat_id,base_url}
     --   email    {host,port,username,password,from,to[],tls}
     config       JSONB NOT NULL DEFAULT '{}',
-    -- 通知のタイミング。realtime は当たったらすぐ送る。digest はバッチに入れ、全体の周期で 1 通にまとめる。
+    -- Delivery timing: realtime pushes as soon as it matches / digest goes into a batch and is summarized into one message per global period.
     mode         TEXT NOT NULL DEFAULT 'realtime',
-    -- フィルタ条件。フィールドはすべて任意（欠けるとフィルタしない）。
+    -- Filter conditions, all fields optional (omitted = no filtering):
     --   min_severity       ''|low|medium|high|critical
-    --   task_ids/asset_ids 空配列は制限なし。空でないときは積集合が空であってはならない
-    --   vulnclass_include/exclude キーワード配列（大文字小文字を区別しない部分文字列）。include が空ならすべて受け取る
-    --   on_status_change   bool。realtime モードだけで意味がある
+    --   task_ids/asset_ids empty array = unrestricted; non-empty requires a non-empty intersection
+    --   vulnclass_include/exclude keyword arrays (case-insensitive substrings); empty include = accept all
+    --   on_status_change   bool, only meaningful in realtime mode
     filter       JSONB NOT NULL DEFAULT '{}',
-    -- 1 分あたりの配信上限。0 はレート制限なし。既定 20 は DingTalk と企業 WeChat の公式の硬い上限に合わせる。
-    -- 上限を超えてもメッセージは捨てず、配信を次の tick まで遅らせるだけである。
+    -- Deliveries-per-minute cap; 0 = no rate limit. The default 20 matches the official hard limit of DingTalk/WeCom.
+    -- Exceeding it does not drop messages; delivery is just deferred to the next tick.
     rate_per_min INTEGER NOT NULL DEFAULT 20,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -1333,45 +1435,45 @@ DROP TRIGGER IF EXISTS trg_notification_channels_upd ON notification_channels;
 CREATE TRIGGER trg_notification_channels_upd BEFORE UPDATE ON notification_channels
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
--- イベントの事実。RecordFindingTx と状態変更のトランザクションが**同じトランザクション**で書き、「脆弱性の保存」と
--- 「通知タスクの存在」を原子的に揃える。コミットは成功したのにキューへ入らず、メッセージが永久に失われる窓は無い。
--- snapshot は意図的に重複させる。脆弱性は後から名前、深刻度、状態を変えられる。通知の内容は「その時点」を反映し、
--- fan-out と描画が findings、tasks、assets を読み返さなくて済む。
--- finding を削除してもイベントはカスケード削除しない。findings テーブルの「タスクを削除しても独立して残る」と同じ意味である。
+-- Event facts. Written **in the same transaction** by RecordFindingTx / the status-change transaction, so "finding persisted"
+-- and "delivery job exists" are atomically consistent -- there is no window where the commit succeeds but nothing is enqueued and the message is lost forever.
+-- snapshot is deliberately redundant: a finding may later be renamed / re-rated / change status, and the pushed content should reflect "the moment it happened";
+-- also fan-out and rendering do not have to query back into the findings/tasks/assets tables.
+-- Events are not cascade-deleted when a finding is deleted: consistent with the findings table's "survives independently after task deletion" semantics.
 CREATE TABLE IF NOT EXISTS notification_events (
     id         BIGSERIAL PRIMARY KEY,
     -- finding_created | finding_status_changed
     kind       TEXT NOT NULL,
     finding_id BIGINT NOT NULL,
     snapshot   JSONB NOT NULL,
-    -- fan-out の冪等印。dispatcher はこの列で未振り分けのイベントを取り、処理後に true にする。
-    -- 行を消さず列を使うのは、配信履歴からイベントへ遡れるようにするためである。
+    -- fan-out idempotency flag: the dispatcher picks events awaiting dispatch by this column and sets it to true when done.
+    -- A column is used instead of deleting the row so that delivery history can be traced back to the event.
     fanned_out BOOLEAN NOT NULL DEFAULT false,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_notification_events_pending
     ON notification_events(id) WHERE NOT fanned_out;
 
--- 配信タスク。イベント 1 件と有効なチャネル 1 つで 1 行になる。fan-out はトランザクションの外で行うので、チャネルを
--- 後から有効にしても履歴は補わない（agent_triggers の「遅れて有効にした trigger は履歴を補わない」と同じ意味で、
--- チャネル有効化のときに過去の滞留を一度に画面へ出さない）。
--- channel_id はカスケード削除する。チャネル設定が無くなれば、その配信履歴に意味は無い。
+-- Delivery jobs: one event × one enabled channel = one row. Fan-out happens outside the transaction, so a channel
+-- enabled later does not backfill history (consistent with agent_triggers' "a trigger enabled late does not backfill history" semantics,
+-- which avoids flooding the channel with the whole historical backlog the moment it is enabled).
+-- channel_id cascade-deletes: once the channel config is gone, its delivery history is meaningless.
 CREATE TABLE IF NOT EXISTS notification_deliveries (
     id          BIGSERIAL PRIMARY KEY,
     event_id    BIGINT NOT NULL REFERENCES notification_events(id) ON DELETE CASCADE,
     channel_id  BIGINT NOT NULL REFERENCES notification_channels(id) ON DELETE CASCADE,
-    -- pending は未配信、sent は送信済み、failed は再試行を使い切った（手動再送可）、skipped はチャネル無効またはバッチ取消
-    -- pending は未配信、sending はいずれかの dispatcher が取得した（リース期限内）、sent は送信済み、
-    -- failed は再試行を使い切ったか恒久失敗（手動再送可）、skipped はチャネル無効。値に CHECK は付けない。
-    -- findings.status と同じく、server 側の許可リストが検証する。
+    -- pending to be sent / sent sent / failed retries exhausted (can be resent manually) / skipped channel disabled or batch cancelled
+    -- pending to be sent / sending claimed by a dispatcher (lease not expired) / sent sent /
+    -- failed retries exhausted or permanent failure (can be resent manually) / skipped channel disabled. No CHECK on the values;
+    -- same reasoning as findings.status, validated by the server-side whitelist.
     state       TEXT NOT NULL DEFAULT 'pending',
     attempts    INTEGER NOT NULL DEFAULT 0,
-    -- 「次に取得できる時刻」と「リース期限」を兼ねる。取得時に未来へ動かすとそれがリースになり、
-    -- 「リース期限内」と「再試行時刻前」を同じ条件で表せる。追加の
-    -- lease_until 列は要らない。プロセスが落ちて残った sending 行は、リース期限後に次の周回が再び取得する。
+    -- Doubles as both the "next claimable time" and the "lease expiry time": pushing it into the future on claim forms the lease,
+    -- so "lease not expired" and "retry time not reached" share the same condition and no extra
+    -- lease_until column is needed. A sending row left behind by a process crash is re-claimed in the next round once the lease expires.
     next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_error  TEXT NOT NULL DEFAULT '',
-    -- digest モードは同じバッチで共有する。realtime は常に NULL。バッチ全体を 1 通に描画したあと、まとめて sent にする。
+    -- Shared within a batch in digest mode; always NULL for realtime. The whole batch is rendered into one message and then set to sent together.
     batch_id    BIGINT,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     sent_at     TIMESTAMPTZ
@@ -1384,3 +1486,226 @@ CREATE INDEX IF NOT EXISTS idx_notification_deliveries_batch
     ON notification_deliveries(batch_id) WHERE batch_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_notification_deliveries_channel
     ON notification_deliveries(channel_id, id DESC);
+
+-- A case collects repeated observations of one defect without rewriting findings.
+CREATE TABLE IF NOT EXISTS finding_cases (
+    id BIGSERIAL PRIMARY KEY,
+    task_id BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
+    origin_task_id BIGINT NOT NULL,
+    title TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT '',
+    severity_reason TEXT NOT NULL DEFAULT '',
+    report TEXT NOT NULL DEFAULT '',
+    version BIGINT NOT NULL DEFAULT 1,
+    report_version BIGINT NOT NULL DEFAULT 0,
+    active BOOLEAN NOT NULL DEFAULT true,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS finding_case_members (
+    finding_id BIGINT PRIMARY KEY REFERENCES findings(id) ON DELETE CASCADE,
+    case_id BIGINT NOT NULL REFERENCES finding_cases(id),
+    joined_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_finding_case_members_case ON finding_case_members(case_id);
+CREATE TABLE IF NOT EXISTS finding_case_events (
+    id BIGSERIAL PRIMARY KEY,
+    case_id BIGINT NOT NULL REFERENCES finding_cases(id),
+    action TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    finding_ids JSONB NOT NULL DEFAULT '[]',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS finding_case_suggestions (
+    id BIGSERIAL PRIMARY KEY,
+    task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    left_id BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    right_id BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(left_id,right_id),
+    CHECK(left_id < right_id)
+);
+-- A suggestion is a group.  left_id/right_id remain compatibility anchors for
+-- old clients and are kept at the two smallest surviving member ids.
+ALTER TABLE finding_case_suggestions DROP CONSTRAINT IF EXISTS finding_case_suggestions_left_id_right_id_key;
+CREATE TABLE IF NOT EXISTS finding_case_suggestion_members (
+    suggestion_id BIGINT NOT NULL REFERENCES finding_case_suggestions(id) ON DELETE CASCADE,
+    finding_id BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    PRIMARY KEY (suggestion_id, finding_id)
+);
+CREATE INDEX IF NOT EXISTS idx_finding_case_suggestion_members_finding
+    ON finding_case_suggestion_members(finding_id);
+INSERT INTO finding_case_suggestion_members(suggestion_id, finding_id)
+    SELECT id, left_id FROM finding_case_suggestions ON CONFLICT DO NOTHING;
+INSERT INTO finding_case_suggestion_members(suggestion_id, finding_id)
+    SELECT id, right_id FROM finding_case_suggestions ON CONFLICT DO NOTHING;
+-- Anchors have cascading foreign keys.  Re-anchor a group before an anchor
+-- finding is deleted so a 3+ member suggestion survives the cascade.
+CREATE OR REPLACE FUNCTION finding_case_suggestion_reanchor() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+    sid BIGINT;
+    new_left BIGINT;
+    new_right BIGINT;
+BEGIN
+    FOR sid IN
+        SELECT id FROM finding_case_suggestions
+        WHERE left_id = OLD.id OR right_id = OLD.id
+    LOOP
+        SELECT min(m.finding_id) INTO new_left
+        FROM finding_case_suggestion_members m
+        JOIN findings f ON f.id = m.finding_id
+        WHERE m.suggestion_id = sid AND m.finding_id <> OLD.id;
+        SELECT min(m.finding_id) INTO new_right
+        FROM finding_case_suggestion_members m
+        JOIN findings f ON f.id = m.finding_id
+        WHERE m.suggestion_id = sid AND m.finding_id <> OLD.id
+          AND m.finding_id > new_left;
+        IF new_left IS NOT NULL AND new_right IS NOT NULL THEN
+            UPDATE finding_case_suggestions
+            SET left_id = new_left, right_id = new_right
+            WHERE id = sid;
+        END IF;
+    END LOOP;
+    RETURN OLD;
+END $$;
+DROP TRIGGER IF EXISTS finding_case_suggestion_reanchor ON findings;
+CREATE TRIGGER finding_case_suggestion_reanchor
+BEFORE DELETE ON findings FOR EACH ROW
+EXECUTE FUNCTION finding_case_suggestion_reanchor();
+-- Rejected/detached pairs are a durable human veto, also checked on group unions.
+CREATE TABLE IF NOT EXISTS finding_case_blocks (
+    left_id BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    right_id BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    reason TEXT NOT NULL,
+    PRIMARY KEY(left_id,right_id), CHECK(left_id < right_id)
+);
+CREATE OR REPLACE FUNCTION finding_case_changed() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE cid BIGINT; remaining INTEGER;
+BEGIN
+    IF TG_TABLE_NAME = 'findings' THEN
+        IF OLD IS NOT DISTINCT FROM NEW THEN RETURN NEW; END IF;
+        SELECT case_id INTO cid FROM finding_case_members WHERE finding_id=NEW.id;
+    ELSE
+        cid := OLD.case_id;
+    END IF;
+    IF cid IS NOT NULL THEN
+        UPDATE finding_cases SET version=version+1 WHERE id=cid;
+        IF TG_OP='DELETE' THEN
+            SELECT count(*) INTO remaining FROM finding_case_members WHERE case_id=cid;
+            INSERT INTO finding_case_events(case_id,action,actor,reason,finding_ids)
+                VALUES(cid,'member_deleted','system','Member removed or deleted',jsonb_build_array(OLD.finding_id));
+            IF remaining < 2 THEN
+                UPDATE finding_cases SET active=false WHERE id=cid;
+                DELETE FROM finding_case_members WHERE case_id=cid;
+            END IF;
+        END IF;
+    END IF;
+    RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS finding_case_content_changed ON findings;
+CREATE TRIGGER finding_case_content_changed AFTER UPDATE ON findings
+FOR EACH ROW EXECUTE FUNCTION finding_case_changed();
+DROP TRIGGER IF EXISTS finding_case_member_deleted ON finding_case_members;
+CREATE TRIGGER finding_case_member_deleted AFTER DELETE ON finding_case_members
+FOR EACH ROW EXECUTE FUNCTION finding_case_changed();
+CREATE TABLE IF NOT EXISTS finding_case_review_runs (
+    conversation_id BIGINT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+    task_id BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
+    state TEXT NOT NULL DEFAULT 'queued',
+    error TEXT NOT NULL DEFAULT ''
+);
+
+ALTER TABLE finding_case_review_runs ADD COLUMN IF NOT EXISTS finding_ids JSONB NOT NULL DEFAULT '[]';
+
+ALTER TABLE finding_case_review_runs ADD COLUMN IF NOT EXISTS reviewed_ids JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE finding_case_review_runs ADD COLUMN IF NOT EXISTS conclusion JSONB NOT NULL DEFAULT '{}';
+CREATE INDEX IF NOT EXISTS idx_finding_case_reviews_active_task ON finding_case_review_runs(task_id) WHERE state IN ('queued','running');
+
+CREATE TABLE IF NOT EXISTS task_schedule_history (
+ id BIGSERIAL PRIMARY KEY,
+ schedule_id BIGINT NOT NULL REFERENCES task_schedules(id) ON DELETE CASCADE,
+ task_id BIGINT,
+ action TEXT NOT NULL,
+ success BOOLEAN NOT NULL,
+ message TEXT NOT NULL DEFAULT '',
+ created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_schedule_history ON task_schedule_history(schedule_id,id DESC);
+
+-- Task intelligence is separate from shared asset authentication and graph compaction.
+CREATE TABLE IF NOT EXISTS task_intelligence (
+    id BIGSERIAL PRIMARY KEY,
+    task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    node_id BIGINT REFERENCES exploration_nodes(id) ON DELETE SET NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('credential','lead','sensitive_data')),
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    evidence TEXT NOT NULL DEFAULT '',
+    confidence TEXT NOT NULL CHECK (confidence IN ('observed','inferred')),
+    status TEXT NOT NULL,
+    asset_ids JSONB NOT NULL DEFAULT '[]',
+    worker TEXT NOT NULL DEFAULT '',
+    fingerprint TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(task_id,kind,fingerprint)
+);
+CREATE INDEX IF NOT EXISTS idx_task_intelligence_task ON task_intelligence(task_id,id DESC);
+CREATE INDEX IF NOT EXISTS idx_task_intelligence_assets ON task_intelligence USING gin(asset_ids);
+
+-- Optional derived credential presentation; raw intelligence remains authoritative.
+ALTER TABLE task_intelligence ADD COLUMN IF NOT EXISTS credential_analysis JSONB;
+
+-- =====================================================================
+-- MCP server (ARTEX acting as an MCP server so external agents can orchestrate tasks)
+--   api_tokens       access tokens: long-lived, revocable, scope-limited; only the SHA-256 is stored and the plaintext is returned once at creation
+--   api_token_tasks  tasks created by a token, used for the concurrency / per-hour quotas
+--   mcp_audit_log    audit record of every tools/call
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS api_tokens (
+    id                 BIGSERIAL PRIMARY KEY,
+    name               TEXT NOT NULL,
+    -- Hex of SHA-256(plaintext). The token itself is 32 random bytes, so a slow hash such as bcrypt is not needed.
+    token_hash         TEXT NOT NULL UNIQUE,
+    -- Plaintext prefix, used only to tell tokens apart in the list.
+    token_prefix       TEXT NOT NULL,
+    -- Permission scopes: read / task:create / task:control, validated against an allowlist on the server side.
+    scopes             JSONB NOT NULL DEFAULT '[]',
+    -- Company restriction: when non-empty, tasks can only be created under these companies, and only tasks under these companies are visible/controllable.
+    company_ids        JSONB NOT NULL DEFAULT '[]',
+    -- Quotas, 0 = unlimited. max_active_tasks counts tasks created by this token that have not reached a terminal state (including paused/queued).
+    max_active_tasks   INTEGER NOT NULL DEFAULT 0,
+    max_tasks_per_hour INTEGER NOT NULL DEFAULT 0,
+    expires_at         TIMESTAMPTZ,
+    last_used_at       TIMESTAMPTZ,
+    revoked_at         TIMESTAMPTZ,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- task_id has no foreign key: after a task is deleted the row must still count toward "tasks created per hour", otherwise create-then-delete would bypass the quota.
+CREATE TABLE IF NOT EXISTS api_token_tasks (
+    token_id   BIGINT NOT NULL REFERENCES api_tokens(id) ON DELETE CASCADE,
+    task_id    BIGINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (token_id, task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_api_token_tasks_recent ON api_token_tasks(token_id, created_at DESC);
+
+-- token_id has no foreign key: audit rows must survive token deletion; token_name redundantly stores the name at that time.
+CREATE TABLE IF NOT EXISTS mcp_audit_log (
+    id          BIGSERIAL PRIMARY KEY,
+    token_id    BIGINT NOT NULL,
+    token_name  TEXT NOT NULL DEFAULT '',
+    tool        TEXT NOT NULL,
+    args        TEXT NOT NULL DEFAULT '',
+    ok          BOOLEAN NOT NULL,
+    result      TEXT NOT NULL DEFAULT '',
+    remote_addr TEXT NOT NULL DEFAULT '',
+    duration_ms BIGINT NOT NULL DEFAULT 0,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);

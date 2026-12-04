@@ -8,8 +8,9 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-// 設定が 1 つも無いとき、解析結果はすべてゼロである。つまり SDK と task_llm それぞれの組み込みデフォルトであり、
-// 「再試行を設定できる」機能の前と、バイト単位で同じである。
+// With no configuration at all the resolved result must be all zeros -- i.e. the SDK's and
+// task_llm's own built-in defaults, byte-for-byte identical to before the "configurable
+// retries" feature shipped.
 func TestResolveRetryUnconfigured(t *testing.T) {
 	got := resolveRetry(db.RetryOverride{}, db.LLMRetryPolicy{})
 	if got != (agent.RetryConfig{}) {

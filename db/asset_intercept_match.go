@@ -7,41 +7,41 @@ import (
 	"strings"
 )
 
-// 資産インターセプトルールの照合と実行。asset_intercept.go はルールの保存だけを担う。ここでは
-// 「対象資産」のドメイン、IP、URL を、有効なルールと照合する。agent ツール（add_intent、
-// insert_assets）がインテントを出す前、資産を入れる前に呼び、一致したら拒否する。
+// The matching/enforcement layer for asset intercept rules. asset_intercept.go only stores the rules; this file matches
+// the domain/IP/URL of a "target asset" against the enabled rules. Called by agent tools (add_intent,
+// insert_assets) before dispatching an intent / inserting assets; a match means rejection.
 
-// AssetInterceptKindLabel は kind の日本語ラベルを返す。agent への説明に使う。
+// AssetInterceptKindLabel returns the human-readable label for kind, used in explanatory messages to the agent.
 func AssetInterceptKindLabel(kind string) string {
 	switch kind {
 	case "exact_domain":
-		return "ドメイン（完全一致）"
+		return "domain (exact)"
 	case "exact_ip":
-		return "IP（完全一致）"
+		return "IP (exact)"
 	case "exact_url":
-		return "URL（完全一致）"
+		return "URL (exact)"
 	case "fuzzy_domain":
-		return "ドメイン（あいまい一致）"
+		return "domain (fuzzy)"
 	case "fuzzy_ip":
-		return "IP（あいまい一致）"
+		return "IP (fuzzy)"
 	case "fuzzy_url":
-		return "URL（あいまい一致）"
+		return "URL (fuzzy)"
 	case "cidr":
-		return "CIDR"
+		return "CIDR range"
 	}
 	return kind
 }
 
-// Reason は読める一致理由を返す。例: 資産インターセプトルールに一致しました [ドメイン（あいまい一致）: .gov.cn]（備考）。
+// Reason returns a readable match reason, e.g.: matched asset intercept rule [domain (fuzzy): .gov.cn] (note).
 func (r AssetInterceptRule) Reason() string {
-	s := fmt.Sprintf("資産インターセプトルールに一致しました [%s: %s]", AssetInterceptKindLabel(r.Kind), r.Pattern)
+	s := fmt.Sprintf("matched asset intercept rule [%s: %s]", AssetInterceptKindLabel(r.Kind), r.Pattern)
 	if note := strings.TrimSpace(r.Note); note != "" {
-		s += "（" + note + "）"
+		s += " (" + note + ")"
 	}
 	return s
 }
 
-// matchOne は、有効なルール 1 件が、渡されたドメイン、IP、URL の候補に一致するかを見て、一致した値を返す。
+// matchOne reports whether a single enabled rule matches the given domain/IP/URL candidates, returning the specific value matched.
 func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) {
 	p := strings.TrimSpace(r.Pattern)
 	if p == "" {
@@ -100,8 +100,8 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 	return "", false
 }
 
-// MatchAssetInterceptRules は、渡されたドメイン、IP、URL の候補に最初に一致した有効ルールと、一致した値を返す。
-// insert_assets が、まだ保存していない元の入力（assetInputItem）を照合するのに使う。
+// MatchAssetInterceptRules returns the first enabled rule that matches the given domain/IP/URL candidates, plus the specific value matched.
+// Used by insert_assets to match raw input (an assetInputItem not yet persisted).
 func MatchAssetInterceptRules(rules []AssetInterceptRule, domains, ips, urls []string) (AssetInterceptRule, string, bool) {
 	for _, r := range rules {
 		if !r.Enabled {
@@ -114,8 +114,8 @@ func MatchAssetInterceptRules(rules []AssetInterceptRule, domains, ips, urls []s
 	return AssetInterceptRule{}, "", false
 }
 
-// interceptCandidates は、保存済み資産からインターセプト照合用のドメイン、IP、URL の候補を取り出す。
-// URL の host は分解して分類する。「URL だけ」のサービス資産も、ドメインや IP のルールに一致できるようにする。
+// interceptCandidates extracts the domain/IP/URL candidates of a persisted asset for intercept matching.
+// The URL's host is split out and classified, so a "URL only" service asset can also be matched by domain/IP rules.
 func (a *Asset) interceptCandidates() (domains, ips, urls []string) {
 	add := func(dst *[]string, s string) {
 		if s = strings.TrimSpace(s); s != "" {
@@ -143,7 +143,7 @@ func (a *Asset) interceptCandidates() (domains, ips, urls []string) {
 	return domains, ips, urls
 }
 
-// InterceptLabel は資産の短い識別子を返す。agent への説明に使う。
+// InterceptLabel returns a short identifier for the asset, used in explanatory messages to the agent.
 func (a *Asset) InterceptLabel() string {
 	var target string
 	switch {
@@ -156,10 +156,10 @@ func (a *Asset) InterceptLabel() string {
 	default:
 		target = fmt.Sprintf("#%d", a.ID)
 	}
-	return fmt.Sprintf("資産#%d[%s] %s", a.ID, a.Type, target)
+	return fmt.Sprintf("asset#%d[%s] %s", a.ID, a.Type, target)
 }
 
-// hasEnabledRule は、ルール集合に有効なルールが 1 件でもあるかを見る。
+// hasEnabledRule reports whether the rule set contains any enabled rule.
 func hasEnabledRule(rules []AssetInterceptRule) bool {
 	for _, r := range rules {
 		if r.Enabled {
@@ -169,51 +169,51 @@ func hasEnabledRule(rules []AssetInterceptRule) bool {
 	return false
 }
 
-// AssetGateDecision は、「先にインターセプト、その後に許可」のゲートが候補の組に下した判定である。
+// AssetGateDecision is the verdict of the "block first, then allow" gate for one set of candidates.
 type AssetGateDecision struct {
 	Allowed bool
-	Reason  string // 拒否理由（資産の識別子は含まない）。Allowed=true のときは空
+	Reason  string // rejection reason (without the asset identifier); empty when Allowed=true
 }
 
-// EvaluateAssetGate はタスク単位のゲートを判定する。
-//  1. 有効な blockRules のどれかに一致したら拒否する（インターセプトの理由）。
-//  2. そうでなく、allowRules に有効な項目があり、どれにも一致しなければ拒否する（許可範囲の外）。
-//  3. それ以外は通す。
+// EvaluateAssetGate runs the task-level gate decision:
+//  1. Matches any enabled blockRules → reject (intercept reason).
+//  2. Otherwise, if allowRules has enabled entries and none match → reject (outside the allowed scope).
+//  3. Otherwise allow.
 //
-// allowRules が空、または有効な項目が無いとき、許可ゲートは働かない（ホワイトリストを有効にしない。すべて通す）。
-// 「許可ルールが未設定」で全資産を止めないためである。
+// When allowRules is empty / has no enabled entries, the allow gate is inactive (i.e. no whitelist, allow everything),
+// so that "no allow rules configured" does not block every asset.
 func EvaluateAssetGate(blockRules, allowRules []AssetInterceptRule, domains, ips, urls []string) AssetGateDecision {
 	if rule, _, ok := MatchAssetInterceptRules(blockRules, domains, ips, urls); ok {
 		return AssetGateDecision{Allowed: false, Reason: rule.Reason()}
 	}
 	if hasEnabledRule(allowRules) {
 		if _, _, ok := MatchAssetInterceptRules(allowRules, domains, ips, urls); !ok {
-			return AssetGateDecision{Allowed: false, Reason: "タスクの許可（ホワイトリスト）範囲外のため、テストできません"}
+			return AssetGateDecision{Allowed: false, Reason: "outside the task's allowed (whitelist) scope; testing is not permitted"}
 		}
 	}
 	return AssetGateDecision{Allowed: true}
 }
 
-// AssetInterceptHit は、ゲートが拒否した資産を表す（インターセプトに一致したか、許可範囲の外か）。
+// AssetInterceptHit describes an asset rejected by the gate (intercept match, or outside the allowed scope).
 type AssetInterceptHit struct {
 	Asset  *Asset
-	Reason string // 読める理由
+	Reason string // readable reason
 }
 
-// Describe は読める説明を返す。資産の情報と理由である。
+// Describe returns a readable explanation: asset info + reason.
 func (h AssetInterceptHit) Describe() string {
 	return fmt.Sprintf("%s → %s", h.Asset.InterceptLabel(), h.Reason)
 }
 
-// ListAssetInterceptRules は *DB の同名メソッドをそのまま渡す。AssetStore だけを持つ呼び出し側
-// （agent ツールなど）もルールを読めるようにする。
+// ListAssetInterceptRules is a pass-through to the *DB method of the same name, so callers that only hold an AssetStore
+// (e.g. agent tools) can read the rules too.
 func (s *AssetStore) ListAssetInterceptRules() ([]AssetInterceptRule, error) {
 	return s.db.ListAssetInterceptRules()
 }
 
-// CheckAssetsIntercept は id で資産を読み、「先にインターセプト、その後に許可」のゲートを 1 件ずつ判定し、
-// 拒否された資産をすべて返す。インターセプトルールは全体とタスク単位の block の和。許可ルールはタスク単位の allow（このタスクだけ）。
-// id が無ければすぐ戻る。全体の GetByIDs（タスク範囲では絞り込まない）を使い、インターセプトが scope で弱まらないようにする。
+// CheckAssetsIntercept loads assets by id, runs the "block first, then allow" gate on each, and returns all
+// rejected assets. Block rules = global ∪ task-level block; allow rules = task-level allow (this task only).
+// Returns fast when there are no ids. Uses the global GetByIDs (not filtered by task scope) so interception is not weakened by scope.
 func (s *AssetStore) CheckAssetsIntercept(taskID int64, ids []int64) ([]AssetInterceptHit, error) {
 	if len(ids) == 0 {
 		return nil, nil
@@ -231,7 +231,7 @@ func (s *AssetStore) CheckAssetsIntercept(taskID int64, ids []int64) ([]AssetInt
 		blockRules = append(blockRules, tb...)
 		allowRules = ta
 	}
-	// インターセプトルールも、有効な許可ルールも無い。判定は不要で、すべて通す。
+	// Neither block rules nor enabled allow rules → nothing to decide, allow everything.
 	if len(blockRules) == 0 && !hasEnabledRule(allowRules) {
 		return nil, nil
 	}

@@ -16,7 +16,7 @@ func TestInterceptDetails(t *testing.T) {
 	t.Cleanup(func() { _ = d.Close() })
 	create := func(t *testing.T, audit *InterceptAudit) int64 {
 		t.Helper()
-		id, err := d.CreateInterceptPending(0, 0, "approval-detail-test", "test", "Write", []byte(`{"path":"report.md"}`), "[模型] 確認してください", audit)
+		id, err := d.CreateInterceptPending(0, 0, "approval-detail-test", "test", "Write", []byte(`{"path":"report.md"}`), "[Model] please confirm", audit)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -49,7 +49,7 @@ func TestInterceptDetails(t *testing.T) {
 		var wg sync.WaitGroup
 		for range 8 {
 			wg.Go(func() {
-				ok, err := d.ResolveIntercept(id, "allowed", "allow", "人が実行を許可しました")
+				ok, err := d.ResolveIntercept(id, "allowed", "allow", "manually approved", "manual")
 				if err != nil {
 					t.Error(err)
 				}
@@ -70,8 +70,15 @@ func TestInterceptDetails(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, _ := d.GetInterceptDetail(id)
-		if got.Audit.Output != "" {
-			t.Fatal("cross-run result attached")
+		if got.Audit.Output != "" || got.DecisionSource != "manual" {
+			t.Fatalf("manual decision source or cross-run result wrong: %+v", got)
+		}
+		if _, err := d.Exec(`UPDATE intercept_pending SET decision_source='' WHERE id=$1`, id); err != nil {
+			t.Fatal(err)
+		}
+		fallback, err := d.GetInterceptDetail(id)
+		if err != nil || fallback.DecisionSource != "manual" {
+			t.Fatalf("legacy manual source fallback lost: %+v %v", fallback, err)
 		}
 		if err := d.CompleteIntercept(id, "run", "call", "failed", "permission denied", true); err != nil {
 			t.Fatal(err)
@@ -90,7 +97,7 @@ func TestInterceptDetails(t *testing.T) {
 	})
 	t.Run("denied output and timeout allow", func(t *testing.T) {
 		id := create(t, &InterceptAudit{RunID: "run", ToolUseID: "call", ExecutionStatus: "not_started"})
-		if _, err := d.ResolveIntercept(id, "denied", "deny", "人が拒否しました"); err != nil {
+		if _, err := d.ResolveIntercept(id, "denied", "deny", "manually denied"); err != nil {
 			t.Fatal(err)
 		}
 		if err := d.CompleteIntercept(id, "run", "call", "failed", "Blocked by hook", false); err != nil {
@@ -101,7 +108,7 @@ func TestInterceptDetails(t *testing.T) {
 			t.Fatal("denial presented as executed")
 		}
 		id = create(t, &InterceptAudit{RunID: "run2", ToolUseID: "call2", Correlation: "exact", InitialAction: "ask"})
-		if _, err := d.ResolveIntercept(id, "timeout", "allow", "タイムアウトで許可しました"); err != nil {
+		if _, err := d.ResolveIntercept(id, "timeout", "allow", "allowed on timeout"); err != nil {
 			t.Fatal(err)
 		}
 		if err := d.CompleteIntercept(id, "run2", "call2", "succeeded", "ok", false); err != nil {

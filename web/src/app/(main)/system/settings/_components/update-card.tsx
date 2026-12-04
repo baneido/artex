@@ -15,12 +15,17 @@ import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
-import { api, sseUrl } from "@/lib/api";
-import type { UpdateCheck, UpdateProgress } from "@/lib/types";
+import { localizedError } from "@/i18n/errors";
+import { useLiveTranslation } from "@/i18n/use-live-translation";
+import { api, openSSE } from "@/lib/api";
+import type { UpdateCheck, UpdateProgress, UpdateSettings } from "@/lib/types";
 
-/** 新しいバージョンが上がるまで待つ最長時間。1回のアップデートはプロセス起動が3回ある（一時保存、入れ替え、新版）。
- *  それぞれ秒単位なので、3分あれば遅いディスクと Docker コンテナの再作成をカバーできる。 */
+/** Maximum time to wait for the new version to come up. An upgrade involves three
+ *  process starts (stage -> swap -> new version), each taking seconds; three minutes
+ *  covers slow disks and Docker container rebuilds. */
 const RESTART_TIMEOUT_MS = 180_000;
 
 function humanSize(n?: number): string {
@@ -38,71 +43,123 @@ function humanSize(n?: number): string {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 export function UpdateCard() {
+  const { t, liveT } = useLiveTranslation();
   const [info, setInfo] = React.useState<UpdateCheck | null>(null);
   const [checking, setChecking] = React.useState(true);
   const [progress, setProgress] = React.useState<UpdateProgress | null>(null);
-  // progress とは分ける。一時保存が終わるとプロセスが無くなり、SSE は切れる。このときは /api/health のポーリングへ切り替える。
+  // Separate from progress: once staging completes the process is gone and SSE drops, so we switch
+  // to polling /api/version.
   const [restarting, setRestarting] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
 
-  // quiet はバックエンドのキャッシュを迂回するかも決める。ページを開いたときの自動確認はキャッシュを使う（トップバーが直前に調べている）。
-  // ユーザーが「更新を確認」を押したときは強制的に取り直す。そうしないと、公開したばかりのバージョンはキャッシュ期限まで見えない。
-  const check = React.useCallback((quiet = false) => {
-    setChecking(true);
+  const [network, setNetwork] = React.useState<UpdateSettings | null>(null);
+  const [savedNetwork, setSavedNetwork] = React.useState<UpdateSettings | null>(null);
+  const [savingNetwork, setSavingNetwork] = React.useState(false);
+  const [networkError, setNetworkError] = React.useState<{ key: string; cause: unknown } | null>(null);
+  const streamRef = React.useRef<ReturnType<typeof openSSE> | null>(null);
+  const networkDirty = network?.proxy !== savedNetwork?.proxy;
+
+  React.useEffect(() => {
+    let active = true;
     api
-      .checkUpdate(!quiet)
-      .then((r) => {
-        setInfo(r);
-        if (!quiet) {
-          if (r.error) toast.error("更新の確認に失敗しました：" + r.error);
-          else if (r.has_update) toast.success(`新しいバージョン ${r.latest} があります`);
-          else if (r.comparable) toast.success("すでに最新バージョンです");
-        }
+      .getUpdateSettings()
+      .then((settings) => {
+        if (!active) return;
+        setNetwork(settings);
+        setSavedNetwork(settings);
       })
       .catch((e) => {
-        if (!quiet) toast.error("更新の確認に失敗しました：" + (e as Error).message);
-      })
-      .finally(() => setChecking(false));
+        if (active) setNetworkError({ key: "settings.updateNetworkLoadFailed", cause: e });
+      });
+    return () => {
+      active = false;
+    };
   }, []);
+
+  React.useEffect(() => () => streamRef.current?.close(), []);
+
+  // quiet also decides whether to bypass the backend cache: the automatic check on page
+  // load uses the cache (the top bar just checked), while a manual "Check for updates"
+  // forces a fresh fetch — otherwise a just-released version would not show until the cache expires.
+  const check = React.useCallback(
+    (quiet = false) => {
+      setChecking(true);
+      api
+        .checkUpdate(!quiet)
+        .then((r) => {
+          setInfo(r);
+          if (!quiet) {
+            if (r.error) toast.error(liveT("settings.updateCheckFailedPrefix") + r.error);
+            else if (r.has_update) toast.success(liveT("settings.newVersion", { version: r.latest }));
+            else if (r.comparable) toast.success(liveT("settings.upToDate"));
+          }
+        })
+        .catch((e) => {
+          if (!quiet) toast.error(liveT("settings.updateCheckFailedPrefix") + localizedError(e, liveT));
+        })
+        .finally(() => setChecking(false));
+    },
+    [liveT],
+  );
 
   React.useEffect(() => {
     check(true);
   }, [check]);
 
-  // バージョン番号が変わるまで /api/health をポーリングする。
+  const saveNetwork = async () => {
+    if (!network) return;
+    setSavingNetwork(true);
+    setNetworkError(null);
+    try {
+      const settings = await api.saveUpdateSettings({
+        proxy: network.proxy,
+      });
+      setNetwork(settings);
+      setSavedNetwork(settings);
+      toast.success(t("settings.updateNetworkSaved"));
+      check();
+    } catch (e) {
+      setNetworkError({ key: "settings.saveFailed", cause: e });
+    } finally {
+      setSavingNetwork(false);
+    }
+  };
+
+  // Poll /api/version with the admin JWT until the version number changes.
   //
-  // 判定は「つながった」ではなく「バージョンが変わった」でなければならない。入れ替えの途中で旧バージョンが短時間もう一度起動する
-  // （その1回は artex.new を置き換えてすぐ終了するだけ）。接続だけを見ると成功と誤判定する。
-  const waitForNewVersion = React.useCallback(async (fromVersion: string) => {
-    setRestarting(true);
-    const deadline = Date.now() + RESTART_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-      await sleep(2000);
-      try {
-        const r = await fetch("/api/health", { cache: "no-store" });
-        if (r.ok) {
-          const j = (await r.json()) as { version?: string };
-          if (j.version && j.version !== fromVersion) {
-            toast.success(`${j.version} に更新しました。ページを再読み込みしています`);
+  // The criterion must be "the version changed", not "the service is reachable": during the
+  // swap the old version briefly starts once more (that run only swaps in artex.new and exits
+  // immediately), so checking connectivity alone would falsely report success.
+  const waitForNewVersion = React.useCallback(
+    async (fromVersion: string) => {
+      setRestarting(true);
+      const deadline = Date.now() + RESTART_TIMEOUT_MS;
+      while (Date.now() < deadline) {
+        await sleep(2000);
+        try {
+          const { version } = await api.version();
+          if (version && version !== fromVersion) {
+            toast.success(liveT("settings.updatedVersion", { version: version }));
             await sleep(800);
             window.location.reload();
             return;
           }
+        } catch {
+          // Being unreachable during the restart window is expected; keep polling.
         }
-      } catch {
-        // 再起動の窓のあいだつながらないのは想定どおり。ポーリングを続ける。
       }
-    }
-    setRestarting(false);
-    toast.error(
-      "サービスの再起動待ちがタイムアウトしました。バックエンドのログを確認するか、artex を start.sh / start.bat で起動しているか確認してください。",
-    );
-  }, []);
+      setRestarting(false);
+      setBusy(false);
+      toast.error(liveT("settings.restartTimeout"));
+    },
+    [liveT],
+  );
 
-  // 更新の進捗を購読する。SSE は Next の /api リライトを通さない（その層はバッファし、イベントを押し出せない）。
+  // Subscribe to update progress. SSE does not go through Next's /api rewrite (it buffers, so events never get through).
   const openStream = React.useCallback(
     (fromVersion: string) => {
-      const es = new EventSource(sseUrl("/api/update/stream"));
+      streamRef.current?.close();
+      const es = openSSE("/api/update/stream");
       es.onmessage = (ev) => {
         let p: UpdateProgress;
         try {
@@ -114,7 +171,7 @@ export function UpdateCard() {
         if (p.phase === "failed") {
           es.close();
           setBusy(false);
-          toast.error("更新に失敗しました：" + (p.error || p.message));
+          toast.error(liveT("settings.updateFailedPrefix") + (p.error || p.message));
           return;
         }
         if (p.phase === "staged") {
@@ -122,85 +179,117 @@ export function UpdateCard() {
           void waitForNewVersion(fromVersion);
         }
       };
+      streamRef.current = es;
       es.onerror = () => {
-        // プロセス終了時に SSE は必ず切れる。すでに再起動待ちに入っているなら、これは正常である。
-        // /api/health のポーリングに判定を続ければよい。
-        es.close();
+        // SSE necessarily drops when the process exits. If we are already waiting for a restart
+        // this is normal; let the /api/version polling decide.
+        // EventSource reconnects automatically and restores the current progress saved by the server.
       };
       return es;
     },
-    [waitForNewVersion],
+    [waitForNewVersion, liveT],
   );
 
   const doUpdate = () => {
     if (!info) return;
     const from = info.current;
     const ok = window.confirm(
-      `${info.latest} に更新しますか？\n\n` +
-        "更新するとプログラムが再起動し、実行中のタスクは中断されます。\n" +
-        (info.mode === "docker"
-          ? "\n注意：コンテナ内の更新はプログラム本体だけを置き換え、イメージ内の playwright / nmap などのツールチェーンは更新しません。" +
-            "新しいバージョンが新しいツールに依存する場合は、docker compose pull を使ってください。"
-          : ""),
+      t("settings.confirmUpdateVersion", { version: info.latest }) +
+        t("settings.updateInterruptWarning") +
+        (info.mode === "docker" ? t("settings.dockerUpdateWarningStart") + t("settings.dockerUpdateWarningEnd") : ""),
     );
     if (!ok) return;
 
     setBusy(true);
-    setProgress({ phase: "downloading", percent: 0, message: "準備中…" });
-    const es = openStream(from);
-    api.applyUpdate().catch((e) => {
-      es.close();
-      setBusy(false);
-      setProgress(null);
-      toast.error("更新の開始に失敗しました：" + (e as Error).message);
-    });
+    setProgress({ phase: "downloading", percent: 0, message: t("settings.preparing") });
+    api
+      .applyUpdate()
+      .then(() => {
+        openStream(from);
+      })
+      .catch((e) => {
+        setBusy(false);
+        setProgress(null);
+        toast.error(t("settings.updateStartFailedPrefix") + localizedError(e, t));
+      });
   };
 
   const doRollback = () => {
     if (!info) return;
-    if (
-      !window.confirm(
-        "前のバージョンにロールバックしますか？\n\nプログラムが再起動し、実行中のタスクは中断されます。\n注意：データベースの構造は元に戻りません。古いバージョンは、新しいバージョンが書き込んだデータを認識できない可能性があります。",
-      )
-    )
-      return;
+    if (!window.confirm(t("settings.confirmRollback"))) return;
     const from = info.current;
     setBusy(true);
     api
       .rollbackUpdate()
       .then(() => {
-        toast.success("前のバージョンに切り替えました。再起動中…");
+        toast.success(t("settings.rollingBack"));
         void waitForNewVersion(from);
       })
       .catch((e) => {
         setBusy(false);
-        toast.error("ロールバックに失敗しました：" + (e as Error).message);
+        toast.error(t("settings.rollbackFailedPrefix") + localizedError(e, t));
       });
   };
 
   const phase = progress?.phase;
   const showProgress = busy || restarting;
-  // 本当のパーセントが取れるのはダウンロード段階だけである（Content-Length で計算する）。検証、展開、再起動待ちは
-  // 所要時間が分からない段階なので、進捗バーを満たしてパルスアニメーションを付け、「作業中だが残り時間は分からない」と示す。
+  // Only the download phase has a real percentage (computed from Content-Length). Verification,
+  // extraction, and waiting for a restart have unknown durations, so fill the bar and pulse it to
+  // indicate "busy, but no reliable estimate".
   const downloading = !restarting && phase === "downloading";
   const pct = downloading ? Math.max(progress?.percent ?? 0, 0) : 100;
 
   return (
-    // 設定ページは複数カラムの滝型レイアウトである。カード自身が行間隔を持ち、カラムをまたいで分断されない（page.tsx のコメントを参照）。
+    // The settings page is a multi-column masonry layout; each card handles its own row spacing
+    // and must not break across columns (see the comment in page.tsx).
     <Card className="mb-4 break-inside-avoid md:mb-6">
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-base">
           <DownloadIcon className="size-4" />
-          バージョンと更新
+          {t("settings.versionUpdates")}
         </CardTitle>
-        <CardDescription>
-          GitHub
-          から新しいバージョンを確認してインストールします。更新するとプログラムが再起動し、実行中のタスクは中断されます。
-        </CardDescription>
+        <CardDescription>{t("settings.versionUpdatesHelp")}</CardDescription>
       </CardHeader>
-      <CardContent className="space-y-4">
+      <CardContent className="flex flex-col gap-4">
+        <FieldGroup>
+          <Field data-invalid={!!networkError} data-disabled={busy || restarting || savingNetwork || !network}>
+            <FieldLabel htmlFor="update-proxy" className="text-sm font-normal text-muted-foreground">
+              {t("settings.updateProxy")}
+            </FieldLabel>
+            <div className="flex items-center gap-2">
+              <Input
+                id="update-proxy"
+                autoComplete="off"
+                placeholder={t("settings.proxyPlaceholder")}
+                value={network?.proxy ?? ""}
+                disabled={busy || restarting || savingNetwork || !network}
+                aria-invalid={!!networkError}
+                onChange={(e) =>
+                  network &&
+                  setNetwork({
+                    proxy: e.target.value,
+                  })
+                }
+              />
+              <Button
+                type="button"
+                onClick={() => void saveNetwork()}
+                disabled={!network || savingNetwork || checking || busy || restarting}
+              >
+                {savingNetwork ? t("settings.saving") : t("settings.save")}
+              </Button>
+            </div>
+            <FieldDescription className="text-xs">{t("settings.updateProxyHelp")}</FieldDescription>
+            {networkDirty && <p className="text-xs text-muted-foreground">{t("settings.unsavedUpdateNetwork")}</p>}
+            {networkError && (
+              <p role="alert" className="text-xs text-destructive">
+                {t(networkError.key, { message: localizedError(networkError.cause, t) })}
+              </p>
+            )}
+          </Field>
+        </FieldGroup>
         <div className="flex flex-wrap items-center gap-2 text-sm">
-          <span className="text-muted-foreground">現在のバージョン</span>
+          <span className="text-muted-foreground">{t("settings.currentVersion")}</span>
           <Badge variant="secondary" className="font-mono">
             {info?.current ?? "…"}
           </Badge>
@@ -209,12 +298,12 @@ export function UpdateCard() {
               <Badge variant="outline" className="font-mono">
                 {info.os}/{info.arch}
               </Badge>
-              <Badge variant="outline">{info.mode === "docker" ? "Docker" : "単体プログラム"}</Badge>
+              <Badge variant="outline">{info.mode === "docker" ? "Docker" : t("settings.standalone")}</Badge>
             </>
           )}
           {info?.latest && (
             <>
-              <span className="text-muted-foreground">最新バージョン</span>
+              <span className="text-muted-foreground">{t("settings.latestVersion")}</span>
               <Badge variant={info.has_update ? "default" : "secondary"} className="font-mono">
                 {info.latest}
               </Badge>
@@ -227,7 +316,8 @@ export function UpdateCard() {
               rel="noreferrer"
               className="inline-flex items-center gap-1 text-xs text-muted-foreground underline-offset-4 hover:underline"
             >
-              更新履歴 <ExternalLinkIcon className="size-3" />
+              {t("settings.changelog")}
+              <ExternalLinkIcon className="size-3" />
             </a>
           )}
         </div>
@@ -242,43 +332,58 @@ export function UpdateCard() {
         {info?.error && (
           <p className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive">
             <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" />
-            GitHub に接続できません：{info.error}
-            {"　"}上でグローバルプロキシを設定してから再試行できます。
+            {t("settings.githubUnavailablePrefix")}
+            {info.error}
+            {"　"}
+            {t("settings.retryUpdateNetwork")}
           </p>
         )}
 
-        {info && !info.comparable && info.reason && <p className="text-xs text-muted-foreground">{info.reason}</p>}
+        {info && !info.comparable && info.reason && (
+          <p className="text-xs text-muted-foreground">{t("settings.nonReleaseVersion", { version: info.current })}</p>
+        )}
 
         {info?.has_update && info.asset_available === false && (
           <p className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive">
             <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" />
-            {info.latest} には {info.os}/{info.arch} 向けのリリースパッケージがないため（{info.asset}{" "}
-            がありません）、自動更新できません。
+            {info.latest}
+            {t("settings.missingPackageStart")}
+            {info.os}/{info.arch}
+            {t("settings.missingPackageMiddle")}
+            {info.asset}
+            {t("settings.missingPackageEnd")}
           </p>
         )}
 
         {info?.has_update && info.asset_available !== false && (
           <p className="text-xs text-muted-foreground">
+            {t("settings.downloadStart")}
             <span className="font-mono">{info.asset}</span>
-            {info.size ? `（${humanSize(info.size)}）` : ""}をダウンロードし、SHA256
-            の検証とスモークテストに通った場合だけ置き換えます。失敗した場合は現在のバージョンを自動で保持します。
+            {info.size ? ` (${humanSize(info.size)})` : ""}
+            {t("settings.downloadEnd")}
           </p>
         )}
 
         {info && !info.has_update && info.comparable && !info.error && (
           <p className="flex items-center gap-2 text-xs text-muted-foreground">
             <CheckCircle2Icon className="size-3.5 text-emerald-600" />
-            すでに最新バージョンです。
+            {t("settings.upToDateDetail")}
           </p>
         )}
 
         {info?.mode === "docker" && info.has_update && (
           <p className="text-xs text-muted-foreground">
-            Docker での更新はプログラム本体だけを置き換え、イメージ内の playwright / nmap
-            などのツールチェーンは更新しません。また、
+            {t("settings.dockerUpdateHelpStart")}
             <span className="font-mono"> docker compose up -d </span>
-            でコンテナを再作成すると、イメージに含まれるバージョンに戻ります。イメージごと更新するには次を実行してください：
-            <span className="font-mono"> docker compose pull artex &amp;&amp; docker compose up -d artex</span>。
+            {t("settings.dockerUpdateHelpMiddle")}
+            <span className="font-mono"> docker compose pull artex &amp;&amp; docker compose up -d artex</span>.
+          </p>
+        )}
+
+        {progress?.phase === "failed" && (
+          <p role="alert" className="text-xs text-destructive">
+            {t("settings.updateFailedPrefix")}
+            {progress.error || progress.message}
           </p>
         )}
 
@@ -287,37 +392,59 @@ export function UpdateCard() {
             <Progress value={pct} className={downloading ? undefined : "animate-pulse"} />
             <p className="text-xs text-muted-foreground">
               {restarting
-                ? "再起動して新しいバージョンを適用中です。しばらくお待ちください（ページは自動で更新されます）…"
-                : progress?.message}
+                ? t("settings.restarting")
+                : progress
+                  ? t(
+                      `settings.progress.${progress.phase === "staged" && progress.percent < 0 ? "rollback_unprotected" : progress.phase}`,
+                      { defaultValue: progress.message },
+                    )
+                  : t("settings.preparing")}
             </p>
           </div>
         )}
 
         <div className="flex flex-wrap gap-2">
-          <Button variant="outline" size="sm" onClick={() => check(false)} disabled={checking || busy || restarting}>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => check(false)}
+            disabled={checking || busy || restarting || networkDirty || savingNetwork || !network}
+          >
             <RefreshCwIcon className={checking ? "size-4 animate-spin" : "size-4"} />
-            更新を確認
+            {t("settings.checkUpdates")}
           </Button>
           <Button
             size="sm"
             onClick={doUpdate}
-            disabled={busy || restarting || !info?.has_update || info?.asset_available === false}
+            disabled={
+              checking ||
+              networkDirty ||
+              savingNetwork ||
+              !network ||
+              busy ||
+              restarting ||
+              !!info?.error ||
+              !info?.has_update ||
+              info?.asset_available === false
+            }
           >
             <DownloadIcon className="size-4" />
-            {info?.has_update ? `${info.latest} に更新` : "今すぐ更新"}
+            {info?.has_update ? t("settings.updateTo", { version: info.latest }) : t("settings.updateNow")}
           </Button>
           {info?.has_backup && (
             <Button variant="ghost" size="sm" onClick={doRollback} disabled={busy || restarting}>
               <RotateCcwIcon className="size-4" />
-              前のバージョンにロールバック
+              {t("settings.rollback")}
             </Button>
           )}
         </div>
 
         <p className="text-xs text-muted-foreground">
-          ワンクリック更新は、監視スクリプトによるプログラムの再起動に依存します。
-          <span className="font-mono">start.sh</span>（Windows は<span className="font-mono"> start.bat</span>）から
-          ARTEX を起動してください。artex 本体を直接実行した場合、プログラムの終了後に自動で再起動されません。
+          {t("settings.restartScriptHelpStart")}
+          <span className="font-mono">start.sh</span>
+          {t("settings.restartScriptHelpMiddle")}
+          <span className="font-mono"> start.bat</span>
+          {t("settings.restartScriptHelpEnd")}
         </p>
       </CardContent>
     </Card>

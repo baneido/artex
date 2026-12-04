@@ -104,18 +104,48 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		defer s.concMu.Unlock()
 		current, exists := s.m.Task(t.ID)
 		if !exists || current != t || s.engine.IsDeleting(t.ID) {
-			return out, fmt.Errorf("タスクを削除中のため、操作できません")
+			return out, fmt.Errorf("task is being deleted; cannot control it")
 		}
 		if !s.engine.beginTaskOperation(t.ID) {
-			return out, fmt.Errorf("タスクを削除中のため、操作できません")
+			return out, fmt.Errorf("task is being deleted; cannot control it")
 		}
 		defer s.engine.decInflight(t.ID)
 		lifecycle := t.lifecycleSnapshot()
 		if isTerminalStatus(lifecycle.Status) {
-			return out, fmt.Errorf("終了状態のタスクは一時停止できません")
+			return out, fmt.Errorf("a task in a terminal state cannot be paused")
 		}
 		if lifecycle.Paused {
-			return out, fmt.Errorf("タスクはすでに一時停止しています")
+			if pauseCause != agent.AbortPausedBySchedule {
+				if pauseCause == nil {
+					pauseCause = agent.AbortPausedByUser
+				}
+				reason := "paused_by_user"
+				if pauseCause == agent.AbortPausedByOrchestrator {
+					reason = "paused_by_orchestrator"
+				}
+				if pauseCause == agent.AbortPausedByProxy {
+					reason = "paused_by_proxy"
+				}
+				if _, err := s.m.pg.Exec(`UPDATE tasks SET schedule_paused=false, pause_reason=$2 WHERE id=$1`, t.ID, reason); err != nil {
+					return out, err
+				}
+				t.updateLifecycle(func(state *taskLifecycleState) {
+					state.PauseReason = reason
+					state.ReconnectAttempt = 0
+					state.ReconnectMax = 0
+					state.ReconnectNextAt = 0
+					state.ReconnectExhausted = false
+					state.ReconnectLastError = ""
+				})
+				// The lifecycle row may already have been paused by another
+				// actor. Reinstall the requested cause barrier while holding
+				// concMu instead of assuming the existing barrier is sufficient.
+				s.engine.Pause(t.ID, pauseCause)
+				out.Paused = true
+				out.Status = "paused"
+				return out, nil
+			}
+			return out, fmt.Errorf("task is already paused")
 		}
 		wasQueued := lifecycle.Queued
 		wasEnginePaused := s.engine.IsPaused(t.ID)
@@ -123,8 +153,22 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 			pauseCause = agent.AbortPausedByUser
 		}
 		s.engine.Pause(t.ID, pauseCause)
-		if err := s.m.ApplyTaskPause(t.ID); err != nil {
-			if !wasEnginePaused && !wasQueued {
+		reason := "paused_by_user"
+		if pauseCause == agent.AbortPausedBySchedule {
+			reason = "paused_by_schedule"
+		}
+		if pauseCause == agent.AbortPausedByOrchestrator {
+			reason = "paused_by_orchestrator"
+		}
+		if pauseCause == agent.AbortPausedByProxy {
+			reason = "paused_by_proxy"
+		}
+		if err := s.m.ApplyTaskPauseOriginReason(t.ID, reason, pauseCause == agent.AbortPausedBySchedule); err != nil {
+			// Do not compensate over a proxy pause that may have committed while
+			// this control request was failing. The persisted reason is the source
+			// of truth for which Engine barrier must remain installed.
+			stillProxyPaused := t.lifecycleSnapshot().PauseReason == "paused_by_proxy"
+			if !stillProxyPaused && !wasEnginePaused && !wasQueued {
 				s.engine.Resume(t)
 			}
 			return out, err
@@ -136,7 +180,7 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 		out.Paused, out.Status = true, "paused"
 		go s.reconcileConcurrency()
 	case "resume":
-		queued, err := s.admitPausedTask(t)
+		queued, err := s.admitTaskWhenScheduled(t, "resume", true, pauseCause == agent.AbortPausedBySchedule)
 		if err != nil {
 			return out, err
 		}
@@ -145,11 +189,121 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 	default:
 		return out, fmt.Errorf("action must be pause|resume")
 	}
-	log.Printf("[task] #%s %s", t.ID, map[string]string{"pause": "一時停止しました", "resume": "再開しました"}[action])
+	log.Printf("[task] #%s %s", t.ID, map[string]string{"pause": "paused", "resume": "resumed"}[action])
 	return out, nil
 }
 
-// intentSummaryOf はインテント payload の summary を取る。削除通知が、インテントノードが消える（物理削除）前に記録するため。
+// agentResumeBlocked reports why a model-driven caller (the resume_task tool, a
+// cross-task set_task_goals / add_task_intent, or an MCP access token) may not
+// lift the task's current pause. Such a caller can undo a pause that an
+// orchestration agent made and nothing else: a pause by the operator is a stop
+// order, a schedule pause is the agreed testing window, and a proxy pause means
+// the egress path is down. Upstream v0.3.32 let the model lift all of them.
+func (s *Server) agentResumeBlocked(t *Task) error {
+	lifecycle := t.lifecycleSnapshot()
+	if !lifecycle.Paused && !s.engine.IsPaused(t.ID) {
+		return nil
+	}
+	switch lifecycle.PauseReason {
+	case "paused_by_orchestrator":
+		return nil
+	case "paused_by_schedule":
+		return fmt.Errorf("the task is paused until its next schedule window; only the operator can run it outside that window")
+	case "paused_by_proxy":
+		return fmt.Errorf("the task is paused because its proxy is unreachable; it resumes when the proxy recovers, or the operator can resume it")
+	default:
+		return fmt.Errorf("the task was paused by the operator; only the operator can resume it")
+	}
+}
+
+// resumeOrReopenTask resumes a paused task or reopens a terminal
+// (done/failed/timeout) task in place when it still has open goals or open
+// intents to execute. Unlike applyTaskControl("resume"), which stays strictly
+// paused-only for schedule/proxy/batch control callers, this is the explicit
+// operator/agent reopen path (POST /api/tasks/{id}/resume and resume_task).
+func (s *Server) resumeOrReopenTask(t *Task, cause error) (taskControlResult, error) {
+	if t == nil {
+		return taskControlResult{}, fmt.Errorf("task not found")
+	}
+	out := taskControlResult{ID: t.ID}
+	if cause == agent.AbortPausedByOrchestrator {
+		if err := s.agentResumeBlocked(t); err != nil {
+			return out, err
+		}
+	}
+	lifecycle := t.lifecycleSnapshot()
+	if !isTerminalStatus(lifecycle.Status) {
+		if lifecycle.Paused || s.engine.IsPaused(t.ID) {
+			return s.applyTaskControlWithCause(t, "resume", cause)
+		}
+		if lifecycle.Queued {
+			return out, fmt.Errorf("the task is already queued to run; no resume is needed")
+		}
+		if s.engine.Started(t.ID) {
+			return out, fmt.Errorf("the task is already running; no resume is needed")
+		}
+		mode := s.resumeAdmissionMode(t)
+		queued, err := s.admitTask(t, mode)
+		if err != nil {
+			return out, err
+		}
+		out.Queued = queued
+		out.Status = map[bool]string{true: "queued", false: "running"}[queued]
+		return out, nil
+	}
+
+	if !s.engine.beginTaskOperation(t.ID) {
+		return out, fmt.Errorf("the task is being deleted and cannot be resumed")
+	}
+	defer s.engine.decInflight(t.ID)
+
+	current, exists := s.m.Task(t.ID)
+	if !exists || current != t || s.engine.IsDeleting(t.ID) {
+		return out, fmt.Errorf("the task is being deleted and cannot be resumed")
+	}
+	lifecycle = t.lifecycleSnapshot()
+	if !isTerminalStatus(lifecycle.Status) {
+		if lifecycle.Paused || s.engine.IsPaused(t.ID) {
+			return s.applyTaskControlWithCause(t, "resume", cause)
+		}
+		out.Queued = lifecycle.Queued
+		out.Status = s.deriveTaskStatus(t)
+		return out, nil
+	}
+
+	hasOpenGoal, err := t.Store.HasOpenGoal()
+	if err != nil {
+		return out, err
+	}
+	hasActiveIntent, err := t.Store.HasActiveIntent()
+	if err != nil {
+		return out, err
+	}
+	mode := "resume"
+	if !hasOpenGoal && !hasActiveIntent {
+		goals, gErr := t.Store.ListByKind(db.KindGoal, 1)
+		if gErr == nil && len(goals) == 0 && lifecycle.FirstRunAt == 0 {
+			mode = "bootstrap"
+		} else {
+			return out, fmt.Errorf("all goals of the task are met and there are no open intents left to execute, so it cannot be resumed directly; first add goals with set_goals/set_task_goals, or issue a new intent with add_intent/add_task_intent (the system automatically brings the task back to the running state)")
+		}
+	}
+	queued, err := s.admitTask(t, mode)
+	if err != nil {
+		return out, err
+	}
+	out.Queued = queued
+	out.Status = map[bool]string{true: "queued", false: "running"}[queued]
+	summary := "Task reopened; continuing the remaining exploration work"
+	if queued {
+		summary = "Task reopened and queued, waiting for a run slot"
+	}
+	s.engine.emitActivity(t, db.Activity{Worker: "system", Kind: "text", Summary: summary})
+	log.Printf("[task] #%s reopened and continuing (from=%s status=%s)", t.ID, lifecycle.Status, out.Status)
+	return out, nil
+}
+
+// intentSummaryOf extracts the summary from an intent payload, so the delete notification can keep a record before the intent node disappears (hard delete).
 func intentSummaryOf(n *db.Node) string {
 	if n == nil {
 		return ""
@@ -171,7 +325,7 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 	}
 	if node == nil {
 		if inherited, sourceErr := t.Store.GetNodeWithSources(iid); sourceErr == nil && inherited != nil && inherited.Inherited {
-			return out, fmt.Errorf("継承したインテントは読み取り専用のため、操作できません")
+			return out, fmt.Errorf("inherited intents are read-only; cannot control them")
 		}
 		return out, fmt.Errorf("intent not found")
 	}
@@ -181,7 +335,7 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 	switch action {
 	case "pause":
 		if node.State != "running" {
-			return out, fmt.Errorf("実行中のインテントだけ一時停止できます")
+			return out, fmt.Errorf("only a running intent can be paused")
 		}
 		if err := s.engine.ControlWork(ctx, iid, "pause"); err != nil {
 			return out, err
@@ -189,30 +343,33 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 		out.State = "paused"
 	case "resume":
 		if node.State != "paused" {
-			return out, fmt.Errorf("一時停止中のインテントだけ再開できます")
+			return out, fmt.Errorf("only a paused intent can be resumed")
 		}
 		changed, err := t.Store.CompareAndSetIntentState(iid, "paused", "open")
 		if err != nil {
 			return out, err
 		}
 		if !changed {
-			return out, fmt.Errorf("%w: インテントはすでに paused の状態ではありません", db.ErrIntentStateConflict)
+			return out, fmt.Errorf("%w: intent is no longer in the paused state", db.ErrIntentStateConflict)
 		}
 		t.Notify()
 		out.State = "open"
 	case "cancel":
-		// 削除は 2 つのモードを持つ。
-		//   soft（デフォルト。論理削除）: インテントを state='deleted' で止め、削除理由を delete_reason に書く。
-		//     インテントのノードと、成果と血縁は残す。図に fact を別にぶら下げない。
-		//   hard（物理削除）: そのインテントと、「それだけが支えている」独占の子孫ノードを物理削除する（葉まで連鎖）。孤立した
-		//     データを残さない。共有ノード、goal、タスクのルートの事実は残す。
-		// どちらのモードも cancelled トリガーで planner に知らせる（インテントの内容と削除理由）。planner はそれで計画をやり直す。
+		// Delete supports two modes:
+		//   soft (default, soft delete): the intent is parked at state='deleted' and the delete reason
+		//     is stored in the delete_reason field; the intent node and all its outputs/lineage are
+		//     kept, and no extra fact is attached to the graph.
+		//   hard (hard delete): physically delete the intent and the exclusive descendant nodes that
+		//     are "supported only by it" (cascading to the leaves) so no orphaned data is left;
+		//     shared nodes, goals and task-root facts are kept.
+		// Both modes notify the planner with a cancelled trigger (intent content + delete reason) so
+		// it can re-plan accordingly.
 		if node.State != "running" && node.State != "paused" && node.State != "open" {
-			return out, fmt.Errorf("未着手/実行中/一時停止中のインテントだけ削除できます")
+			return out, fmt.Errorf("only an open, running or paused intent can be deleted")
 		}
 		reason = strings.TrimSpace(reason)
 		if reason == "" {
-			return out, fmt.Errorf("削除理由を入力してください")
+			return out, fmt.Errorf("a delete reason is required")
 		}
 		if node.State == "running" {
 			if err := s.engine.ControlWork(ctx, iid, "cancel"); err != nil {
@@ -228,7 +385,7 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 			s.cancelWorkerSide(t.ID, t.ExpID, iid)
 			t.NotifyCancelled(iid, summary, reason)
 			out.Deleted = &cleanup
-			out.State = "" // ノードは削除済み。フロントは Deleted を見て一覧から外す
+			out.State = "" // node deleted; the frontend removes it from the list based on Deleted
 		} else {
 			if _, err := t.Store.SoftDeleteIntent(iid, reason); err != nil {
 				return out, err
@@ -259,7 +416,7 @@ func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {
 	}
 	taskIDs := normalizeBatchTaskIDs(req.TaskIDs)
 	if len(taskIDs) == 0 || len(taskIDs) > maxBatchControlIDs {
-		writeErr(w, 400, fmt.Sprintf("task_ids の件数は 1〜%d にしてください", maxBatchControlIDs))
+		writeErr(w, 400, fmt.Sprintf("task_ids count must be 1-%d", maxBatchControlIDs))
 		return
 	}
 	items := make([]batchControlItem, 0, len(taskIDs))

@@ -6,9 +6,9 @@ import (
 	"testing"
 )
 
-// cleanupTreeFixtures は、用例が作った資産と検出事項を消す。defer で登録する（t.Cleanup ではない）。
-// t.Cleanup はテスト関数が戻ったあとに走り、そのとき defer d.Close() が接続を閉じている。
-// 片付けは黙って失敗し、汚れたデータが共有の開発庫に残る。
+// cleanupTreeFixtures deletes the assets and findings one case created. It must be registered with defer (not
+// t.Cleanup): t.Cleanup runs after the test function returns, by which time defer d.Close() has already closed the connection,
+// so the cleanup would fail silently and leave dirty data in the shared development database.
 func cleanupTreeFixtures(d *DB, taskID int64, rootDomains ...string) {
 	d.Exec(`DELETE FROM assets WHERE root_domain = ANY($1::text[])`, rootDomains) //nolint:errcheck
 	d.DeleteFindingsByTask(taskID)                                                //nolint:errcheck
@@ -43,7 +43,7 @@ func nodeByKey(tree *FindingAssetTree, key string) *FindingAssetNode {
 	return nil
 }
 
-// TestBuildFindingAssetTree covers the whole shape of the「資産別」tree: the
+// TestBuildFindingAssetTree covers the whole shape of the "By asset" tree: the
 // root→subdomain→service→endpoint chain gets rebuilt from a finding that only
 // points at the leaf, ancestors aggregate their subtree, assets without any
 // finding stay out, and a finding whose asset row is gone lands in the
@@ -55,7 +55,7 @@ func TestBuildFindingAssetTree(t *testing.T) {
 	}
 	defer d.Close()
 
-	tk, err := d.CreateTask("資産木のテスト", "目標", nil, 0, 0)
+	tk, err := d.CreateTask("asset tree test", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,21 +72,21 @@ func TestBuildFindingAssetTree(t *testing.T) {
 	epID := seedTreeAsset(t, d, "endpoint", map[string]any{
 		"domain": sub, "root_domain": root, "url": "https://" + sub + "/admin", "port": 443, "method": "GET",
 	})
-	// 同じドメインの別サービス。検出事項は付けない。木には出ない。
+	// Another service under the same domain with no findings attached - it should not appear in the tree.
 	seedTreeAsset(t, d, "service", map[string]any{
 		"domain": sub, "root_domain": root, "url": "http://" + sub + ":8080", "port": 8080, "service_type": "http",
 	})
 
-	// 検出事項は一番深い endpoint だけに付ける。祖先の連鎖は木を組む側が補う。
-	if _, err := d.AddFinding(tk.ID, 0, "XSS", "反射型 XSS", "high", "s", "e", "w", []int64{epID}); err != nil {
+	// Attach the finding only to the deepest endpoint; the ancestor chain has to be filled in by the tree builder itself.
+	if _, err := d.AddFinding(tk.ID, 0, "XSS", "Reflected XSS", "high", "s", "e", "w", []int64{epID}); err != nil {
 		t.Fatal(err)
 	}
-	// サービスに直接付けた 1 件。Self と Total の違いを確かめる。
-	if _, err := d.AddFinding(tk.ID, 0, "Info", "情報漏えい", "low", "s", "e", "w", []int64{svcID}); err != nil {
+	// One attached directly to the service, to verify the difference between Self and Total.
+	if _, err := d.AddFinding(tk.ID, 0, "Info", "Information disclosure", "low", "s", "e", "w", []int64{svcID}); err != nil {
 		t.Fatal(err)
 	}
-	// 資産の行が無い（削除済みの資産）。未関連付けの桶に入る。
-	if _, err := d.AddFinding(tk.ID, 0, "Misc", "孤児", "medium", "s", "e", "w", []int64{999000111}); err != nil {
+	// Asset row does not exist (deleted asset) → unlinked bucket.
+	if _, err := d.AddFinding(tk.ID, 0, "Misc", "orphan", "medium", "s", "e", "w", []int64{999000111}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -110,7 +110,7 @@ func TestBuildFindingAssetTree(t *testing.T) {
 		}
 	}
 
-	// 親子の連鎖。endpoint から service、subdomain、root_domain。
+	// Parent chain: endpoint → service → subdomain → root_domain.
 	if epNode.Parent != svcNode.Key {
 		t.Errorf("endpoint parent: want %s, got %s", svcNode.Key, epNode.Parent)
 	}
@@ -124,12 +124,12 @@ func TestBuildFindingAssetTree(t *testing.T) {
 		t.Errorf("root parent: want top level, got %s", rootNode.Parent)
 	}
 
-	// 集計。ルートドメインは 2 件（endpoint の high と service の low）。service 自身は 1 件、部分木は 2 件。
+	// Aggregation: two under the root domain (the endpoint's high + the service's low); the service has one of its own and two in its subtree.
 	if rootNode.Total != 2 || rootNode.High != 1 || rootNode.Low != 1 {
 		t.Errorf("root totals: want 2/high1/low1, got %d/high%d/low%d", rootNode.Total, rootNode.High, rootNode.Low)
 	}
 	if rootNode.Self != 0 {
-		t.Errorf("root self: want 0 (祖先だけ), got %d", rootNode.Self)
+		t.Errorf("root self: want 0 (ancestor only), got %d", rootNode.Self)
 	}
 	if svcNode.Total != 2 || svcNode.Self != 1 {
 		t.Errorf("service total/self: want 2/1, got %d/%d", svcNode.Total, svcNode.Self)
@@ -138,21 +138,21 @@ func TestBuildFindingAssetTree(t *testing.T) {
 		t.Errorf("endpoint total/self: want 1/1, got %d/%d", epNode.Total, epNode.Self)
 	}
 
-	// 検出事項の無い兄弟サービスは木に入らない。
+	// A sibling service without findings does not enter the tree.
 	for _, n := range tree.Nodes {
 		if n.Label == "http://"+sub+":8080" {
 			t.Errorf("asset without findings should be hidden: %+v", n)
 		}
 	}
 
-	// 未関連付けの桶が、削除済み資産を指す検出事項を受け取る。
+	// The unlinked bucket takes the finding pointing at the deleted asset.
 	none := nodeByKey(tree, FindingUnassignedAsset)
 	if none == nil || none.Total != 1 || none.Medium != 1 {
 		t.Fatalf("unassigned bucket: want 1 medium, got %+v", none)
 	}
 }
 
-// TestFindingAssetScopeFilter verifies ノードを 1 つ選ぶと narrows the findings list to
+// TestFindingAssetScopeFilter verifies that selecting a node narrows the findings list to
 // that node's whole subtree, and that the unassigned sentinel works too.
 func TestFindingAssetScopeFilter(t *testing.T) {
 	d, err := Open(testDSN(t))
@@ -161,7 +161,7 @@ func TestFindingAssetScopeFilter(t *testing.T) {
 	}
 	defer d.Close()
 
-	tk, err := d.CreateTask("資産絞り込みのテスト", "目標", nil, 0, 0)
+	tk, err := d.CreateTask("asset filter test", "goal", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -175,18 +175,18 @@ func TestFindingAssetScopeFilter(t *testing.T) {
 	subID := seedTreeAsset(t, d, "subdomain", map[string]any{"domain": sub, "root_domain": root})
 	otherID := seedTreeAsset(t, d, "root_domain", map[string]any{"domain": other, "root_domain": other})
 
-	if _, err := d.AddFinding(tk.ID, 0, "A", "サブドメイン上", "high", "s", "e", "w", []int64{subID}); err != nil {
+	if _, err := d.AddFinding(tk.ID, 0, "A", "on the subdomain", "high", "s", "e", "w", []int64{subID}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.AddFinding(tk.ID, 0, "B", "別のルートドメイン上", "high", "s", "e", "w", []int64{otherID}); err != nil {
+	if _, err := d.AddFinding(tk.ID, 0, "B", "on another root domain", "high", "s", "e", "w", []int64{otherID}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.AddFinding(tk.ID, 0, "C", "資産が無い", "high", "s", "e", "w", nil); err != nil {
+	if _, err := d.AddFinding(tk.ID, 0, "C", "without assets", "high", "s", "e", "w", nil); err != nil {
 		t.Fatal(err)
 	}
-	// 削除済み資産を指す検出事項は、asset_ids が空のものと同じく「未関連付け」に入る。木の桶がそれを受け取る。
-	// 一覧の絞り込みでも引けなければならない。2 か所の基準がずれると、桶の数が開いたあとの件数より大きくなる。
-	if _, err := d.AddFinding(tk.ID, 0, "D", "資産は削除済み", "high", "s", "e", "w", []int64{999000333}); err != nil {
+	// A finding pointing at a deleted asset is "unlinked" just like one with empty asset_ids - the tree's bucket takes it,
+	// and the list filter must find it too; if the two disagree, the number on the bucket exceeds the rows shown after clicking it.
+	if _, err := d.AddFinding(tk.ID, 0, "D", "asset deleted", "high", "s", "e", "w", []int64{999000333}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -196,11 +196,11 @@ func TestFindingAssetScopeFilter(t *testing.T) {
 		scope string
 		want  int
 	}{
-		{"部分木全体", assetKey(rootID), 1},       // ルートドメインの下はサブドメインの 1 件だけ
-		{"葉ノード", assetKey(subID), 1},         // サブドメイン自身
-		{"別の木", assetKey(otherID), 1},        // 互いに混ざらない
-		{"未関連付け", FindingUnassignedAsset, 2}, // asset_ids が空のもの + 削除済み資産を指すもの
-		{"存在しないノード", "a:999000222", 0},       // 今の絞り込みにはそのノードが無い。空の結果であり、絞り込みを外すのではない
+		{"whole subtree", assetKey(rootID), 1},  // only the subdomain's finding is under the root domain
+		{"leaf node", assetKey(subID), 1},       // the subdomain itself
+		{"another tree", assetKey(otherID), 1},  // no cross-contamination
+		{"unlinked", FindingUnassignedAsset, 2}, // empty asset_ids + pointing at a deleted asset
+		{"nonexistent node", "a:999000222", 0},  // no such node under the current filter → empty result, not no filtering
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -216,12 +216,12 @@ func TestFindingAssetScopeFilter(t *testing.T) {
 		})
 	}
 
-	// scope が無いときは 4 件ともある。
+	// Without a scope all four are present.
 	if _, total, err := d.ListFindingsPage(base, 1, 50); err != nil || total != 4 {
 		t.Fatalf("unscoped: want 4, got %d (%v)", total, err)
 	}
 
-	// 木の未関連付け桶の件数は、開いたあとに引ける件数と一致する。2 か所の基準が分かれたときに壊れる断言である。
+	// The count on the tree's unlinked bucket must equal the rows found after clicking it - exactly the assertion that breaks when the two definitions diverge.
 	tree, err := d.BuildFindingAssetTree(base)
 	if err != nil {
 		t.Fatal(err)

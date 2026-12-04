@@ -6,9 +6,9 @@ import (
 	"time"
 )
 
-// InsertSettingIfAbsent は auth.password_hash の歯止めである。呼び出し側の GetSetting 検査は、
-// データベースのエラーで効かなくなることがあり、並行リクエストに割り込まれることもある（bcrypt は数十ミリ秒かかる）。
-// 「初回だけ設定できる」保証は主キー制約に置き、上の if 判定には置かない。
+// InsertSettingIfAbsent is the backstop for auth.password_hash: the caller's GetSetting check may
+// be defeated by a database error, or be overtaken by a concurrent request (bcrypt takes tens of milliseconds), so the "settable
+// only the first time" guarantee must rest on the primary-key constraint, not on an if check in the upper layer.
 func TestInsertSettingIfAbsentDoesNotOverwrite(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
@@ -16,7 +16,7 @@ func TestInsertSettingIfAbsentDoesNotOverwrite(t *testing.T) {
 	}
 	defer d.Close()
 
-	// テスト専用の key を使う。開発庫の本物の auth.password_hash には触れない。
+	// Use a test-only key; never touch the real auth.password_hash in the dev database.
 	key := fmt.Sprintf("test.insert_if_absent.%d", time.Now().UnixNano())
 	defer func() { _, _ = d.Exec(`DELETE FROM settings WHERE key=$1`, key) }()
 
@@ -25,7 +25,7 @@ func TestInsertSettingIfAbsentDoesNotOverwrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !inserted {
-		t.Fatal("初回の書き込みは inserted=true を返す必要があります")
+		t.Fatal("the first write should return inserted=true")
 	}
 
 	inserted, err = d.InsertSettingIfAbsent(key, "second")
@@ -33,7 +33,7 @@ func TestInsertSettingIfAbsentDoesNotOverwrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	if inserted {
-		t.Fatal("key が既にあるときは inserted=false を返す必要があります")
+		t.Fatal("should return inserted=false when the key already exists")
 	}
 
 	got, ok, err := d.GetSetting(key)
@@ -41,6 +41,6 @@ func TestInsertSettingIfAbsentDoesNotOverwrite(t *testing.T) {
 		t.Fatalf("GetSetting: ok=%v err=%v", ok, err)
 	}
 	if got != "first" {
-		t.Fatalf("値が %q に上書きされました。%q のままである必要があります", got, "first")
+		t.Fatalf("value was overwritten to %q, should stay %q", got, "first")
 	}
 }

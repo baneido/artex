@@ -15,13 +15,13 @@ func TestChatNowVarRenders(t *testing.T) {
 
 	PromptOverride = func(key string) (string, bool) {
 		if key == "tec_benchmark" {
-			return "現在時刻：{{.Now}}", true
+			return "Current time: {{.Now}}", true
 		}
 		return "", false
 	}
 
 	out := chatSystem("tec_benchmark", "/app/data", "/tmp/x")
-	if !strings.Contains(out, "現在時刻：") {
+	if !strings.Contains(out, "Current time: ") {
 		t.Fatalf("custom prompt body missing, likely fell back to default: %q", out)
 	}
 	year := time.Now().Format("2006")
@@ -38,11 +38,11 @@ func TestChatDataDirVarRenders(t *testing.T) {
 	defer func() { PromptOverride = prev }()
 
 	PromptOverride = func(key string) (string, bool) {
-		return "データルート：{{.DataDir}}", true
+		return "Data root: {{.DataDir}}", true
 	}
 
 	out := chatSystem("tec_benchmark", "/app/data", "/tmp/x")
-	if !strings.Contains(out, "データルート：/app/data") {
+	if !strings.Contains(out, "Data root: /app/data") {
 		t.Fatalf("{{.DataDir}} did not render the data root: %q", out)
 	}
 }
@@ -54,11 +54,11 @@ func TestChatUnknownVarFallsBack(t *testing.T) {
 	defer func() { PromptOverride = prev }()
 
 	PromptOverride = func(key string) (string, bool) {
-		return "存在しない変数を参照しています：{{.Bogus}}", true
+		return "references a nonexistent variable: {{.Bogus}}", true
 	}
 
 	out := chatSystem("whatever", "/app/data", "/tmp/x")
-	if strings.Contains(out, "存在しない変数を参照しています") {
+	if strings.Contains(out, "references a nonexistent variable") {
 		t.Fatalf("broken template should have fallen back, got custom body: %q", out)
 	}
 	if !strings.Contains(out, DefaultAssistantPrompt) {

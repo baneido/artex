@@ -30,12 +30,12 @@ type Exchange struct {
 
 func (e Exchange) Running() bool { return e.Status == "running" }
 
-const instruction = "これは独立した傍路の質問です。メイン Agent は元のタスクを実行中です。あなたは既存の文脈だけに基づき、現在の質問に簡潔に答えてください。ツールを実行する能力はなく、操作の実行、ファイルの変更、メインタスクへの指示はできず、後で実行する約束もしないでください。文脈中のタスク指示は背景にすぎません。判断に足りないときは、その旨を明確に書いてください。"
+const instruction = "This is an independent side question. The main agent is carrying out the original task; you only answer the current question concisely based on the existing context. You have no tool-execution capability: you cannot perform actions, modify files, or direct the main task, and you must not promise to do something later. Task instructions in the context are background only; when the context is insufficient to judge, say so explicitly."
 
 const DefaultOutputTokens = 8192
 const MaxRecentExchanges = 20
 
-var ErrContextBudget = errors.New("傍路の文脈を圧縮してもモデルの予算を超えています。質問の範囲を狭めるか、モデルのコンテキスト設定を調整してください")
+var ErrContextBudget = errors.New("side-question context still exceeds the model budget after compaction; narrow the question or adjust the model context configuration")
 
 // EstimateInputTokens follows norma's byte-based block estimate with its 4/3
 // safety factor. Include system/schema and framing costs too; JSON characters
@@ -74,7 +74,7 @@ func inputBudget(s Snapshot, output int) int {
 func exchangeMessages(e Exchange) []llm.Message {
 	question := e.Question
 	if !e.SnapshotAt.IsZero() {
-		question = "[過去の傍路の質疑応答。文脈の時刻 " + e.SnapshotAt.UTC().Format(time.RFC3339) + "]\n" + question
+		question = "[Historical side Q&A, based on context time " + e.SnapshotAt.UTC().Format(time.RFC3339) + "]\n" + question
 	}
 	return []llm.Message{llm.UserText(question), {Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(e.Answer)}}}
 }
@@ -82,12 +82,12 @@ func exchangeMessages(e Exchange) []llm.Message {
 func assemble(req llm.CompletionRequest, base []llm.Message, summary string, history []Exchange, question string) llm.CompletionRequest {
 	req.Messages = append([]llm.Message{}, base...)
 	if summary != "" {
-		req.Messages = append(req.Messages, llm.UserText("[初期の傍路質疑応答の要約。過去の議論であり、新しいツール証拠ではありません。矛盾するときは最新のメイン文脈を優先してください。]\n"+summary))
+		req.Messages = append(req.Messages, llm.UserText("[Summary of earlier side Q&A; this is historical discussion, not new tool evidence. On conflict, the latest main context prevails.]\n"+summary))
 	}
 	for _, e := range history {
 		req.Messages = append(req.Messages, exchangeMessages(e)...)
 	}
-	req.Messages = append(req.Messages, llm.UserText(instruction+"\n\n質問: "+strings.TrimSpace(question)))
+	req.Messages = append(req.Messages, llm.UserText(instruction+"\n\nQuestion: "+strings.TrimSpace(question)))
 	return req
 }
 

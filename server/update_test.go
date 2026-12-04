@@ -10,9 +10,9 @@ import (
 	"github.com/Autumn-27/artex/selfupdate"
 )
 
-// releaseCache は GitHub の枠を守る層である。未認証の API は 60 回/時/IP だけで、
-// 上部の「新しいバージョンがある」表示はページを読み込むたびに 1 回調べる。キャッシュが効かないと、タブをいくつか開くだけで
-// 枠を使い切り、そのあと本当にアップデートしたくても調べられなくなる。
+// releaseCache is the layer that protects the GitHub quota: the unauthenticated API allows only 60 requests/hour/IP,
+// while the "new version available" hint in the top bar queries once on every full page load. Once the cache stops working, a user opening
+// a few extra tabs uses up the quota, and then the query fails just when they actually want to update.
 
 func newTestCache(fetch func(context.Context, *http.Client) (*selfupdate.Release, error)) *releaseCache {
 	return &releaseCache{fetch: fetch}
@@ -26,7 +26,7 @@ func TestReleaseCacheServesFromCache(t *testing.T) {
 	})
 
 	for range 5 {
-		rel, err := c.get(t.Context(), nil, false)
+		rel, err := c.get(t.Context(), nil, false, "")
 		if err != nil {
 			t.Fatalf("get: %v", err)
 		}
@@ -35,7 +35,7 @@ func TestReleaseCacheServesFromCache(t *testing.T) {
 		}
 	}
 	if calls != 1 {
-		t.Errorf("5 回の問い合わせで取得は 1 回であるべきです。実際は %d 回", calls)
+		t.Errorf("5 queries should hit the origin only once, got %d", calls)
 	}
 }
 
@@ -46,15 +46,15 @@ func TestReleaseCacheForceBypasses(t *testing.T) {
 		return &selfupdate.Release{TagName: "v0.3.8"}, nil
 	})
 
-	if _, err := c.get(t.Context(), nil, false); err != nil {
+	if _, err := c.get(t.Context(), nil, false, ""); err != nil {
 		t.Fatal(err)
 	}
-	// ユーザーが「アップデートを確認」を押したときは、その時点の結果が要る。そうでないと、公開直後のバージョンはキャッシュが切れるまで見えない。
-	if _, err := c.get(t.Context(), nil, true); err != nil {
+	// A user clicking "Check for updates" must get a live result, otherwise a freshly published version only shows up after the cache expires.
+	if _, err := c.get(t.Context(), nil, true, ""); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 2 {
-		t.Errorf("force はキャッシュを避け、取得は 2 回であるべきです。実際は %d 回", calls)
+		t.Errorf("force should bypass the cache; expected 2 origin fetches, got %d", calls)
 	}
 }
 
@@ -65,16 +65,16 @@ func TestReleaseCacheExpiresAfterTTL(t *testing.T) {
 		return &selfupdate.Release{TagName: "v0.3.8"}, nil
 	})
 
-	if _, err := c.get(t.Context(), nil, false); err != nil {
+	if _, err := c.get(t.Context(), nil, false, ""); err != nil {
 		t.Fatal(err)
 	}
-	// 保存時刻を、切れた直後まで戻し、TTL が来た状態を作る。
+	// Move the stored timestamp back to just past expiry, simulating the TTL running out.
 	c.at = time.Now().Add(-releaseTTL - time.Second)
-	if _, err := c.get(t.Context(), nil, false); err != nil {
+	if _, err := c.get(t.Context(), nil, false, ""); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 2 {
-		t.Errorf("TTL 切れのあとは取り直すので 2 回であるべきです。実際は %d 回", calls)
+		t.Errorf("should refetch after the TTL expires; expected 2 fetches, got %d", calls)
 	}
 }
 
@@ -82,30 +82,30 @@ func TestReleaseCacheUsesShorterTTLForErrors(t *testing.T) {
 	calls := 0
 	c := newTestCache(func(context.Context, *http.Client) (*selfupdate.Release, error) {
 		calls++
-		return nil, errors.New("github に到達できません")
+		return nil, errors.New("github unreachable")
 	})
 
-	if _, err := c.get(t.Context(), nil, false); err == nil {
-		t.Fatal("エラーが返るべきです")
+	if _, err := c.get(t.Context(), nil, false, ""); err == nil {
+		t.Fatal("expected an error")
 	}
-	// 失敗の結果も少しの間キャッシュする。そうでないと、GitHub に届かないとき、ページを開くたびにタイムアウトを待つ。
-	if _, err := c.get(t.Context(), nil, false); err == nil {
-		t.Fatal("エラーが返るべきです")
+	// Failed results must be cached for a while too, otherwise every page load waits out a timeout for nothing while GitHub is unreachable.
+	if _, err := c.get(t.Context(), nil, false, ""); err == nil {
+		t.Fatal("expected an error")
 	}
 	if calls != 1 {
-		t.Errorf("エラーは短時間キャッシュするので、取得は 1 回であるべきです。実際は %d 回", calls)
+		t.Errorf("errors should be cached briefly; expected 1 origin fetch, got %d", calls)
 	}
 
-	// ただしエラーの TTL は成功時より明らかに短くする。ネットワークが戻ったら、すぐ自分で直る。
+	// But the error TTL must be clearly shorter than the success TTL, so recovery is quick once the network is back.
 	if releaseErrTTL >= releaseTTL {
-		t.Fatalf("エラーの TTL(%v) は成功時の TTL(%v) より短くなければなりません", releaseErrTTL, releaseTTL)
+		t.Fatalf("error TTL (%v) must be shorter than success TTL (%v)", releaseErrTTL, releaseTTL)
 	}
 	c.at = time.Now().Add(-releaseErrTTL - time.Second)
-	if _, err := c.get(t.Context(), nil, false); err == nil {
-		t.Fatal("エラーが返るべきです")
+	if _, err := c.get(t.Context(), nil, false, ""); err == nil {
+		t.Fatal("expected an error")
 	}
 	if calls != 2 {
-		t.Errorf("エラー TTL のあと再試行するので 2 回であるべきです。実際は %d 回", calls)
+		t.Errorf("should retry after the error TTL expires; expected 2 fetches, got %d", calls)
 	}
 }
 
@@ -114,42 +114,85 @@ func TestReleaseCacheDoesNotPoisonOnCallerCancel(t *testing.T) {
 	c := newTestCache(func(ctx context.Context, _ *http.Client) (*selfupdate.Release, error) {
 		return good, nil
 	})
-	if _, err := c.get(t.Context(), nil, false); err != nil {
+	if _, err := c.get(t.Context(), nil, false, ""); err != nil {
 		t.Fatal(err)
 	}
 
-	// 訪問者がタブを閉じるとリクエストはキャンセルされる。それは GitHub の障害ではない。「キャンセル済み」を
-	// キャッシュへ書いてはいけない。書くと、その後 30 分、どの訪問者も理由の分からないエラーを受け取る。
+	// A visitor closing the tab cancels the request. That does not mean GitHub has a problem, and "cancelled" must never be
+	// written to the cache - otherwise every visitor in the next 30 minutes gets a baffling error.
 	c.fetch = func(ctx context.Context, _ *http.Client) (*selfupdate.Release, error) {
 		return nil, ctx.Err()
 	}
-	c.at = time.Now().Add(-releaseTTL - time.Second) // キャッシュを期限切れにし、取得し直させる
+	c.at = time.Now().Add(-releaseTTL - time.Second) // expire the cache to force a refetch
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := c.get(ctx, nil, false); err == nil {
-		t.Fatal("呼び出し元がキャンセルしたときは、そのエラーをそのまま返すべきです")
+	if _, err := c.get(ctx, nil, false, ""); err == nil {
+		t.Fatal("the error should be passed through to a caller that has cancelled")
 	}
 
-	// 守る不変条件。キャンセルされた 1 回は痕跡を残さない。キャッシュに「キャンセル済み」のエラーは無く、
-	// 前回の正常な結果も残っている。
+	// Key invariant: the cancelled call leaves no trace - the cache holds no "cancelled" error,
+	// and still keeps the previous good result.
 	if c.err != nil {
-		t.Fatalf("キャンセルのエラーをキャッシュしてはいけません。得た値 %v", c.err)
+		t.Fatalf("a cancellation error must not be written to the cache, got %v", c.err)
 	}
 	if c.rel == nil || c.rel.TagName != "v0.3.8" {
-		t.Fatalf("キャッシュは前回の正常な結果を残すべきです。得た値 %+v", c.rel)
+		t.Fatalf("the cache should keep the previous good result, got %+v", c.rel)
 	}
 
-	// そのキャンセルは新しいデータを持ってこない。次の訪問者は取り直す。結果は正常に取れ、
-	// 前回のキャンセルの影響は受けない。
+	// The cancellation produced no new data, so the next visitor should refetch - and get a normal result,
+	// unaffected by the previous cancellation.
 	c.fetch = func(context.Context, *http.Client) (*selfupdate.Release, error) {
 		return good, nil
 	}
-	rel, err := c.get(t.Context(), nil, false)
+	rel, err := c.get(t.Context(), nil, false, "")
 	if err != nil {
-		t.Fatalf("キャンセルのあとの通常リクエストがエラーになりました: %v", err)
+		t.Fatalf("a normal request after the cancellation should not fail: %v", err)
 	}
 	if rel == nil || rel.TagName != "v0.3.8" {
-		t.Fatalf("正常な結果が返るべきです。得た値 %+v", rel)
+		t.Fatalf("expected a normal result, got %+v", rel)
+	}
+}
+
+func TestReleaseCacheChangesWithNetwork(t *testing.T) {
+	calls := 0
+	c := newTestCache(func(context.Context, *http.Client) (*selfupdate.Release, error) {
+		calls++
+		if calls == 1 {
+			return nil, errors.New("direct unavailable")
+		}
+		return &selfupdate.Release{TagName: "v0.3.21"}, nil
+	})
+	if _, err := c.get(t.Context(), nil, false, ""); err == nil {
+		t.Fatal("expected direct error")
+	}
+	if _, err := c.get(t.Context(), nil, false, "http://localhost:7897"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.get(t.Context(), nil, false, "http://localhost:7897"); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("same proxy should reuse cache; calls=%d", calls)
+	}
+	if _, err := c.get(t.Context(), nil, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 3 {
+		t.Fatalf("switching back to direct must refetch; calls=%d", calls)
+	}
+}
+
+func TestUpdateSettingsValidation(t *testing.T) {
+	for _, tc := range []struct {
+		proxy string
+		valid bool
+	}{
+		{"", true}, {" http://127.0.0.1:7897 ", true}, {"localhost:7897", false},
+	} {
+		cfg := updateSettings{Proxy: tc.proxy}
+		if err := cfg.validate(); (err == nil) != tc.valid {
+			t.Errorf("validation: %v", err)
+		}
 	}
 }

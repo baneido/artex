@@ -1,10 +1,10 @@
 // Package agent wires real LLM-driven planner and work agents (on top of the
-// agent-core SDK) to the dual SQLite graph. See docs/ARTEX-架构设计.md
+// agent-core SDK) to the dual SQLite graph. See the ARTEX architecture design doc
 // §4.3 (planner) and §4.4 (work agent).
 //
 // Provider configuration is read from the environment so the system runs with
-// any Anthropic- or OpenAI-format endpoint. If no key is configured, FromEnv
-// returns ok=false and the exploration engine stays idle (an LLM is required).
+// any Anthropic-, OpenAI-, or Gemini-format endpoint. If no key is configured,
+// FromEnv returns ok=false and the exploration engine stays idle (an LLM is required).
 package agent
 
 import (
@@ -14,23 +14,27 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"regexp"
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/llmhttp"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
 	acperm "github.com/Autumn-27/norma/permission"
+	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
 )
 
 // Config describes the LLM backend resolved from the environment.
 type Config struct {
-	Format  llm.Format
+	Format llm.Format
+	// Jev marks the TypeSafe System One judge protocol. It must never be sent
+	// through the chat/completions provider path.
+	Jev     bool
 	BaseURL string
 	APIKey  string
 	Model   string
@@ -45,56 +49,68 @@ type Config struct {
 	// ContextWindowK is the model's context window in K tokens (user-configured),
 	// used to size compaction thresholds. 0 = default; see CompactionWindow.
 	ContextWindowK int
-	// ThinkingType は思考の「スイッチ」フィールド (thinking.type) を独立に制御する。
-	//   "" = 送らない（既定。このフィールドをサポートしないモデルと互換）; "disabled" = 明示的にオフ;
-	//   "enabled" = オン。ReasoningEffort とは切り離す。thinking フィールドがなく、
-	//   強度パラメータだけで思考を有効にできるインタフェースがあるので、両者は別々に設定できる。
+	// ThinkingType independently controls the thinking "on/off" field (thinking.type):
+	//   "" = not sent (default; compatible with models that do not support the field);
+	//   "disabled" = explicitly off; "enabled" = on. Fully decoupled from ReasoningEffort -
+	//   some APIs have no thinking field and activate thinking through the effort
+	//   parameter alone, so the two can each be set on their own.
 	ThinkingType string
-	// ReasoningEffort は思考の「強度」フィールドを独立に制御する。
-	//   "" = 送らない（既定）; "low"/"medium"/"high"/"xhigh"/"max" = 対応する強度。
-	//   OpenAI ではトップレベルの reasoning_effort に、Anthropic では output_config.effort に対応付ける。
+	// ReasoningEffort independently controls the thinking "effort" field:
+	//   "" = not sent (default); "low"/"medium"/"high"/"xhigh"/"max" = that effort level.
+	//   OpenAI maps it to the top-level reasoning_effort; Anthropic maps it to output_config.effort.
 	ReasoningEffort string
-	// Stream は、この profile がストリーミング (SSE) インタフェースを使うかを制御する。true（既定）= ストリーミング。false = 本物の
-	// 非ストリーミング（stream:false を送り、完全な JSON を一度に受け取り、Provider.Complete を使う）。非ストリーミングは、
-	// 一部のゲートウェイの不十分な SSE 実装（空フレーム、思考フィールドの欠落）を避けられる。代償は、実行中のリアルタイムな進捗と
-	// token カウントを失うこと。agentcore.Options.NonStreaming = !Stream に対応付ける。
+	// Stream controls whether this profile uses the streaming (SSE) API. true (default) =
+	// streaming; false = truly non-streaming (sends stream:false, receives the complete JSON
+	// in one go, via Provider.Complete). Non-streaming sidesteps the poor SSE implementations
+	// of some gateways (empty frames, dropped thinking-field frames) at the cost of losing
+	// live progress / live token counts during a run. Maps to agentcore.Options.NonStreaming = !Stream.
 	Stream bool
-	// MaxTokens は 1 回の応答の出力上限（token）。0 = このフィールドを送らず、サーバーの既定値に任せる
-	// （これまでの挙動）。ContextWindowK とは違う。後者はモデルの総容量で、圧縮の閾値をローカルで計算するためだけに使い、
-	// リクエストには出ない。この値はリクエストのたびに送る。agentcore.Options.MaxTokens に対応付ける。
+	// MaxTokens is the output cap (in tokens) for a single reply. 0 = the field is not sent
+	// and the server-side default decides (historical behaviour). Unlike ContextWindowK: that
+	// is the model's total capacity, used only locally to compute compaction thresholds and
+	// never present in the request; this value is sent with every request. Maps to
+	// agentcore.Options.MaxTokens.
 	MaxTokens int
-	// MaxTokensField は、MaxTokens をどのリクエストフィールド名で送るかを選ぶ。format=openai のときだけ有効。
-	//   "" = max_tokens（既定）; "max_completion_tokens" = 新しいフィールド。
-	// OpenAI の推論モデル（o 系列、GPT-5）は後者だけを認識し、max_tokens を受けると直接
-	// unsupported_parameter を返す。互換ゲートウェイの多くは前者だけを認識する。自動推定はせず、エンドポイントに応じてユーザーが選ぶ。
+	// MaxTokensField selects which request field name carries MaxTokens; only effective for
+	// format=openai:
+	//   "" = max_tokens (default); "max_completion_tokens" = the new field.
+	// OpenAI reasoning models (o-series/GPT-5) only accept the latter and reject max_tokens
+	// outright with unsupported_parameter, while most compatible gateways only accept the
+	// former, so nothing is inferred automatically; the user picks per endpoint.
 	MaxTokensField string
-	// SessionHeaderKey が空でないとき、毎回の LLM リクエストにカスタム HTTP ヘッダを付ける。ヘッダ名はこの値、
-	// ヘッダ値は【現在のセッションの session id】（chat セッションは conv-<id>、worker は exp<x>-worker-i<intent>
-	// など。WorkerSessionID を参照）。session-id ヘッダでプロンプトキャッシュやスティッキーなルーティングをするゲートウェイ向け。
-	// 空 = 送らない。値は transcript.WithSessionID がリクエストの context に掛け、RoundTripper が
-	// 読んで埋める。だから共有の provider 1 つでも、セッションごとに違うヘッダ値を出せる。
+	// SessionHeaderKey, when non-empty, makes every LLM request carry a custom HTTP header
+	// whose name is this value and whose value is the CURRENT session's session id (chat
+	// conversation = conv-<id>, worker = exp<x>-worker-i<intent>, etc.; see WorkerSessionID).
+	// Used for gateways that do prompt caching / sticky routing keyed on a session-id header.
+	// Empty = not sent. The value is attached to the request context by
+	// transcript.WithSessionID and read and filled in by the RoundTripper, so one shared
+	// provider can still send a different header value per session.
 	SessionHeaderKey string
-	// Retry は、この設定を解釈したあとの再試行パラメータ（profile の上書き → 全体の方針 → 組み込み既定。
-	// server 側が解釈する）。3 層の意味は RetryConfig を参照。ゼロ値 = 組み込み既定をそのまま使う。
+	// Retry holds the resolved retry parameters for this config (profile override → global
+	// policy → built-in default, resolved on the server side). See RetryConfig for what the
+	// three layers mean; the zero value = use the built-in defaults throughout.
 	Retry RetryConfig
 }
 
-// RetryConfig は、1 つの LLM 設定に付く再試行パラメータ。各層の「回数」の意味は共通。
-// 0 = 組み込みの既定回数を使う。負数 = その層の再試行をオフにする。>0 = その値を使う。各層の「間隔」:
-// 0 = その層のもとの指数バックオフを使う。>0 = この固定間隔に変える。
+// RetryConfig holds the retry parameters that travel with one LLM config. The "attempts" of
+// every layer share one semantic: 0 = use the built-in default count; negative = disable that
+// layer's retries; >0 = use that value. The "interval" of every layer:
+// 0 = use that layer's original exponential backoff; >0 = use this fixed interval instead.
 type RetryConfig struct {
-	// ConnectAttempts/ConnectInterval: SDK の接続確立の再試行（接続リセット、タイムアウト、429、5xx。ストリーム開始前）。
-	// llm.Config.MaxRetries / RetryInterval に直接対応付ける。既定は 3 回、0.5s から指数（上限 8s）。
+	// ConnectAttempts/ConnectInterval: SDK connection retries (connection reset/timeout/429/
+	// 5xx, before the stream starts), mapped directly to llm.Config.MaxRetries /
+	// RetryInterval. Default: 3 attempts, exponential from 0.5s (capped at 8s).
 	ConnectAttempts int
 	ConnectInterval time.Duration
-	// EmptyAttempts/EmptyInterval: SDK の空応答の再試行（完了したが content block がない。openai
-	// 形式だけ）。llm.Config.EmptyResponseRetries / EmptyResponseInterval に対応付ける。
-	// 既定は 2 回、同じ指数の勾配。
+	// EmptyAttempts/EmptyInterval: SDK empty-response retries (completed but with no content
+	// block; openai format only), mapped to llm.Config.EmptyResponseRetries /
+	// EmptyResponseInterval. Default: 2 attempts, the same exponential ladder.
 	EmptyAttempts int
 	EmptyInterval time.Duration
-	// StreamAttempts/StreamInterval: 同一 provider の安全窓での再試行。このプロジェクトが SDK の上に足した
-	// 層で、「呼び出し側へまだ何も出力を渡していない」ときだけ、切断、過負荷、ストリーム内の 429 を再送する。SDK はこれを見ない。
-	// server/task_llm.go が消費する。既定は 2 回、0.5s から指数（上限 4s）。
+	// StreamAttempts/StreamInterval: same-provider safe-window retries - a layer this project
+	// adds on top of the SDK, which replays a broken stream / overload / in-stream 429 only
+	// while "no output has been delivered to the caller yet". The SDK cannot see it; it is
+	// consumed by server/task_llm.go. Default: 2 attempts, exponential from 0.5s (capped at 4s).
 	StreamAttempts int
 	StreamInterval time.Duration
 }
@@ -137,15 +153,19 @@ func compactionConfig(windowTokens int) *compaction.Config {
 
 // FromEnv resolves the LLM provider config:
 //
-//	ARTEX_LLM_PROVIDER = anthropic|openai (default: inferred from keys)
+//	ARTEX_LLM_PROVIDER = anthropic|openai|openai-responses|gemini (default: inferred from keys)
 //	ARTEX_LLM_MODEL    = model id        (default: per provider)
 //	ARTEX_LLM_BASE_URL = endpoint        (optional)
 //	ARTEX_LLM_PROXY    = proxy URL        (optional; http/https/socks5)
-//	ANTHROPIC_API_KEY / OPENAI_API_KEY         = credentials
+//	ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY = credentials
 func FromEnv() (Config, bool) {
 	prov := os.Getenv("ARTEX_LLM_PROVIDER")
 	anthKey := os.Getenv("ANTHROPIC_API_KEY")
 	oaiKey := os.Getenv("OPENAI_API_KEY")
+	geminiKey := os.Getenv("GEMINI_API_KEY")
+	if geminiKey == "" {
+		geminiKey = os.Getenv("GOOGLE_API_KEY")
+	}
 
 	if prov == "" {
 		switch {
@@ -153,6 +173,8 @@ func FromEnv() (Config, bool) {
 			prov = "anthropic"
 		case oaiKey != "":
 			prov = "openai"
+		case geminiKey != "":
+			prov = "gemini"
 		default:
 			return Config{}, false
 		}
@@ -162,7 +184,7 @@ func FromEnv() (Config, bool) {
 		BaseURL: os.Getenv("ARTEX_LLM_BASE_URL"),
 		Model:   os.Getenv("ARTEX_LLM_MODEL"),
 		Proxy:   strings.TrimSpace(os.Getenv("ARTEX_LLM_PROXY")),
-		// 既定はストリーミング。ARTEX_LLM_STREAM=false/0/off で明示的にオフにし、非ストリーミングにする。
+		// Streaming by default; ARTEX_LLM_STREAM=false/0/off explicitly turns it off and uses non-streaming.
 		Stream: !isFalsy(os.Getenv("ARTEX_LLM_STREAM")),
 	}
 	switch prov {
@@ -177,6 +199,13 @@ func FromEnv() (Config, bool) {
 		c.APIKey = oaiKey
 		if c.Model == "" {
 			c.Model = "gpt-5"
+		}
+	case "gemini":
+		c.Format = FormatGemini
+		c.BaseURL = NormalizeGeminiBaseURL(c.BaseURL)
+		c.APIKey = geminiKey
+		if c.Model == "" {
+			c.Model = defaultGeminiModel
 		}
 	default:
 		c.Format = llm.FormatAnthropic
@@ -201,9 +230,14 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		BaseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		APIKey:  strings.TrimSpace(apiKey),
 		Proxy:   strings.TrimSpace(proxy),
-		Stream:  true, // 既定はストリーミング。呼び出し側が profile で上書きする
+		Stream:  true, // streaming by default; the caller overrides it per profile
 	}
 	switch strings.TrimSpace(provider) {
+	case "jev":
+		c.Jev = true
+		if c.Model == "" {
+			c.Model = "jev-latest"
+		}
 	case "openai":
 		c.Format = llm.FormatOpenAI
 		// provider appends "/chat/completions"; tolerate a full endpoint URL.
@@ -217,6 +251,12 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/responses"), "/")
 		if c.Model == "" {
 			c.Model = "gpt-5"
+		}
+	case "gemini":
+		c.Format = FormatGemini
+		c.BaseURL = NormalizeGeminiBaseURL(c.BaseURL)
+		if c.Model == "" {
+			c.Model = defaultGeminiModel
 		}
 	default:
 		c.Format = llm.FormatAnthropic
@@ -239,24 +279,51 @@ func isFalsy(s string) bool {
 	return false
 }
 
-// Provider returns the short provider name ("anthropic"/"openai").
+// Provider returns the short provider name ("anthropic"/"openai"/"openai-responses"/"gemini"/"jev").
 func (c Config) Provider() string {
+	if c.Jev {
+		return "jev"
+	}
 	switch c.Format {
 	case llm.FormatOpenAI:
 		return "openai"
 	case llm.FormatOpenAIResponses:
 		return "openai-responses"
+	case FormatGemini:
+		return "gemini"
 	}
 	return "anthropic"
 }
 
-// NewProvider builds an llm.Provider from the config. When a rate is set, the
-// limiter lives on the single provider instance — so planner + all workers +
-// main agent (which share this provider) are bounded by one shared rate limit.
+// NewProvider builds a provider with its own HTTP request limiter. Every HTTP
+// attempt, including SDK retries, counts toward both rolling rate windows.
 func (c Config) NewProvider() (llm.Provider, error) {
+	return c.NewProviderWithLimiter(&RequestLimiter{})
+}
+
+// NewProviderWithLimiter reuses quota history across provider rebuilds. Callers
+// sharing a profile must retain the same limiter outside their provider cache.
+func (c Config) NewProviderWithLimiter(limiter *RequestLimiter) (llm.Provider, error) {
+	if c.Jev {
+		return nil, fmt.Errorf("Jev System One can only be used as the intercept verdict model, not as a chat provider")
+	}
 	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey)
 	if err != nil {
 		return nil, err
+	}
+	return c.newProvider(client, limiter)
+}
+
+func (c Config) newProvider(client *http.Client, limiter *RequestLimiter) (llm.Provider, error) {
+	if limiter == nil {
+		limiter = &RequestLimiter{}
+	}
+	if err := limiter.configure(c.RatePerSecond, c.RatePerMinute); err != nil {
+		return nil, err
+	}
+	client.Transport = rateLimitedTransport{base: client.Transport, limiter: limiter}
+	if c.Format == FormatGemini {
+		return newGeminiProvider(c, client)
 	}
 	lc := llm.Config{
 		Format:     c.Format,
@@ -265,27 +332,27 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		Model:      c.Model,
 		HTTPClient: client,
 	}
-	// 思考のスイッチと強度の 2 フィールドは、それぞれそのまま渡す（空 = そのフィールドは送らない）。両者は切り離す。
-	// thinking.type だけ、effort だけ、両方、またはどちらも送らない、のいずれもできる。
+	// The thinking on/off and effort fields are each passed through as-is (empty = that field is not sent). They are decoupled:
+	// send only thinking.type, only effort, both, or neither.
 	lc.ThinkingType = c.ThinkingType
 	lc.ReasoningEffort = c.ReasoningEffort
-	// 出力上限のフィールド名の選択（空 = max_tokens を使う）。上限の「値」はここにはない。ラウンドごとに
-	// agentcore.Options.MaxTokens で渡り、provider はそれをどのキーに入れるかだけを決める。
+	// Field-name choice for the output cap (empty = use max_tokens). The cap's "value" is not set here: each turn it travels with
+	// agentcore.Options.MaxTokens; the provider only decides which key it goes into.
 	lc.MaxTokensField = c.MaxTokensField
-	// 再試行パラメータは SDK と同じ意味（回数 0=既定、負=オフ。間隔 0=指数バックオフ、>0=固定）。そのまま渡す。
+	// Retry parameters share the SDK's semantics (attempts 0=default/negative=off, interval 0=exponential backoff/>0=fixed) and are passed through as-is.
 	lc.MaxRetries = c.Retry.ConnectAttempts
 	lc.RetryInterval = c.Retry.ConnectInterval
 	lc.EmptyResponseRetries = c.Retry.EmptyAttempts
 	lc.EmptyResponseInterval = c.Retry.EmptyInterval
-	if c.RatePerSecond > 0 || c.RatePerMinute > 0 {
-		lc.RateLimit = &llm.RateLimit{PerSecond: c.RatePerSecond, PerMinute: c.RatePerMinute}
-	}
+	// Norma's limiter allows a full-window burst and excludes establishment
+	// retries. Enforce limits on HTTP attempts instead; do not also enable it.
 	return llm.NewProvider(lc)
 }
 
 // IsQuotaExhaustedMessage deliberately recognizes only explicit balance,
-// billing, credit, or quota-exhaustion signals. Generic 429/rate-limit text,
-// authentication failures, network errors, and server failures are excluded.
+// billing, credit, quota, or account/plan usage-limit exhaustion signals.
+// Generic 429/rate-limit text, authentication failures, network errors, and
+// server failures are excluded.
 var nonFailoverHTTPStatus = regexp.MustCompile(`(?:status(?:\s+code)?|http(?:\s+status)?)\s*[=:]?\s*(?:401|403|5\d\d)\b`)
 var transientQuotaLimit = regexp.MustCompile(`(?i)(?:\b(?:rpm|tpm|rpd|qps)\b|quota[_\s-]*metric|rate[_\s-]*limit|too many requests|(?:requests?|tokens?)\s+(?:per|/)\s*(?:second|minute)|(?:per|/)\s*(?:second|minute)\s+(?:requests?|tokens?)|generate[_\s-]*requests[_\s-]*per[_\s-]*(?:minute|second)|tokens?[_\s-]*per[_\s-]*(?:minute|second))`)
 
@@ -307,6 +374,8 @@ func IsQuotaExhaustedMessage(message string) bool {
 		"exceeded your current quota", "billing_hard_limit_reached",
 		"billing hard limit", "billing_not_active", "credit balance", "insufficient credit",
 		"insufficient balance", "balance is too low", "payment required", "status 402",
+		"gousagelimiterror", "usage limit reached", "usage_limit_reached",
+		"usage limit exceeded", "exceeded your usage limit", "reached your usage limit",
 		"余额不足", "额度不足", "额度已用尽", "欠费",
 	}
 	for _, marker := range markers {
@@ -350,7 +419,9 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// them: norma builds the request body internally and decodes the SSE response
 	// before either reaches the recorder.
 	capt := llmrec.CaptureFrom(req.Context())
-	capt.SetRequest(requestBodySnapshot(req))
+	if capt != nil {
+		capt.SetRequest(requestBodySnapshot(req))
+	}
 
 	resp, err := t.base.RoundTrip(req)
 	if err != nil || resp == nil {
@@ -359,7 +430,9 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// Tee rather than read: a 200 is an SSE stream that must keep streaming. The
 	// 429 branch below reads through this wrapper, so its body lands in the
 	// capture before being replaced.
-	resp.Body = capt.TeeResponse(resp.StatusCode, resp.Body)
+	if capt != nil {
+		resp.Body = capt.TeeResponse(resp.StatusCode, resp.Body)
+	}
 
 	if resp.StatusCode != http.StatusTooManyRequests {
 		return resp, nil
@@ -398,41 +471,28 @@ func requestBodySnapshot(req *http.Request) string {
 }
 
 func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	proxy = strings.TrimSpace(proxy)
-	if proxy == "" {
-		transport.Proxy = nil // 空なら直結。HTTP_PROXY/HTTPS_PROXY 環境変数へは戻さない
-	} else {
-		proxyURL, err := url.Parse(proxy)
-		if err != nil {
-			return nil, fmt.Errorf("llm: invalid proxy %q: %w", proxy, err)
-		}
-		switch proxyURL.Scheme {
-		case "http", "https", "socks5":
-		case "":
-			return nil, fmt.Errorf("llm: proxy %q missing scheme (use http://, https:// or socks5://)", proxy)
-		default:
-			return nil, fmt.Errorf("llm: unsupported proxy scheme %q (use http, https or socks5)", proxyURL.Scheme)
-		}
-		transport.Proxy = http.ProxyURL(proxyURL)
+	client, err := llmhttp.NewClient(proxy)
+	if err != nil {
+		return nil, err
 	}
-	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey)}}, nil
+	client.Transport = quotaAwareTransport{base: client.Transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey)}
+	return client, nil
 }
 
 // logTestConnection prints the raw HTTP status code(s) and response body of a
-// connection test to the server log, so "接続テスト" leaves a diagnosable trail of
+// connection test to the server log, so clicking "Test" leaves a diagnosable trail of
 // exactly what the gateway returned — 401 bodies, quota text, empty frames — not
 // just the collapsed ok/err the UI shows. Bodies are clipped to keep a chatty
 // SSE stream from flooding the log.
 func logTestConnection(c Config, capt *llmrec.Capture) {
 	attempts := capt.Attempts()
 	if len(attempts) == 0 {
-		log.Printf("[llm-test] %s / %s @ %s — HTTP リクエストは出ていません（設定の解釈か、接続の時点で失敗しました）",
+		log.Printf("[llm-test] %s / %s @ %s — no HTTP request was sent (failed at config resolution or while connecting)",
 			c.Provider(), c.Model, c.BaseURL)
 		return
 	}
 	for i, a := range attempts {
-		log.Printf("[llm-test] %s / %s @ %s — 試行 %d/%d HTTP %d\nレスポンス本文: %s",
+		log.Printf("[llm-test] %s / %s @ %s — attempt %d/%d HTTP %d\nResponse body: %s",
 			c.Provider(), c.Model, c.BaseURL, i+1, len(attempts), a.Status, clipBody(a.Body))
 	}
 }
@@ -442,11 +502,11 @@ func logTestConnection(c Config, capt *llmrec.Capture) {
 func clipBody(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return "(なし)"
+		return "(empty)"
 	}
 	const max = 4096
 	if len(s) > max {
-		return s[:max] + fmt.Sprintf("…(切り詰め、合計 %d バイト)", len(s))
+		return s[:max] + fmt.Sprintf("…(truncated, %d bytes total)", len(s))
 	}
 	return s
 }
@@ -461,41 +521,50 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	// 生の wire 電文を取る。接続テストで最も見たいのは、ゲートウェイが実際に何を返したか（ステータスコードとレスポンス本文）である。
-	// norma が応答を StreamEvent へ復号したあとは、それらは残らない。quotaAwareTransport は
-	// context からこの Capture を見つけ、HTTP 試行ごとのステータスコードと body を入れる。
+	// Capture the raw wire messages: what a connection test most needs to show is what the
+	// gateway actually returned (status code + response body), and that is gone once norma
+	// decodes the response into StreamEvents. quotaAwareTransport finds this Capture on the
+	// context and fills in the status code and body of every HTTP attempt.
 	ctx, capt := llmrec.NewCapture(ctx)
 	defer logTestConnection(c, capt)
-	// 接続テストは単発の経路で、agentcore のセッションループを通らない。だから context に session id を掛ける者がいない。
-	// SessionHeaderKey を設定したエンドポイント（opencode zen は
-	// x-opencode-session ヘッダを必須とし、欠けると直接 400 MissingSessionID）では、「対話は正常なのに
-	// 接続テストだけ 400」という差が出る。ここで使い捨てのランダムな session id を補って掛け、テストと実際の対話が同じ
-	// ヘッダ送信のロジックを通るようにする。SessionHeaderKey を設定していないエンドポイントはこれを読まず、副作用はない。
+	// The connection test is a one-shot path that does not go through agentcore's session
+	// loop, so nobody attaches a session id to the context. For endpoints configured with
+	// SessionHeaderKey (e.g. opencode zen requires the x-opencode-session header and answers
+	// 400 MissingSessionID without it), that causes the gap of "conversations work, but
+	// clicking Test returns 400". Attach a one-off random session id here so the test uses
+	// the same header logic as a real conversation; endpoints without SessionHeaderKey never
+	// read it, so there is no side effect.
 	ctx = transcript.WithSessionID(ctx, "conntest-"+transcript.NewSessionID())
 	start := time.Now()
-	// MaxTokens は十分に取る。推論モデル（deepseek-v4-pro など）は答えの前に長い
-	// 思考を出す（実測では "ping" の 1 文でも約 2900 token を使う）。32 しか渡さないと、モデルは「思考の段階」のまま
-	// 出力上限に当たり（finish=length）、切られる。接続テストは通ったことになり（err=nil）、表示は
-	// "中断済み/length/resume" と乱れる。予算を足して OK をきれいに出し切らせる（finish=stop）。
-	// EscalateMaxTokens は false のまま。切り詰めを理由に上限を上げて再試行せず、resume の空回りを避ける。
+	// MaxTokens must be generous: reasoning models (e.g. deepseek-v4-pro) produce a long
+	// stretch of thinking before answering (measured: even a single "ping" can burn ~2900
+	// tokens). With only 32 the model would hit the output cap (finish=length) while still in
+	// the "thinking phase" and get truncated; the connection test would still count as passing
+	// (err=nil) but show up as an "interrupted/length/resume" mess. Give it enough budget to
+	// emit OK cleanly (finish=stop). EscalateMaxTokens stays false: do not raise the cap and
+	// retry on truncation, to avoid burning tokens in a resume loop.
 	reply, err := agentcore.Run(ctx, agentcore.Options{
-		Provider:       prov,
-		SystemPrompt:   []string{"あなたは接続テストです。2 文字の OK だけをそのまま出力してください。思考、説明、それ以外の文字は出さないでください。"},
-		PermissionMode: acperm.ModeBypass,
-		MaxTurns:       1,
-		MaxTokens:      8192,
-		NonStreaming:   !c.Stream, // この profile の実際の送受信モードで接続テストする
+		Provider:               prov,
+		Tools:                  []actool.CoreTool{},
+		DisableBackgroundTasks: true,
+		SystemPrompt:           []string{"You are a connection test. Just output the two characters OK - no thinking, no explanation, nothing else."},
+		PermissionMode:         acperm.ModeBypass,
+		MaxTurns:               1,
+		MaxTokens:              8192,
+		NonStreaming:           !c.Stream, // run the connection test in this profile's real send/receive mode
 	}, "ping")
 	lat := time.Since(start)
 	if err != nil {
 		return lat, "", err
 	}
-	// err==nil だけでは足りない。リクエストは通ったがモデルが 1 字も出さない場合が実際にある（思考が予算を使い切り、
-	// 本文が安全方針に飲まれ、互換層が content を落とす）。この設定はセッションでは「返事をしない」のに、
-	// テストは成功と出る。消したいのはこの差である。見える本文がなければ、一律に失敗とする。
+	// err==nil is not enough: the request can go through while the model emits nothing at all
+	// (thinking burned the whole budget, the body was swallowed by a safety policy, the
+	// compatibility layer dropped the content). In a conversation such a config simply "never
+	// replies", yet the test would report success - exactly the gap this check removes. No
+	// visible body text always counts as a failure.
 	reply = strings.TrimSpace(reply)
 	if reply == "" {
-		return lat, "", fmt.Errorf("モデルから返信の本文がありません（リクエストは通りましたが、テキストは返っていません）")
+		return lat, "", fmt.Errorf("model returned no reply content (the request went through, but no text came back)")
 	}
 	return lat, reply, nil
 }

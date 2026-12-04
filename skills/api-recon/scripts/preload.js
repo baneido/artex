@@ -1,11 +1,11 @@
 /**
- * api-recon coverage モードのプリロードスクリプト（参考テンプレート）
+ * api-recon coverage-mode preload script — reference template
  *
- * ⚠ 汎用の完成品ではない。注入する前に対象サイトへ合わせる必要がある。
- * よく変える箇所: loginPathRe、stubs、neutralize.fields/success、apiPattern、mockTier、forward
+ * ⚠ Not a universal, ready-made artifact: adjust it for the target site before injecting.
+ * Common changes: loginPathRe, stubs, neutralize.fields/success, apiPattern, mockTier, forward
  *
- * document-start で注入する（CDP の addScriptToEvaluateOnNewDocument、または userscript）
- * CONFIG のフィールドは recon/config.json と揃える
+ * Inject at document-start (CDP addScriptToEvaluateOnNewDocument or a userscript)
+ * CONFIG fields should stay consistent with recon/config.json
  */
 (function () {
   'use strict';
@@ -22,15 +22,15 @@
     stubs: [],
     apiPattern: /\/(api|apis|v\d+|dev|internal|graphql)\//i,
     apiFallbackRe: /^\/(api|apis|v\d+|dev|internal)\//i,
-    // API 発見の強化。fetch/XHR の Hook、リクエストヘッダとレスポンスの記録
-    recordDetail: true,           // method/url/headers/body/レスポンスを詳しく記録する
+    // API discovery enhancements: fetch/XHR hooks plus request-header and response recording
+    recordDetail: true,           // Record method/url/headers/body/response in detail
     respMax: 600,
-    extractUrlsFromResponse: true, // JSON レスポンスから入れ子の URL を取り出す
-    neutralizeVueRouter: true,    // Vue の beforeEach/push によるログイン遷移を無効化する
+    extractUrlsFromResponse: true, // Extract nested URLs from JSON responses
+    neutralizeVueRouter: true,    // Neutralize Vue beforeEach/push login redirects
     observe: {
-      storageReads: false,        // localStorage.getItem を観察する（セッションのキー名確認用）
-      cookieReads: false,         // document.cookie の読み取りを観察する
-      xhrHeaders: true,           // XHR の setRequestHeader を記録する
+      storageReads: false,        // Observe localStorage.getItem (helps confirm session key names)
+      cookieReads: false,         // Observe document.cookie reads
+      xhrHeaders: true,           // Record XHR setRequestHeader
     },
   };
 
@@ -79,7 +79,7 @@
     return url && CONFIG.loginPathRe.test(String(url));
   }
 
-  // --- 遷移の無効化 ---
+  // --- Navigation neutralization ---
   (function neutralizeNativeNavigation() {
     const rawAssign = Location.prototype.assign;
     const rawReplace = Location.prototype.replace;
@@ -119,7 +119,7 @@
     window.close = function () {};
   })();
 
-  // --- Vue Router のログイン遷移を無効化する ---
+  // --- Neutralize Vue Router login redirects ---
   function neutralizeVueRouter() {
     if (!CONFIG.neutralizeVueRouter) return;
     try {
@@ -149,7 +149,7 @@
 
   function runPostLoadHooks() {
     neutralizeVueRouter();
-    // 業務層の遷移関数（goPage / navigateTo など）
+    // Application-level navigation functions (goPage / navigateTo, etc.)
     ['goPage', 'navigateTo', 'jumpTo', 'redirectTo'].forEach(function (name) {
       if (typeof window[name] !== 'function' || window[name].__apiReconWrapped) return;
       const raw = window[name];
@@ -165,7 +165,7 @@
   document.addEventListener('DOMContentLoaded', runPostLoadHooks);
   window.addEventListener('load', runPostLoadHooks);
 
-  // --- 観察 Hook。セッションのキー名とリクエストヘッダの発見を助ける（任意。storage/cookie は既定でオフ）---
+  // --- Observation hooks: help discover session key names and request headers (optional; storage/cookie off by default) ---
   if (CONFIG.observe && CONFIG.observe.storageReads) {
     const rawGet = Storage.prototype.getItem;
     Storage.prototype.getItem = function (key) {
@@ -188,7 +188,7 @@
     }
   }
 
-  // --- Mock の補助 ---
+  // --- Mock helpers ---
   const NEGATIVE_RE = /未登录|未授权|授权|not\s*login|unauthorized|forbidden/i;
   const tier = CONFIG.mockTier || 'L1+L2';
 

@@ -13,18 +13,18 @@ import (
 	"github.com/Autumn-27/artex/mcphttp"
 )
 
-// 資産の同期（ScopeSentry のデータソース）。
+// Asset sync (ScopeSentry data source).
 //
-// ScopeSentry は ASM の資産調査プラットフォームである。MCP から【プロジェクト】と【タスク】の 2 軸で
-// サブドメイン、Web アプリ、サービスなどの資産を取り、ARTEX の企業と資産のモデルへ対応付ける。データソース自体は
-// 名前が "ScopeSentry" の http 転送の MCP 行である（url と X-API-Key ヘッダは mcp_servers に保存する）。
+// ScopeSentry is an ASM asset-mapping platform. Through its MCP interface, assets such as subdomains,
+// web apps and services are pulled along two dimensions, [project] / [task], and mapped onto ARTEX's
+// company + asset model. The data source is an http-transport MCP row named "ScopeSentry" (url + X-API-Key header stored in mcp_servers).
 //
-// agent のツール層とは違い、ここでは mcphttp.Client.Call で MCP ツールを直接呼び、生の JSON を取る。
-// AskUser の権限ダイアログは出さない（バックグラウンドの一括同期）。
+// Unlike the agent tool layer, this calls MCP tools directly with mcphttp.Client.Call and takes the raw JSON,
+// without triggering the AskUser permission prompt (background batch sync).
 
 const (
 	scopeSentryMCPName = "ScopeSentry"
-	syncMaxPerType     = 5000 // 目標 1 件、種別 1 つの保存保護の上限
+	syncMaxPerType     = 5000 // protective ingest cap per target per asset type
 	syncDefaultPage    = 100
 )
 
@@ -50,10 +50,10 @@ func (s *Server) scopeSentryClient(ctx context.Context) (*mcphttp.Client, error)
 		return nil, err
 	}
 	if m == nil {
-		return nil, fmt.Errorf("データソース %s が存在しません。先に作成してください", scopeSentryMCPName)
+		return nil, fmt.Errorf("data source %s not found; create it first", scopeSentryMCPName)
 	}
 	if m.URL == "" {
-		return nil, fmt.Errorf("データソース %s に URL が設定されていません。先に設定してください", scopeSentryMCPName)
+		return nil, fmt.Errorf("data source %s has no URL configured; configure it first", scopeSentryMCPName)
 	}
 	return mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure)
 }
@@ -185,7 +185,7 @@ func (s *Server) syncSSProjects(w http.ResponseWriter, r *http.Request) {
 	}
 	text, err := cl.Call(ctx, "list_projects_data", args)
 	if err != nil {
-		writeErr(w, 502, "list_projects_data に失敗しました: "+err.Error())
+		writeErr(w, 502, "list_projects_data failed: "+err.Error())
 		return
 	}
 	// {result:{All:[{id,name,logo,AssetCount,tag}], <tag>:[...]}, tag:{...}}
@@ -194,7 +194,7 @@ func (s *Server) syncSSProjects(w http.ResponseWriter, r *http.Request) {
 		Tag    map[string]int             `json:"tag"`
 	}
 	if err := json.Unmarshal([]byte(text), &env); err != nil {
-		writeErr(w, 502, "プロジェクト一覧の解析に失敗しました: "+err.Error())
+		writeErr(w, 502, "failed to parse project list: "+err.Error())
 		return
 	}
 	projects := json.RawMessage("[]")
@@ -228,14 +228,14 @@ func (s *Server) syncSSTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	text, err := cl.Call(ctx, "list_tasks", args)
 	if err != nil {
-		writeErr(w, 502, "list_tasks に失敗しました: "+err.Error())
+		writeErr(w, 502, "list_tasks failed: "+err.Error())
 		return
 	}
 	var env struct {
 		List json.RawMessage `json:"list"`
 	}
 	if err := json.Unmarshal([]byte(text), &env); err != nil {
-		writeErr(w, 502, "タスク一覧の解析に失敗しました: "+err.Error())
+		writeErr(w, 502, "failed to parse task list: "+err.Error())
 		return
 	}
 	tasks := env.List
@@ -271,11 +271,11 @@ func (s *Server) syncSSRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Dimension != "project" && req.Dimension != "task" {
-		writeErr(w, 400, "dimension は project または task にしてください")
+		writeErr(w, 400, "dimension must be project or task")
 		return
 	}
 	if len(req.Targets) == 0 {
-		writeErr(w, 400, "targets は空にできません")
+		writeErr(w, 400, "targets must not be empty")
 		return
 	}
 	if len(req.AssetTypes) == 0 {
@@ -308,11 +308,11 @@ func (s *Server) syncSSRun(w http.ResponseWriter, r *http.Request) {
 			if req.CreateCompany {
 				name, roots, perr := s.ssProjectMeta(ctx, cl, target)
 				if perr != nil {
-					warnings = append(warnings, fmt.Sprintf("プロジェクト %s の詳細の取得に失敗しました: %v", target, perr))
+					warnings = append(warnings, fmt.Sprintf("failed to fetch details for project %s: %v", target, perr))
 				} else if name != "" {
 					cid, cerr := cs.UpsertByName(name)
 					if cerr != nil {
-						warnings = append(warnings, fmt.Sprintf("企業 %s の作成に失敗しました: %v", name, cerr))
+						warnings = append(warnings, fmt.Sprintf("failed to create company %s: %v", name, cerr))
 					} else {
 						companies = append(companies, name)
 						madeCompany = true
@@ -329,16 +329,16 @@ func (s *Server) syncSSRun(w http.ResponseWriter, r *http.Request) {
 		for _, at := range req.AssetTypes {
 			ssType, ok := map[string]string{"subdomain": "subdomain", "service": "asset", "app": "app"}[at]
 			if !ok {
-				warnings = append(warnings, "不明な資産種別のためスキップしました: "+at)
+				warnings = append(warnings, "unknown asset type, skipped: "+at)
 				continue
 			}
 			items, truncated, ferr := s.ssPageAll(ctx, cl, ssType, filter, pageSize)
 			if ferr != nil {
-				errs = append(errs, fmt.Sprintf("%s(%s) の取得に失敗しました: %v", at, target, ferr))
+				errs = append(errs, fmt.Sprintf("%s(%s) fetch failed: %v", at, target, ferr))
 				continue
 			}
 			if truncated {
-				warnings = append(warnings, fmt.Sprintf("%s(%s) は上限の %d 件に達したため、切り詰めました", at, target, syncMaxPerType))
+				warnings = append(warnings, fmt.Sprintf("%s(%s) reached the %d-item cap and was truncated", at, target, syncMaxPerType))
 			}
 			for _, raw := range items {
 				if e := s.ssIngest(as, at, raw, synced); e != "" {
@@ -431,7 +431,7 @@ func (s *Server) ssIngest(as *db.AssetStore, assetType string, raw json.RawMessa
 			IP    []string `json:"ip"`
 		}
 		if err := json.Unmarshal(raw, &it); err != nil {
-			return "subdomain の解析に失敗しました: " + err.Error()
+			return "failed to parse subdomain: " + err.Error()
 		}
 		if it.Host == "" {
 			return ""
@@ -455,7 +455,7 @@ func (s *Server) ssIngest(as *db.AssetStore, assetType string, raw json.RawMessa
 			ICP         string `json:"icp"`
 		}
 		if err := json.Unmarshal(raw, &it); err != nil {
-			return "app の解析に失敗しました: " + err.Error()
+			return "failed to parse app: " + err.Error()
 		}
 		if it.Name == "" {
 			return ""
@@ -477,7 +477,7 @@ func (s *Server) ssIngest(as *db.AssetStore, assetType string, raw json.RawMessa
 			Icon     string   `json:"icon"`
 		}
 		if err := json.Unmarshal(raw, &it); err != nil {
-			return "service の解析に失敗しました: " + err.Error()
+			return "failed to parse service: " + err.Error()
 		}
 		if it.Service == "http" || it.URL != "" {
 			if it.URL == "" {

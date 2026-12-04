@@ -27,7 +27,7 @@ func TestDeferredHostToolsOrderDeterministic(t *testing.T) {
 		binds[n] = []string{"planner"}
 	}
 	binds["t_other"] = []string{"worker"}
-	wireAgentAugment(pg, t.TempDir(), func() ([]actool.CoreTool, map[string][]string) { return nil, binds })
+	wireAgentAugment(pg, t.TempDir(), "", func() ([]actool.CoreTool, map[string][]string) { return nil, binds })
 	t.Cleanup(func() { agent.ToolAugment = nil })
 
 	want := []string{"t_alpha", "t_beta", "t_kappa", "t_mu", "t_omega", "t_zeta"}

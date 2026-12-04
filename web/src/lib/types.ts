@@ -1,12 +1,35 @@
 // ARTEX domain model — types used across the UI.
-// Derived from the functional spec (section 7: 主要なデータ形状).
+// Derived from the functional spec (section 7: key data shapes).
 
 export type TaskStatus = "created" | "queued" | "running" | "paused" | "done" | "failed" | "timeout";
 export type EngineMode = "exploring" | "paused" | "stalled" | "idle";
 
+// Keep these limits aligned with db.MaxTaskRemarkRunes and db.MaxTaskWorkerCount.
+export const MAX_TASK_REMARK_RUNES = 2000;
+export const MAX_FINDING_REMARK_RUNES = 2000;
+export const MAX_TASK_WORKER_COUNT = 50;
+
+// Parse the optional worker-count input without silently changing invalid values.
+// An empty field means 0 (use the global default); every other value must be an
+// integer in the backend's accepted range.
+export function parseWorkerCountInput(value: string): number | null {
+  const trimmed = value.trim();
+  if (trimmed === "") return 0;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed)) return null;
+  if (parsed < 0 || parsed > MAX_TASK_WORKER_COUNT) return null;
+  return parsed;
+}
+
 export interface Task {
+  numeric_id?: number; // Underlying numeric identity when demo route IDs use aliases.
+  distinct_findings?: FindingDistinctStats;
   id: string;
-  name?: string; // 任意のタスク名。空または未指定は未命名で、表示時は説明に戻す
+  remark?: string;
+  worker_count?: number; // Worker count for this task; 0/absent = use the global default
+  worker_actual_count?: number; // currently live Worker pool loops, including loops exiting during scale-down
+  worker_target_count?: number; // currently desired number of Worker slots
+  name?: string; // optional task name; empty/absent = unnamed, display falls back to description
   category_id?: number;
   category_name?: string;
   pinned?: boolean;
@@ -14,16 +37,25 @@ export interface Task {
   description: string;
   goal: string;
   status: TaskStatus;
+  no_result_seconds?: number;
+  no_result_min_findings?: number;
+  no_result_min_severity?: "" | "low" | "medium" | "high" | "critical";
+  stop_reason?: string;
   created_at: string;
-  created_unix?: number; // created_at as unix seconds (run-duration calc)
+  created_unix?: number;
   completed_at?: string; // RFC3339 finish time (done/failed); "" if unfinished
   completed_unix?: number; // completed_at as unix seconds (0/undef if unfinished)
   last_activity_unix?: number; // unix seconds of the last activity (0/undef if none)
+  run_seconds?: number; // backend-computed active runtime seconds
+  active_run_seconds?: number; // completed running segments in seconds
+  run_segment_started_unix?: number; // current running segment start; 0 when inactive
   paused?: boolean;
+  pause_reason?: string;
+  reconnect?: { attempt: number; max: number; next_at?: number; exhausted: boolean; last_error?: string };
   queued?: boolean;
   active?: boolean;
   in_flight?: number;
-  findings?: { critical: number; high: number; medium: number; low: number }; // 登録済み脆弱性数（深刻度別）
+  findings?: { critical: number; high: number; medium: number; low: number }; // registered finding count (by severity)
   last_activity?: string;
   stalled?: boolean;
   goals_total?: number;
@@ -38,7 +70,8 @@ export interface Task {
   source_task_ids?: string[]; // directly related tasks inherited as read-only context
   archive_blocked_by_task_id?: string; // live direct dependent that must be archived first
   company_ids?: number[]; // associated company scopes; current company assets join the task at creation
-  coverage_enabled?: boolean; // 資産カバレッジ機能のスイッチ（作成時に決まり、既定はオン）。false はカバレッジを計算も表示もしない
+  share_global_assets?: boolean; // opt-in global asset visibility; default false
+  coverage_enabled?: boolean; // asset coverage feature toggle (fixed at creation, on by default); false = don't compute or show coverage
 }
 
 export interface TaskCategory {
@@ -54,8 +87,10 @@ export interface TaskTemplate {
   name: string;
   description: string;
   goal: string;
-  category_id?: number | null; // 事前設定の分類。null または未指定はなし
-  intercept_rules?: AssetInterceptRuleInput[]; // 事前設定のタスク単位インターセプト/許可ルール
+  remark?: string; // preset notes
+  category_id?: number | null; // preset category; null/absent = none
+  intercept_rules?: AssetInterceptRuleInput[]; // preset task-level intercept/allow rules
+  worker_count?: number; // preset Worker count; 0/absent = use the global default
   created_at: string;
   updated_at: string;
 }
@@ -169,7 +204,7 @@ export interface AssetNode {
   name: string;
   key: string; // nkey
   value?: string;
-  company_id?: string; // 所属企業の資産 id。空は未所属
+  company_id?: string; // owning company asset id; empty = unassigned
   state: NodeState;
   confidence: number; // 0..1
   attrs?: Record<string, unknown>;
@@ -284,8 +319,8 @@ export interface TaskAssetScopeMutation {
 }
 
 // ---- Asset coverage graph (per task) ----
-// 力指向の「資産カバレッジ図」の1ノード。key は一意。資産は "a:<id>"、企業は "c:<id>"、
-// 資産行のないルートドメインは "r:<domain>"。in_scope=false は結線のためだけの灰色の文脈ノード。
+// A node in the force-directed "asset coverage graph". key is unique: asset="a:<id>", company="c:<id>",
+// and a root domain with no asset row="r:<domain>". in_scope=false marks gray context nodes used only for edges.
 export interface CoverageGraphNode {
   key: string;
   kind: "company" | "root_domain" | "subdomain" | "ip" | "service" | "app" | "endpoint";
@@ -303,6 +338,8 @@ export interface CoverageGraphNode {
   app_name?: string;
   page_title?: string;
   status_code?: number;
+  zone?: "internet" | "boundary" | "internal";
+  zone_reason?: string;
 }
 
 export interface CoverageGraphEdge {
@@ -315,7 +352,7 @@ export interface CoverageGraphData {
   edges: CoverageGraphEdge[];
 }
 
-// ある資産がこのタスクの探索グラフで関連付くインテント、事実、検出事項（カバレッジ図ノードのドロワー用）。
+// Intents/facts/findings linked to this asset in this task's exploration graph (used by the coverage graph node drawer).
 export interface CoverageAssetRef {
   id: number;
   kind: string;
@@ -350,13 +387,13 @@ export interface WorkspaceFile {
   content?: string;
 }
 
-// タスクのテスト範囲の1件（カバレッジの分母と認可境界）。
+// One task test scope entry (coverage denominator + authorization boundary).
 export interface TaskScopeRow {
   id: number;
   task_id: number;
   kind: "company" | "root_domain" | "subdomain" | "ip" | "cidr" | "icp" | "keyword";
   company_id?: number;
-  company_name?: string; // バックエンドが companies を JOIN して解決する。kind=company のときだけ値がある
+  company_name?: string; // resolved by the backend via JOIN on companies; only set when kind=company
   domain?: string;
   net?: string;
   value?: string;
@@ -366,14 +403,14 @@ export interface TaskScopeRow {
 
 export type CompanyScopeKind = "domain" | "ip" | "cidr" | "icp" | "keyword";
 
-// 企業を追加するときに送る、構造化された資産範囲ルール。
+// Structured asset scope rule submitted when creating a company.
 export interface CompanyScopeRule {
   kind: CompanyScopeKind;
   value: string;
 }
 
-// 資産範囲を書き込んだ結果。errors は今回の送信で不正な行。warnings は今回の送信とは無関係だが、
-// 所属結果が想定とずれる既存データの問題（ip フィールドにホスト名が入った資産など）。
+// Result of an asset scope write. errors are invalid rows in this submission; warnings are pre-existing
+// data issues unrelated to this submission that make attribution results unexpected (e.g. an asset whose ip field holds a hostname).
 export interface CompanyScopeMutation {
   added: number;
   skipped: number;
@@ -382,23 +419,23 @@ export interface CompanyScopeMutation {
   warnings?: string[];
 }
 
-// 企業の資産範囲ルールの1件（所属の唯一の正）。
+// One company asset scope rule (the single source of truth for attribution).
 export interface ScopeRow {
   id: number;
   company_id: number;
   kind: CompanyScopeKind;
-  domain?: string; // kind=domain のとき値がある
-  net?: string; // kind=ip|cidr のとき値がある
-  value?: string; // kind=icp|keyword のときバックエンドが直接返すことがある
-  raw: string; // ユーザーの元の入力。表示と再入力に使う
+  domain?: string; // set when kind=domain
+  net?: string; // set when kind=ip|cidr
+  value?: string; // may be returned directly by the backend when kind=icp|keyword
+  raw: string; // raw user input, used for display and prefill
   reason?: string;
 }
 
-// 企業。type=company の資産ノード、アイコン、資産数、資産範囲ルール。
+// Company: a type=company asset node + icon + asset count + asset scope rules.
 export interface Company {
   id: number;
   name: string;
-  logo?: string; // リモートのアイコン URL。空ならフロントは名称の頭文字を使う
+  logo?: string; // remote icon URL; if empty, the frontend uses the first letter of the name
   asset_count: number;
   scope?: ScopeRow[];
 }
@@ -421,11 +458,11 @@ export interface TaskNode {
   ts: string;
   source_task_id?: string;
   inherited?: boolean;
-  delete_reason?: string; // インテントの論理削除（state='deleted'）のときの削除理由
+  delete_reason?: string; // deletion reason when an intent is soft-deleted (state='deleted')
 }
 
-// ブロードキャストボードの1ページ。作成順でページ分割したノード、このページに関わる辺、辺の反対側のノード（refs、id で引く）。
-// これで各投稿が「どこから来て、何を出したか」を説明でき、グラフ全体を取らなくてよい。
+// One page of the feed: nodes paginated by creation order + edges touching this page + nodes at the other
+// end of those edges (refs, indexed by id), so each feed item can explain "where it came from and what it produced" without pulling the whole graph.
 export interface ExplorationNodePage {
   items: TaskNode[];
   total: number;
@@ -433,7 +470,7 @@ export interface ExplorationNodePage {
   size: number;
   edges: Edge[];
   refs: Record<string, TaskNode>;
-  // ノード id から、そのノードがアンカーする資産（ブロードキャストボードを展開するときに併せて出す。このページのノードとその隣接を含む）。
+  // node id -> assets anchored to that node (shown alongside when a feed item expands, including this page's nodes and their neighbors).
   assets: Record<string, FindingAsset[]>;
 }
 
@@ -446,7 +483,7 @@ export interface ExplorationNodeQuery {
   order?: "asc" | "desc";
 }
 
-// 目標管理カード用の目標（バックエンドが payload を text/vulnclass に分け済み）。
+// Goal used by the goal management card (the backend has already split payload into text/vulnclass).
 export interface TaskGoal {
   id: string;
   text: string;
@@ -456,7 +493,7 @@ export interface TaskGoal {
   ts: string;
 }
 
-// 制約管理カード用の操作制約（allow=許可 / deny=禁止）。
+// Operating constraint used by the constraint management card (allow=permitted / deny=forbidden).
 export type ConstraintKind = "allow" | "deny";
 export interface TaskConstraint {
   id: string;
@@ -469,7 +506,7 @@ export interface TaskConstraint {
 // ---- Findings ----
 export type Severity = "critical" | "high" | "medium" | "low";
 
-// 脆弱性の対応状態。未対応 / 対応中 / 確認済み / 対応済み / 修正済み / 誤検知 / 無視 / 重複 / リスク受容。
+// Finding triage status: pending / in progress / confirmed / resolved / fixed / false positive / ignored / duplicate / risk accepted.
 export type FindingStatus =
   | "pending"
   | "in_progress"
@@ -481,7 +518,7 @@ export type FindingStatus =
   | "duplicate"
   | "risk_accepted";
 
-// FindingAsset は脆弱性に関連付いた資産（label はバックエンドで事前に描画済み）。
+// FindingAsset is an asset bound to a finding (label pre-rendered by the backend).
 export interface FindingAsset {
   id: string;
   type: string;
@@ -489,19 +526,22 @@ export interface FindingAsset {
 }
 
 export interface Finding {
+  case_id?: string;
   traffic_count?: number;
   evidence_version?: number;
   report_evidence_version?: number;
   report_stale?: boolean;
   id: string;
-  finding_id?: string; // 独立した findings 表の行 id。状態更新のハンドル（タスク内の古いノードには無いことがある）
+  finding_id?: string; // row id in the standalone findings table; handle for status updates (older in-task nodes may lack it)
   vulnclass: string;
-  name?: string; // 脆弱性の名称。空のときは表示を vulnclass に戻す
+  name?: string; // finding name; display falls back to vulnclass when empty
   severity: Severity;
   status: FindingStatus;
   summary: string;
   evidence: string;
-  report?: string; // 詳細レポート（Markdown）。詳細 API だけが返し、一覧では空
+  remark?: string; // manual notes
+  report?: string; // detailed report (Markdown); returned only by the detail API, empty in lists
+  report_conversation_id?: number;
   intent_id?: string;
   param_id?: string;
   task_id?: string;
@@ -512,7 +552,7 @@ export interface Finding {
   ts: string;
 }
 
-// FindingsPage は検出事項一覧のサーバー側ページング応答である。
+// FindingsPage is the server-paginated response for the findings list.
 export interface FindingsPage {
   items: Finding[];
   total: number;
@@ -522,9 +562,10 @@ export interface FindingsPage {
 
 export interface FindingGroup {
   task_id: string | number | null;
-  task_name?: string; // 任意のタスク名。空または未指定は未命名
+  task_name?: string; // optional task name; empty/absent = unnamed
   task_description: string;
   task_status: string;
+  task_stop_reason?: string;
   count: number;
   critical: number;
   high: number;
@@ -548,8 +589,10 @@ export interface FindingDeepenResponse {
   queued: boolean;
 }
 
-// FindingStats は検出事項の全表集計（統計カードと脆弱性種別のプルダウン）。サーバーで計算し、ページングの影響を受けない。
+// FindingStats counts follow the list filters and are unaffected by pagination; the type and task
+// options keep the global scope.
 export interface FindingStats {
+  distinct?: FindingDistinctStats;
   total: number;
   pending: number;
   critical: number;
@@ -560,34 +603,37 @@ export interface FindingStats {
   tasks: FindingTaskOption[];
 }
 
-// FindingTaskOption は検出事項ページの「タスク別」絞り込みの1項目。脆弱性があるタスク（説明が空ならタスクは削除済みで、
-// フロントは id を表示する）とその脆弱性件数。
+// FindingTaskOption is one entry in the findings page "by task" filter dropdown: a task with findings (an empty description means the task was deleted,
+// in which case the frontend falls back to displaying its id) and its finding count.
 export interface FindingTaskOption {
   id: string | number;
-  name?: string; // 任意のタスク名。空または未指定は未命名
+  name?: string; // optional task name; empty/absent = unnamed
   description: string;
   count: number;
 }
 
-// FindingQuery は検出事項一覧のページング、絞り込み、並び替えのパラメータである。
+// FindingQuery holds pagination/filter/sort parameters for the findings list.
 export interface FindingQuery {
   page: number;
   pageSize: number;
   severity?: "all" | Severity;
   status?: "all" | FindingStatus;
   vulnclass?: string;
-  task?: string; // タスク id。"all" または空はタスクで絞らない
+  task?: string; // task id; "all"/empty = do not filter by task
   query?: string;
   sort?: "severity" | "time";
-  // 資産ツリーのノード key。1ノードを選ぶとそのサブツリー全体を選ぶ。空は資産で絞らない。
+  timeDirection?: "asc" | "desc"; // Missing = newest first; secondary to severity when sort="severity".
+  from?: string; // ISO timestamp, inclusive
+  to?: string; // ISO timestamp, inclusive
+  // asset tree node key; selecting a node selects its entire subtree. empty = do not filter by asset.
   assetScope?: string;
 }
 
-// ---- Findings by asset (資産ビュー) ----
+// ---- Findings by asset (asset view) ----
 export type FindingAssetKind = "company" | "root_domain" | "subdomain" | "ip" | "service" | "app" | "endpoint" | "none";
 
-// FindingAssetNode は資産ツリーの1ノード。key は a:<id>（資産）、c:<id>（企業）、
-// r:<domain>（庫に資産行の無いルートドメイン）、__none__（未関連の資産）。
+// FindingAssetNode is a node in the asset tree. key looks like a:<id> (asset), c:<id> (company),
+// r:<domain> (root domain with no asset row in the DB), or __none__ (no linked asset).
 export interface FindingAssetNode {
   key: string;
   parent?: string;
@@ -595,8 +641,8 @@ export interface FindingAssetNode {
   label: string;
   asset_id?: number;
   company_id?: number;
-  self: number; // その資産に直接付いた検出事項の数
-  total: number; // 子孫を含み、検出事項で重複排除
+  self: number; // number of findings directly attached to this asset
+  total: number; // includes descendants, deduplicated by finding
   critical: number;
   high: number;
   medium: number;
@@ -611,7 +657,7 @@ export interface FindingAssetTree {
   dropped_kinds?: string[];
 }
 
-// FINDING_UNASSIGNED_ASSET はバックエンドの db.FindingUnassignedAsset に対応する。
+// FINDING_UNASSIGNED_ASSET corresponds to backend db.FindingUnassignedAsset.
 export const FINDING_UNASSIGNED_ASSET = "__none__";
 
 // ---- Activity / sessions ----
@@ -629,12 +675,12 @@ export type ActivityKind =
   | "llm_failover" // task-level provider switch / chain exhaustion audit event
   | "intercept_request"; // user-approval request from the intercept layer
 
-// ChatAttachment は1回のアップロードファイル。path はそのセッションまたはタスクの作業ディレクトリ（agent の CWD）からの相対パス。
+// ChatAttachment is a file uploaded once: path is relative to the conversation/task working directory (i.e. the agent's CWD).
 export interface ChatAttachment {
   name: string;
   path: string;
   size: number;
-  abs?: string; // 絶対パス（scope=staging の一時アップロード時に返す。タスク作成前に説明へ書き込む）
+  abs?: string; // absolute path (returned for staged uploads with scope=staging; write it into the description before creating a task)
 }
 
 export interface Activity {
@@ -691,25 +737,58 @@ export interface TaskLLMResolutions {
   worker: TaskLLMResolution;
 }
 
-// ---- Agent triggers（P3 のスケジューラ。カスタム agent だけ） ----
+// ---- Agent triggers (P3 scheduling, custom agents only) ----
 export interface AgentTrigger {
   id: number;
   agent_key: string;
   enabled: boolean;
-  interval_sec: number; // 定期。N 秒ごと（0 は定期ではない）
-  on_finding: boolean; // 任意のタスクが finding を検出したときに発火
-  on_goal_met: boolean; // 任意のタスクが目標を達成したときに発火
-  on_task_timeout: boolean; // 任意のタスクがタイムアウトしたときに発火
-  on_tool_call: boolean; // 選択したツールが呼ばれた（実行完了）ときに発火
-  on_task_create: boolean; // 任意のタスクが作成されたときに発火
-  interval_message: string; // 各発火条件ごとの独立したユーザーメッセージ
+  interval_sec: number; // schedule: every N seconds (0=disabled)
+  on_finding: boolean; // fires when any task records a finding
+  on_goal_met: boolean; // fires when any task meets a goal
+  on_task_timeout: boolean; // fires when any task times out
+  on_tool_call: boolean; // fires when a selected tool is invoked (finishes executing)
+  on_task_create: boolean; // fires when any task is created
+  interval_message: string; // per-trigger user message
   finding_message: string;
   goal_message: string;
   task_timeout_message: string;
   tool_call_message: string;
   task_create_message: string;
-  tool_names: string[]; // on_tool_call で選んだツール key（1つ以上）
+  tool_names: string[]; // tool keys selected for on_tool_call (at least one)
   last_fire?: string;
+}
+
+export interface TaskSchedule {
+  id: number;
+  name: string;
+  remark?: string;
+  enabled: boolean;
+  timezone_mode: "beijing" | "system";
+  timezone?: string;
+  schedule_type: "once" | "weekly";
+  run_date?: string;
+  end_date?: string;
+  weekdays: number[];
+  start_time: string;
+  end_time?: string;
+  start_immediately: boolean;
+  status: "waiting" | "running" | "outside" | "completed" | "error" | "paused";
+  last_window_key?: string;
+  last_transition_at?: string;
+  last_error?: string;
+  next_start?: string;
+  next_end?: string;
+  run_count?: number;
+  last_run_at?: string;
+  task_ids: number[];
+  history?: Array<{
+    id: number;
+    task_id?: number;
+    action: string;
+    success: boolean;
+    message: string;
+    created_at: string;
+  }>;
 }
 
 // ---- Conversations (chat page) ----
@@ -794,7 +873,7 @@ export interface BatchControlItem {
   error?: string;
 }
 
-// 分類の一括変更のタスクごとの結果。失敗はタスクがすでに削除されている場合だけ。分類そのものの書き込みは原子的。
+// Per-task result of a bulk category change. The only failure is a deleted task; the category write itself is atomic.
 export interface BatchCategoryItem {
   id: string;
   ok: boolean;
@@ -910,60 +989,114 @@ export interface TrafficHost {
 // ---- App settings (runtime toggles) ----
 export interface Settings {
   traffic_capture: boolean;
-  agent_traffic_binding: boolean; // Agent がトラフィック証拠を自動で関連付ける。既定はオフ。手動の関連付けには影響しない
-  llm_record: boolean; // LLM 記録のスイッチ（既定はオフ）。オフのときは LLM 呼び出しを一切記録しない
+  /** Whether to expose the browser MCP screenshot tool to visible Agents. Off until an operator enables it. */
+  browser_screenshot_enabled?: boolean;
+  /** Whether to show the capture time in the top-right corner of report screenshots. On by default. */
+  browser_screenshot_timestamp_enabled?: boolean;
+  /** Whether to inject the unified OPSEC guidelines into Agents. Off by default. */
+  opsec_enabled?: boolean;
+  credential_agent_enabled: boolean;
+  credential_traffic_binding: boolean;
+  task_intelligence_enabled: boolean; // on by default; when off, no intelligence tools or prompts are injected
+  task_auto_title_enabled: boolean; // auto-generate the task name when an Agent creates a task
+  chat_auto_title_enabled: boolean; // auto-generate the conversation title after the first chat message
+  agent_traffic_binding: boolean; // Agents bind traffic evidence automatically, on by default; does not affect manual binding
+  llm_record: boolean; // LLM recording toggle (off by default); when off, no LLM calls are recorded
   // Web search. brave_key_set / tavily_key_set reflect whether a key is stored
   // (the values are never returned). On PUT, send the corresponding field to set/clear.
   web_search_enabled: boolean;
   web_search_backend: string; // "ddgs" | "brave-free" | "tavily" | "deepseek"
   brave_key_set: boolean;
   tavily_key_set: boolean;
+  deepseek_search_key_set: boolean;
   // write-only: only sent on PUT to store/clear the key.
   brave_search_api_key?: string;
   tavily_search_api_key?: string;
-  // 検索エンドポイントへ出る独立した出口プロキシ（http/https/socks5）。トラフィックを記録する MITM プロキシとは無関係。空は直接接続。
+  deepseek_search_api_key?: string;
+  // Dedicated egress proxy (http/https/socks5) used to reach search endpoints; unrelated to the traffic-recording MITM proxy. empty=direct.
   web_search_proxy?: string;
-  // グローバル出口プロキシ（http/https/socks5。user:pass を付けられる）。対象のトラフィックはすべてここを通る。トラフィック取得がオンのときは
-  // MITM の上流になる。取得がオフのときは agent の bash/WebFetch へ直接注入する。空は直接接続。
+  // Global egress proxy (http/https/socks5, may include user:pass); all target traffic goes through it. Used as the
+  // MITM upstream when traffic capture is on; injected directly into the agent's bash/WebFetch when capture is off. empty=direct.
   global_proxy?: string;
-  python_interpreter?: string; // カスタムスクリプトツールの python インタプリタのパス（空は実行時に検出）
-  workers?: number; // 並行する作業 agent の数（既定 3）。以後起動するタスクに効く
-  // タスク同時実行の上限。同時に「実行中」になれるタスク数。オフは無制限。オンのあと、新規タスクが上限を超えると待ち、空きが出たら自動で起動する。
-  task_concurrency_enabled?: boolean; // 既定 false
-  task_concurrency_limit?: number; // オンにしたあとの既定は 5
-  // LLM のローテーション（フェイルオーバー）。既定はオフ。オンのあと、「モデル未指定」の agent は現在の設定が使えないとき
-  // （残高不足、key 失効、レート制限、サービス異常）次の設定へ自動で切り替える。
-  llm_pool_enabled?: boolean; // 既定 false
-  // 指定設定を関連付けた agent やタスクが失敗したときも、ローテーション鎖へ戻すか。既定 false は、関連付けたらそれを専有する。
+  proxy_pool?: ProxyPoolEntry[];
+  proxy_pool_active_id?: string;
+  proxy_pool_switch_log?: ProxySwitchLog[];
+  proxy_rotate_timed_enabled?: boolean;
+  proxy_rotate_interval_seconds?: number;
+  proxy_rotate_on_failure?: boolean;
+  proxy_rotate_strategy?: "sequential" | "random";
+  proxy_health_fail_threshold?: number;
+  proxy_health_cooldown_seconds?: number;
+  proxy_health_check_interval_seconds?: number;
+  proxy_reconnect_max_attempts?: number;
+  proxy_reconnect_interval_seconds?: number;
+  show_egress_ip?: boolean; // show the direct / global proxy outbound IP in the header; off by default
+  egress_probe_url?: string; // custom IP probe service; empty = default public echo service
+  python_interpreter?: string; // path to the python interpreter for custom script tools (empty=detected at runtime)
+  workers?: number; // number of concurrent worker agents (default 3); hot-updates tasks that follow the global config
+  worker_pools: WorkerPool[];
+  // Task concurrency cap: max number of simultaneously "running" tasks. Off=unlimited; when on, new tasks over the cap queue and start automatically when a slot frees up.
+  task_concurrency_enabled?: boolean; // default false
+  task_concurrency_limit?: number; // default 5 when enabled
+  // LLM rotation (failover). Off by default; when on, an agent with "no model specified" automatically switches to the next
+  // profile when the current one is unavailable (insufficient balance/invalid key/rate limited/service error).
+  llm_pool_enabled?: boolean; // default false
+  // Whether agents/tasks bound to a specific profile also fall back to the rotation chain on failure. Default false = binding is exclusive.
   llm_pool_bind_fallback?: boolean;
-  // 操作制約を注入する範囲（既定はすべてオン）。タスクの allow/deny 制約を、対応する agent のシステムプロンプトへつなぐ。
+  // Where operating constraints are injected (all on by default): splices the task's allow/deny constraints into the corresponding agent's system prompt.
   constraints_inject_planner?: boolean;
   constraints_inject_worker?: boolean;
-  // 実験機能。noa のモデル駆動コンテキスト圧縮（既定はオフ）。オンにすると、プラットフォームに接続する4種の agent（planner、
-  // worker、メイン agent、対話）のコンテキスト圧縮を noa が引き取り、組み込み compaction を置き換える。run ごとに1回読み、
-  // 以後起動する run に効く。
+  // Experimental: model-driven context compaction via noa (off by default). When on, the four agent types integrated into the platform (planner/
+  // worker/main agent/chat) have context compaction handled by noa, replacing the built-in compaction; read once per run and applied to
+  // runs started afterward.
   noa_compaction?: boolean;
-  // ---- 脆弱性の IM 通知（チャネル自体は独立したリソース。/api/notify/* を参照。ここにあるのはグローバル設定3つだけ）----
-  notify_enabled?: boolean; // 通知の全体スイッチ。既定はオン。保守中に一度で止めるためのもの
-  notify_public_base_url?: string; // 脆弱性詳細へ戻る外部 URL。空ならメッセージにリンクを付けない
-  notify_digest_interval_min?: number; // まとめモードの周期（分）。既定 30
+  // ---- Finding IM notifications (channels are standalone resources, see /api/notify/*; these are the only three global settings) ----
+  notify_enabled?: boolean; // master switch for notifications, on by default; lets you stop everything during maintenance
+  notify_public_base_url?: string; // externally reachable base URL for finding detail backlinks; empty = messages carry no backlink
+  notify_digest_interval_min?: number; // digest mode interval (minutes), default 30
 }
 
-// ---- 脆弱性の IM 通知 ----
+export interface ProxyPoolEntry {
+  id: string;
+  url: string;
+  name?: string;
+  remark?: string;
+  enabled: boolean;
+  egress_ip?: string;
+  latency_ms?: number;
+  last_error?: string;
+  last_checked_at?: string;
+  consecutive_failures: number;
+  health: "healthy" | "unhealthy-cooling" | "disabled" | string;
+}
 
-// NotificationFilter はチャネルの絞り込み条件。フィールドはすべて任意で、未指定は絞らない。
-// バックエンドはどのフィールドも検証しない。設定が壊れているときは「一致」として扱う（漏れるより多く送る）。
+export interface ProxySwitchLog {
+  at: string;
+  from: string;
+  to: string;
+  reason: string;
+}
+
+export interface WorkerPool {
+  profile_id: string;
+  workers: number;
+}
+
+// ---- Finding IM notifications ----
+
+// NotificationFilter holds a channel's filter conditions; all fields are optional and absent means no filtering.
+// The backend validates no fields: malformed configs are treated as a "match" (better to over-notify than miss).
 export interface NotificationFilter {
   min_severity?: string; // "" | low | medium | high | critical
-  task_ids?: number[]; // 空は制限なし。空でないときは、脆弱性の所属タスクと交わることを要求する
-  asset_ids?: number[]; // 空は制限なし。空でないときは、脆弱性がアンカーする資産と交わることを要求する
-  vulnclass_include?: string[]; // 空はすべて受け取る。空でないときは、脆弱性種別がいずれかのキーワードに当たることを要求する（大文字小文字を区別しない部分文字列）
-  vulnclass_exclude?: string[]; // いずれかのキーワードに当たれば除外する（除外は包含より優先）
-  on_status_change?: boolean; // 脆弱性の対応状態の変更イベントも受け取るか
+  task_ids?: number[]; // empty=unrestricted; when non-empty, the finding's task must intersect
+  asset_ids?: number[]; // empty=unrestricted; when non-empty, the finding's anchored assets must intersect
+  vulnclass_include?: string[]; // empty=accept all; when non-empty, the vulnclass must match one of the keywords (case-insensitive substring)
+  vulnclass_exclude?: string[]; // if any keyword matches, exclude (exclusion takes precedence over inclusion)
+  on_status_change?: boolean; // whether to also receive finding triage status change events
 }
 
-// NotificationChannel はチャネルの1インスタンス。config のフィールドは kind によって違う。
-// 資格情報フィールドは読み出し時に "__masked__" で始まるマスク値へ置き換わる。そのまま送り返すと「変更しない」という意味になる。
+// NotificationChannel is a channel instance. The fields of config vary by kind,
+// and credential fields are replaced with "__masked__"-prefixed masked values when read — echoing them back unchanged means "no change".
 export interface NotificationChannel {
   id: number;
   name: string;
@@ -975,12 +1108,12 @@ export interface NotificationChannel {
   rate_per_min: number;
   created_at: string;
   updated_at: string;
-  // secret_keys はバックエンドがチャネル種別ごとに返す。フロントはこれでパスワード欄と「空のままなら変更しない」を描画し、
-  // チャネルの知識をハードコードしない。
+  // secret_keys is provided by the backend per channel kind; the frontend uses it to render password inputs and the "leave blank to keep unchanged" hint,
+  // without hardcoding any channel-specific knowledge.
   secret_keys: string[];
 }
 
-// NotificationKind は /api/notify/meta が返すチャネル種別のメタデータである。
+// NotificationKind is the channel kind metadata returned by /api/notify/meta.
 export interface NotificationKind {
   kind: string;
   default_rate_per_min: number;
@@ -1003,7 +1136,7 @@ export interface NotificationMeta {
   };
 }
 
-// NotificationDelivery は配信記録の1件。配信履歴と失敗の再送に使う。
+// NotificationDelivery is a delivery record used for delivery history and failure resend.
 export interface NotificationDelivery {
   id: number;
   finding_id: string;
@@ -1026,7 +1159,7 @@ export interface NotificationDelivery {
 export interface LLMProfile {
   id: string;
   name: string;
-  format: "openai" | "anthropic" | "openai-responses";
+  format: "openai" | "anthropic" | "openai-responses" | "gemini" | "jev";
   base_url?: string;
   proxy?: string;
   model: string;
@@ -1034,67 +1167,67 @@ export interface LLMProfile {
   rate_per_second: number;
   rate_per_minute: number;
   context_window_k?: number;
-  // 思考スイッチ（thinking.type）。"" は送らない（既定） | "disabled" はオフ | "enabled" はオン
+  // thinking toggle (thinking.type): ""=don't send (default) | "disabled"=off | "enabled"=on
   thinking_type?: string;
-  // 思考の強さ。"" は送らない（既定） | "low" / "medium" / "high" / "xhigh" / "max"
+  // reasoning effort: ""=don't send (default) | "low"/"medium"/"high"/"xhigh"/"max"
   reasoning_effort?: string;
   is_default: boolean;
-  // ローテーションの順位。大きいほど先に選ばれる。有効な設定は常に鎖の先頭で、この値とは無関係。
+  // rotation order: higher is selected first. The active profile is always at the head of the chain, regardless of this value.
   priority?: number;
-  // true はフェイルオーバー先にしない（agent やタスクが明示的に関連付けて使うことはできる）。
+  // true = not a failover target (can still be used by explicit agent/task binding).
   pool_exclude?: boolean;
-  // true（既定）はストリーミング（SSE）。false は本当の非ストリーミング（stream:false、一度に返す）。
+  // true (default) = streaming (SSE) | false = true non-streaming (stream:false, one-shot response).
   streaming?: boolean;
-  // 1回の応答の出力上限（token）。0 はそのフィールドを送らず、サーバーの既定値に任せる。
-  // context_window_k とは分ける。あちらはモデルの総容量で、ローカルの圧縮しきい値にだけ使う。
+  // output cap per response (tokens). 0 = don't send this field, leaving the server default.
+  // Note: distinct from context_window_k, which is the model's total capacity and is used locally only for the compaction threshold.
   max_tokens?: number;
-  // 上限に使うリクエストフィールド名。format="openai" のときだけ意味がある。
-  // "" は max_tokens（既定） | "max_completion_tokens"（OpenAI の推論モデルはこれだけを認める）
+  // which request field name carries the cap; only meaningful when format="openai":
+  // ""=max_tokens (default) | "max_completion_tokens" (OpenAI reasoning models accept only the latter)
   max_tokens_field?: string;
-  // カスタムのセッションヘッダ名。空でないときは毎回のリクエストにその HTTP ヘッダを付ける。値は現在のセッションまたはインテントの session id。
-  // "" は送らない。session-id ヘッダでプロンプトキャッシュやスティッキーなルーティングをするゲートウェイ向け。
+  // custom session header name: when non-empty, each request carries this HTTP header with the current session/intent's session id.
+  // ""=don't send. Useful for gateways that do prompt caching/sticky routing by session-id header.
   session_header_key?: string;
-  // この設定による再試行の上書き（接続確立、空レスポンス、同じ provider の安全窓）。空、またはすべて 0 はグローバル方針に従う。
+  // Per-profile overrides for retries (connection/empty response/same-provider safety window). empty/all 0 = follow the global policy.
   retry?: LLMRetryOverride;
 }
 
-// ---- LLM 再試行方針 ----
-// 1層の再試行の2つのつまみ。どちらも「0 = 未設定」。
-//   attempts    0 は既定回数 | -1 はその層の再試行をオフ | >0 は再試行回数
-//   interval_ms 0 は既定の指数バックオフ | >0 はこの固定ミリ秒間隔に変える
+// ---- LLM retry policy ----
+// The two knobs of one retry layer. Both treat "0 = not configured":
+//   attempts    0=use default count | -1=disable this layer | >0=retry count
+//   interval_ms 0=use default exponential backoff | >0=use this fixed millisecond interval
 export interface LLMRetryRule {
   attempts: number;
   interval_ms: number;
 }
 
-// 1つの LLM 設定が上書きできる3層（どれも「エンドポイントに付いていく」再試行）。
+// The three layers a single LLM profile can override (all are "follow the endpoint" retries).
 export interface LLMRetryOverride {
-  connect: LLMRetryRule; // 接続確立の再試行。接続リセット、タイムアウト、429、5xx。ストリーム開始前
-  empty: LLMRetryRule; // 空レスポンスの再試行。完了したが内容が無い（openai 形式だけ）
-  stream: LLMRetryRule; // 同じ provider の安全窓での再試行。出力を渡す前の切断を再送する
+  connect: LLMRetryRule; // connect retry: connection reset/timeout/429/5xx, before the stream starts
+  empty: LLMRetryRule; // empty-response retry: completed but produced no content (openai format only)
+  stream: LLMRetryRule; // same-provider safety-window retry: replay of a broken stream before any output is delivered
 }
 
-// グローバル方針は、上の3層の既定値に、グローバルにしか無い2層を足したもの。
-//   breaker ローテーションのサーキットブレーカ（attempts は連続した即時失敗が何回で遮断するか、interval_ms は固定の冷却時間）
-//   intent  インテントの再実行（worker が model_error で終わったあと、そのインテント全体を再実行する）
+// Global policy = defaults for the three layers above + two global-only layers:
+//   breaker rotation circuit breaker (attempts=consecutive transient failures before tripping, interval_ms=fixed cooldown duration)
+//   intent  intent rerun (reruns the whole intent after a worker ends with model_error)
 export interface LLMRetryPolicy extends LLMRetryOverride {
   breaker: LLMRetryRule;
   intent: LLMRetryRule;
 }
 
-// ---- LLM ローテーション（フェイルオーバー）----
-// ある設定の、ローテーション鎖での位置と健全性。state は次のとおり。
-//   ok       正常
-//   degraded 連続失敗はあるが、遮断の閾値には達していない
-//   tripped  遮断済み。冷却中は飛ばす（cooldown_secs は残り秒）
+// ---- LLM rotation (failover) ----
+// A profile's position in the rotation chain and its health state. state:
+//   ok       normal
+//   degraded consecutive failures but below the breaker threshold
+//   tripped  breaker tripped, skipped during cooldown (cooldown_secs is the remaining seconds)
 export interface LLMPoolMember {
   profile_id: string;
   name: string;
   model: string;
   format: string;
   priority: number;
-  active: boolean; // 現在有効な設定か（常に鎖の先頭）
-  excluded: boolean; // pool_exclude。ローテーションに参加しない
+  active: boolean; // whether this is the current active profile (always at the head of the chain)
+  excluded: boolean; // pool_exclude: not part of rotation
   state: "ok" | "degraded" | "tripped";
   fails: number;
   trips: number;
@@ -1112,22 +1245,22 @@ export interface LLMPoolStatus {
 // ---- Agents ----
 export interface Agent {
   id: string;
-  key: string; // 組み込みは goals/planner/mainagent/worker。カスタムはユーザーが決めた key
+  key: string; // built-in keys are goals/planner/mainagent/worker; custom agents use a user-defined key
   name: string;
   description?: string;
   role: string;
   builtin: boolean;
   enabled: boolean;
-  llm_profile_id?: number | null; // 関連付けた LLM 設定。null または absent はタスク、セッション、グローバルに従う
-  max_turns?: number; // 0 = 無制限
-  run_seconds?: number; // worker の1回の実行の壁時計上限（秒）。0 は無制限
-  web_search?: boolean; // ネットワーク検索を有効にするか（システムの全体スイッチに従う）
-  interactive_shell?: boolean; // 対話式 shell を有効にするか（永続 PTY セッションのツール群）
-  // P3 の発火後の処理方針（カスタム agent だけに意味がある）
-  trigger_run_mode?: "serial" | "parallel"; // 直列で待つ / 発火のたびに別セッションを並行する
-  trigger_merge_mode?: "by_task" | "all" | "none"; // serial だけ。同じタスクをまとめる / 全部まとめる / まとめない
-  trigger_max_parallel?: number; // parallel だけ。agent ごとの並行上限。0 は無制限
-  // 関連付け数（一覧 API だけが返す）。見える MCP / 見える Skill / 関連付けたツール
+  llm_profile_id?: number | null; // bound LLM profile; null/absent = follow task/conversation/global
+  max_turns?: number; // 0 = unlimited
+  run_seconds?: number; // wall-clock cap for a single worker run (seconds); 0 = unlimited
+  web_search?: boolean; // whether web search is enabled (gated by the system-wide toggle)
+  interactive_shell?: boolean; // whether interactive shell is enabled (persistent PTY session tool family)
+  // Post-trigger handling strategy (meaningful for custom agents only)
+  trigger_run_mode?: "serial" | "parallel"; // serial queue / one concurrent conversation per trigger
+  trigger_merge_mode?: "by_task" | "all" | "none"; // serial only: merge by task / merge all / no merge
+  trigger_max_parallel?: number; // parallel only: per-agent concurrency cap; 0=unlimited
+  // binding counts (returned by list APIs only): visible MCP / visible Skill / bound tools
   mcp_count?: number;
   skill_count?: number;
   tool_count?: number;
@@ -1153,13 +1286,13 @@ export interface AgentDetail {
   variables: PromptVar[];
   versions: PromptVersion[];
   visibility: { mcp: number[]; skill: string[] };
-  // 関連付けできる LLM 設定の候補（「既定モデル」のプルダウン用）。現在の関連付けは agent.llm_profile_id
+  // bindable LLM profile candidates (for the "default model" dropdown); current binding is agent.llm_profile_id
   llm_profiles?: { id: number; name: string; model: string; is_default: boolean }[];
-  wrapup_prompt?: string; // 保存済みの締めプロンプト（空は組み込み既定）
-  wrapup_default?: string; // 組み込み既定の締めプロンプト（プレースホルダと既定への復帰）
-  wrapup_max_turns?: number; // 保存済みの締めターン数（0 は組み込み既定）
-  wrapup_max_turns_default?: number; // 組み込み既定の締めターン数（"0=既定N" の表示用）
-  // タスク単位のタイムアウト締め文言（worker と planner だけ。task_timeout_wrapup_supported=true のときだけその区画を出す）
+  wrapup_prompt?: string; // saved wrap-up prompt (empty=use built-in default)
+  wrapup_default?: string; // built-in default wrap-up prompt (placeholder / restore default)
+  wrapup_max_turns?: number; // saved wrap-up turn count (0=use built-in default)
+  wrapup_max_turns_default?: number; // built-in default wrap-up turn count (for the "0=default N" hint)
+  // task-level timeout wrap-up prompt (worker/planner only; shown only when task_timeout_wrapup_supported=true)
   task_timeout_wrapup_supported?: boolean;
   task_timeout_wrapup_prompt?: string;
   task_timeout_wrapup_default?: string;
@@ -1196,23 +1329,23 @@ export interface SkillItem {
   compatibility?: string; // optional: environment requirements
   mcps?: string[]; // MCP server names this skill unlocks on load
   files: string[]; // files in the skill directory
-  // 呼び出し統計（skill_usage 台帳）。一度も呼ばれていない skill は calls=0、last_used は未指定。
+  // Usage stats (skill_usage ledger). Skills never invoked: calls=0, last_used absent.
   calls: number;
-  tasks: number; // それを読み込んだタスク数（chat セッションは数えない）
-  usage_agents: string[]; // それを読み込んだ agent key
+  tasks: number; // number of tasks that loaded it (chat conversations excluded)
+  usage_agents: string[]; // agent keys that loaded it
   last_used?: string;
 }
 
-// SkillCall は Skill() の1回の呼び出し（1つの skill の最近の呼び出し一覧）。
+// SkillCall is one Skill() invocation (recent invocation list for a single skill).
 export interface SkillCall {
   ts: string;
   agent_key: string;
-  task_id: number; // 0 はタスク以外（対話セッション）
+  task_id: number; // 0 = non-task context (chat conversation)
   session_id: string;
   args_len: number;
 }
 
-// MissingSkill は名前を指定されたが存在しない skill。「使いたいが無い」不足。
+// MissingSkill is a skill that was named but does not exist — a "wanted but unavailable" gap.
 export interface MissingSkill {
   skill: string;
   calls: number;
@@ -1220,7 +1353,7 @@ export interface MissingSkill {
   last_used?: string;
 }
 
-// ---- Tools（組み込みツール一覧） ----
+// ---- Tools (built-in tool catalog) ----
 // key + handler live in Go; only these fields are page-editable. system tools lock
 // the key and the parameter *structure* (name/type/required) — the per-param
 // description/default and the agent binding are what move.
@@ -1232,10 +1365,10 @@ export interface Tool {
   schema: Record<string, any>; // full JSON-Schema (object with properties)
   agents: string[]; // bound agent keys
   enabled: boolean;
-  kind?: "builtin" | "shell" | "command" | "script" | "http"; // カスタムツールの種別
+  kind?: "builtin" | "shell" | "command" | "script" | "http"; // custom tool type
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  exec?: Record<string, any>; // カスタムツールの実行仕様（kind!=builtin）
-  deferred?: boolean; // schema を遅延する（SearchExtraTools/ExecuteExtraTool）
+  exec?: Record<string, any>; // custom tool execution spec (kind!=builtin)
+  deferred?: boolean; // schema deferral (SearchExtraTools/ExecuteExtraTool)
   calls?: number; // persistent runtime invocation count (older APIs may omit it)
 }
 
@@ -1247,6 +1380,23 @@ export interface Stats {
   roe_enabled: boolean;
   findings_confirmed: number;
   active_task?: Partial<Task>;
+}
+
+export interface SystemMetricValue {
+  used_bytes: number;
+  total_bytes: number;
+  percent: number;
+}
+
+export interface SystemMetrics {
+  scope: "container" | "unsupported" | string;
+  supported: boolean;
+  timestamp: string;
+  container_metrics: boolean;
+  cpu: SystemMetricValue;
+  memory: SystemMetricValue;
+  disk: SystemMetricValue;
+  data_disk: SystemMetricValue;
 }
 
 // ---- Intercept Rules ----
@@ -1271,7 +1421,7 @@ export interface InterceptRule {
   updated_at: string;
 }
 
-// ---- Asset Intercept Rules（資産インターセプト: グローバルな拒否リスト） ----
+// ---- Asset Intercept Rules (asset intercept: global denylist) ----
 export type AssetInterceptKind =
   | "exact_domain"
   | "exact_ip"
@@ -1281,10 +1431,10 @@ export type AssetInterceptKind =
   | "fuzzy_url"
   | "cidr";
 
-// action はタスク単位のルールだけに使う。block はインターセプト（テスト禁止）、allow は許可（許可リスト）。
+// action applies only to task-level rules: block=intercept (prohibit testing) allow=allow (allowlist).
 export type AssetInterceptAction = "block" | "allow";
 
-// タスク単位の資産インターセプト/許可ルールの入力項目（タスク作成とタスク詳細の編集で使う）。
+// Input entry for task-level asset intercept/allow rules (used when creating tasks and editing task details).
 export interface AssetInterceptRuleInput {
   action: AssetInterceptAction;
   kind: AssetInterceptKind;
@@ -1296,7 +1446,7 @@ export interface AssetInterceptRuleInput {
 export interface AssetInterceptRule {
   id: number;
   enabled: boolean;
-  action?: AssetInterceptAction; // グローバルルールにはこのフィールドが無い（常にインターセプト）。タスク単位のルールは block と allow を分ける
+  action?: AssetInterceptAction; // global rules omit this field (always intercept); task-level rules distinguish block/allow
   kind: AssetInterceptKind;
   pattern: string;
   note: string;
@@ -1306,7 +1456,7 @@ export interface AssetInterceptRule {
 }
 
 export interface InterceptPending {
-  decision_source?: "rule" | "model" | "unknown" | "";
+  decision_source?: "rule" | "model" | "manual" | "unknown" | "";
   id: number;
   rule_id?: number;
   conversation_id?: number;
@@ -1316,23 +1466,32 @@ export interface InterceptPending {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   tool_input: Record<string, any>;
   status: "pending" | "allowed" | "denied" | "timeout";
-  reason: string; // ルールの message、またはモデル判定の理由（モデル判定は [モデル] 接頭辞付き）
+  reason: string; // rule message or model decision reason (model decisions carry a [model] prefix)
   decided_at?: string;
   created_at: string;
 }
 
-// JudgeConfig。モデルによる最終承認（どのインターセプトルールにも当たらないときだけモデルが判断する）のグローバル設定。
-export interface JudgeConfig {
-  enabled: boolean;
-  profile_id: number; // 0 は有効な設定、または既定の設定に従う
-  prompt: string; // 判定プロンプト。GET で未設定のとき、バックエンドが組み込みテンプレート全文を戻す
-  timeout_seconds: number; // モデル呼び出しのタイムアウト
-  fail_action: "allow" | "ask" | "deny"; // モデルのエラー、タイムアウト、解析不能のときの戻り先
-  ask_timeout_seconds: number; // モデルが ask と判定して人に回したあとの、承認待ちタイムアウト
-  ask_timeout_action: "allow" | "deny"; // 承認がタイムアウトしたあとの既定動作
+export interface InterceptPendingSummary {
+  count: number;
+  agent_names: string[];
 }
 
-// JudgeUsage。モデルによる最終承認（judge 経路）の累計 token 使用量と、直近 N 日の日次系列。
+// JudgeConfig: global config for model-fallback approval (the model decides only when no intercept rule matches).
+export interface JudgeConfig {
+  enabled: boolean;
+  profile_id: number; // 0 = follow the active/default profile
+  prompt: string; // decision prompt; when unset, GET backfills the full built-in template
+  timeout_seconds: number; // timeout for each model approval call
+  retry_count: number; // extra retries after an approval failure, 0 = no retry
+  retry_interval_ms: number; // approval retry interval (ms), 0 = retry immediately
+  fail_action: "allow" | "ask" | "deny"; // fallback when the model errors/times out or returns an unparseable result
+  ask_timeout_seconds: number; // approval wait timeout after the model decides ask and it is escalated to a human
+  ask_timeout_action: "allow" | "deny"; // default action after the approval timeout
+  incomplete_script_action: "ask" | "model"; // when the script snapshot is incomplete: manual review or continue with model review
+  confidence_threshold: number; // hand over to a human when Jev confidence is below this value
+}
+
+// JudgeUsage: cumulative token usage for model-fallback approval (judge channel) + the last N days' daily series.
 export interface JudgeDayUsage {
   date: string; // YYYY-MM-DD (UTC)
   calls: number;
@@ -1350,7 +1509,10 @@ export interface JudgeUsage {
 
 export interface InterceptApprovalFilter {
   status?: InterceptPending["status"];
-  decision_source?: "rule" | "model" | "unknown";
+  decision_source?: "rule" | "model" | "manual" | "unknown";
+  q?: string;
+  from?: string;
+  to?: string;
 }
 
 // InterceptApprovalRow enriches InterceptPending with conversation/task and rule context.
@@ -1360,7 +1522,15 @@ export interface InterceptApprovalRow extends InterceptPending {
   rule_name: string; // "" if rule was deleted
 }
 
-// ── 資産同期 (ScopeSentry データソース) ──────────────────────────────────────────────
+export interface InterceptApprovalPage {
+  items: InterceptApprovalRow[];
+  total: number;
+  total_approximate?: boolean;
+  total_capped?: boolean;
+  has_more?: boolean;
+}
+
+// ---- Asset sync (ScopeSentry data source) ----
 export interface SSProject {
   id: string; // MongoDB ObjectID — used as filter.project
   name: string;
@@ -1401,7 +1571,7 @@ export interface CommandRecord {
   created_at: string;
 }
 
-// ツール1つの呼び出し統計（/commands/stats）。errors はそのうち失敗した回数。
+// Per-tool invocation stats (/commands/stats); errors is the number of failed calls.
 export interface ToolStat {
   tool: string;
   total: number;
@@ -1429,9 +1599,9 @@ export interface LLMRecordItem {
 export interface LLMRecordDetail extends LLMRecordItem {
   request_body: string;
   response_body: string;
-  // provider が実際に送受信した HTTP 原文。リクエストは buildBody() が送った完全な body（ツール
-  // schema を含む）。レスポンスは生の SSE フレーム。上の request_body/response_body は正規化ビューで、
-  // ツール schema と tool_use ブロックを捨てている。古い記録は空。
+  // HTTP payloads actually sent/received by the provider: request is the full body emitted by buildBody() (including tool
+  // schemas), response is the raw SSE frames. The request_body/response_body above are normalized views that drop
+  // tool schemas and tool_use blocks. Empty for old records.
   raw_request?: string;
   raw_response?: string;
 }
@@ -1445,6 +1615,17 @@ export interface LLMTask {
 // The exact JSON sent to the review model, retained for all model verdicts.
 export interface InterceptReviewInput {
   version: number;
+  script_capture_status?: "not_applicable" | "complete" | "incomplete";
+  script_files?: {
+    path: string;
+    source?: "file" | "command";
+    sha256?: string;
+    bytes?: number;
+    content?: string;
+    complete?: boolean;
+    truncated?: boolean;
+    read_error?: string;
+  }[];
   background?: {
     // worker_summary is retained only for immutable v2/v3 snapshots.
     source: "user_message" | "worker_summary";
@@ -1561,41 +1742,69 @@ export interface FindingTrafficDetail {
   response: EvidenceBodyPreview;
 }
 
-/** GET /api/update/check。現在のバージョンと GitHub の最新正式版との比較結果。 */
+export interface RepeaterSendRequest {
+  method: string;
+  http_version?: string;
+  url: string;
+  headers?: Record<string, string>;
+  body?: string;
+  timeout_ms?: number;
+  insecure_skip_verify?: boolean;
+  use_recording_proxy?: boolean;
+}
+
+export interface RepeaterSendResponse {
+  status: number;
+  status_text: string;
+  proto: string;
+  headers: Record<string, string[]>;
+  body: string;
+  body_truncated: boolean;
+  body_bytes: number;
+  elapsed_ms: number;
+  url: string;
+  error?: string;
+}
+
+export interface UpdateSettings {
+  proxy: string;
+}
+
+/** GET /api/update/check — comparison of the current version against the latest stable GitHub release. */
 export interface UpdateCheck {
-  /** いま動いているバージョン。開発ビルドは "dev"、または git describe の接尾辞付き。 */
+  /** Currently running version; dev builds are "dev" or git describe's suffixed form. */
   current: string;
-  /** 実行形態。docker では入れ替えはコンテナの書き込み層だけに効き、コンテナを作り直すとイメージのバージョンに戻る。 */
+  /** Run mode. Under docker, swapping files only affects the container's writable layer; rebuilding the container reverts to the image version. */
   mode: "docker" | "binary";
   os: string;
   arch: string;
   repo: string;
-  /** ロールバックできる前のバージョン（artex.old）があるか。 */
+  /** Whether there is a previous version available for rollback (artex.old). */
   has_backup: boolean;
-  /** 今回の起動時の自己アップデートの結論（入れ替え失敗、ロールバック済みなど）。何も無ければ空。 */
+  /** Result of the self-update bootstrap at this startup (install failed / rolled back, etc.); empty when nothing happened. */
   boot_notice?: string;
   rolled_back?: boolean;
-  /** GitHub の照会に失敗したときの理由。このときは下のフィールドは無い。 */
+  /** Reason given when querying GitHub fails; in that case none of the fields below are present. */
   error?: string;
   latest?: string;
   notes?: string;
   html_url?: string;
   published_at?: string;
-  /** 現在のプラットフォームに対応するリリースパッケージ名と、その Release が本当にそれを含むか。 */
+  /** Release asset name for the current platform, and whether that release actually includes it. */
   asset?: string;
   asset_available?: boolean;
   size?: number;
   has_update?: boolean;
-  /** 両方のバージョン番号を比較できるか。開発ビルドは false で、このときはワンクリック更新を無効にする。 */
+  /** Whether the two version numbers are comparable; false for dev builds, which disables one-click update. */
   comparable?: boolean;
-  /** comparable が false のときの説明。 */
+  /** Explanation when comparable is false. */
   reason?: string;
 }
 
-/** /api/update/stream が送る更新進捗の1件。 */
+/** One update progress event pushed by /api/update/stream. */
 export interface UpdateProgress {
   phase: "idle" | "downloading" | "verifying" | "extracting" | "staged" | "failed";
-  /** ダウンロード段階だけ意味がある（0-100）。それ以外の段階は -1。 */
+  /** Meaningful only during download (0-100); -1 in other phases. */
   percent: number;
   message: string;
   version?: string;
@@ -1609,4 +1818,191 @@ export interface InterceptExecution {
   session: string;
   seq: number;
   items: Activity[];
+}
+
+export interface FindingDistinctStats {
+  total: number;
+  reports: number;
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  unassessed: number;
+}
+export interface FindingCase {
+  id: string;
+  task_id: string | null;
+  title: string;
+  reason: string;
+  severity: Severity | "";
+  severity_reason: string;
+  report?: string;
+  version: number;
+  report_version: number;
+  active: boolean;
+  count: number;
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  created_at: string;
+}
+export interface FindingCaseListRow {
+  task_name?: string;
+  task_description?: string;
+  assets?: FindingAsset[];
+  asset_count?: number;
+  last_found_at?: string;
+  case?: FindingCase | null;
+  finding?: Finding;
+  matched_ids: number[];
+}
+export interface FindingCasePage {
+  matching_reports?: number;
+  items: FindingCaseListRow[];
+  total: number;
+  page: number;
+  page_size: number;
+  stats: FindingDistinctStats;
+}
+export interface FindingCaseEvent {
+  id: string;
+  action: string;
+  actor: string;
+  reason: string;
+  finding_ids: number[];
+  created_at: string;
+}
+export interface FindingCaseDetail {
+  case: FindingCase;
+  events: FindingCaseEvent[];
+}
+export interface FindingCaseReviewRun {
+  conversation_id: number;
+  task_id: string;
+  state: "queued" | "running" | "done" | "failed";
+  error: string;
+}
+
+export type IntelligenceKind = "credential" | "lead" | "sensitive_data";
+export interface CredentialAccount {
+  label?: string;
+  username?: string;
+  password?: string;
+  token?: string;
+  cookie?: string;
+  endpoint?: string;
+  protocol?: string;
+}
+export interface CredentialTraffic {
+  id: string;
+  url: string;
+  method: string;
+  status: number;
+  side: string;
+  excerpt: string;
+  accounts: number[];
+}
+export interface CredentialAnalysis {
+  state: "queued" | "processing" | "ready" | "error";
+  method?: "rules" | "agent";
+  accounts: CredentialAccount[] | null;
+  traffic: CredentialTraffic[] | null;
+  traffic_state: string;
+  traffic_note?: string;
+  note?: string;
+  error?: string;
+  model?: string;
+  input_tokens: number;
+  output_tokens: number;
+  processed_at?: string;
+}
+export interface CredentialTrafficDetail {
+  reference: CredentialTraffic;
+  req?: string;
+  resp?: string;
+  unavailable: boolean;
+}
+export interface TaskIntelligence {
+  credentials?: CredentialAnalysis;
+  source_session?: string;
+  id: number;
+  task_id: number;
+  node_id?: number;
+  kind: IntelligenceKind;
+  title: string;
+  content: string;
+  evidence: string;
+  confidence: "observed" | "inferred";
+  status: string;
+  asset_ids: number[];
+  worker: string;
+  created_at: string;
+  updated_at: string;
+  inherited: boolean;
+}
+export interface IntelligencePage {
+  credential_agent_enabled: boolean;
+  credential_traffic_binding: boolean;
+  items: TaskIntelligence[];
+  total: number;
+  counts: Record<IntelligenceKind, number>;
+  enabled: boolean;
+}
+
+// ---- outbound proxy connectivity test (POST /api/settings/proxy/test) ----
+export interface EgressProbeResult {
+  ok: boolean;
+  exit_ip?: string;
+  via?: "direct" | "http" | "https" | "socks5";
+  via_label?: string;
+  latency_ms: number;
+  error?: string;
+  // Per-address details: distinguishes "cannot reach the proxy" from "proxy reachable but no outbound access".
+  probes: {
+    url: string;
+    ok: boolean;
+    ip?: string;
+    latency_ms: number;
+    error?: string;
+  }[];
+}
+
+// One row of the report: ① direct / ② via the global proxy.
+export interface EgressCheck {
+  key: "direct" | "global";
+  label: string;
+  path?: string;
+  skipped?: boolean;
+  skip_reason?: string;
+  skip_code?: string;
+  result: EgressProbeResult;
+}
+
+export interface EgressReport {
+  ok: boolean;
+  capture: boolean;
+  configured: string;
+  // agent_proxy is the proxy address Agents actually use: with capture on it is the traffic-capture
+  // address, not the value in the field.
+  agent_proxy: string;
+  checks: EgressCheck[];
+  warnings?: string[];
+  warning_details?: { code: string; params?: Record<string, unknown>; message: string }[];
+}
+
+// Task-relative, read-only file browser.
+export interface TaskFileEntry extends WorkspaceEntry {
+  symlink: boolean;
+  intent_id?: number;
+  intent_title?: string;
+  intent_state?: string;
+}
+export interface TaskFileListing {
+  path: string;
+  entries: TaskFileEntry[];
+  total: number;
+  size: number;
+  truncated: boolean;
+  missing: boolean;
 }

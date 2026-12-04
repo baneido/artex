@@ -9,33 +9,33 @@ import (
 	"time"
 )
 
-// このファイルは配信タスクの取得と状態遷移である。
+// This file handles claiming delivery jobs and their state transitions.
 //
-// 取得は長いトランザクションではなく「リース」を使う。行を sending にし、next_attempt_at を未来へ動かして
-// リース期限にする。トランザクションをコミットしてからネットワーク配信を行う。配信中はデータベースのロックを持たない。
-// ネットワーク要求は数秒かかることがある（クライアントのタイムアウトは 15 秒）。行ロックを持ったままだと、同じ DB のほかの書き込みが遅くなる。
+// Claiming uses a "lease" rather than a long transaction: the row is set to sending and next_attempt_at is pushed into the
+// future as the lease expiry, and the network delivery happens after the transaction commits. No database lock is held during delivery -
+// a network request can take seconds (the client timeout is 15 seconds), and holding row locks that long would drag down other writes to the same database.
 //
-// 代償は、配信の途中でプロセスが落ちると行が sending のまま残ることである。これは**自分で回復できる**。リース期限後は
-// next_attempt_at が過去になり、次の取得が同じ行を再び拾う（取得条件の
-// state IN ('pending','sending') を参照）。再試行回数は取得の時点で +1 済みなので、クラッシュが
-// 無限の再試行にはならない。MaxNotifyAttempts 回を使い切ると failed になり、人手の対応を待つ。
+// The cost is that if the process crashes mid-delivery the row stays in sending. This is **self-healing**: once the lease expires
+// next_attempt_at falls into the past and the next claim round picks the same row up again (see
+// state IN ('pending','sending') in the claim condition). The attempt counter is already incremented at claim time, so a crash cannot cause
+// infinite retries - after MaxNotifyAttempts chances the row lands in failed and waits for manual handling.
 
-// MaxNotifyAttempts は配信 1 件の最大試行回数である（初回を含む）。
-// 配信エンジンではなくここに置く。これは状態機械自身の方針で、エンジンは実行するだけである。
+// MaxNotifyAttempts is the maximum number of attempts for one delivery (including the first).
+// It is defined here rather than in the delivery engine: it is the state machine's own policy, the engine merely executes it.
 const MaxNotifyAttempts = 3
 
-// MaxDigestBatchSize は、1 つのまとめバッチが一度に束ねる配信の上限である。
+// MaxDigestBatchSize is the maximum number of deliveries merged into a single digest batch.
 //
-// 理由は資源である。1 つのまとめ周期で数万件の脆弱性を拾うことがある（あり得る。全量スキャン 1 回で
-// そうなる）。上限が無いと、取得が全行をメモリへ読み、1 通の長すぎるメッセージに描画し、
-// チャネルの長さ上限で大半を切る。メモリを無駄にし、切れた脆弱性を**黙って失う**。
-// 上限を置くと、超えた分は DB に残って次のバッチになり、次の周期で自然に送られる。失われない。
+// The reason is resources: if one digest period turns up tens of thousands of findings (entirely possible - a single full scan
+// can do it), an unbounded claim would read every row into memory and render one enormous message,
+// most of which the channel's length limit would cut off - wasting memory and **silently losing** the findings that were cut.
+// With a bound, the excess stays in the database as the next batch and goes out naturally in the next period; nothing is lost.
 //
-// 500 にした根拠は、メッセージへ描画したあとも企業 WeChat の 4096 バイト上限の中で「まだ内容が読める」規模だからである。
-// これより大きくしても、切断がより後ろで起きるだけである。
+// Why 500: it is the order of magnitude that, once rendered, still leaves "something readable" within WeCom's 4096-byte limit;
+// anything larger only moves the truncation point further back.
 const MaxDigestBatchSize = 500
 
-// NotificationDelivery は配信タスク 1 件で、描画に必要なチャネル設定とイベントのスナップショットを含む。
+// NotificationDelivery is one delivery job, including the channel configuration and event snapshot needed for rendering.
 type NotificationDelivery struct {
 	ID            int64           `json:"id"`
 	EventID       int64           `json:"event_id"`
@@ -48,12 +48,12 @@ type NotificationDelivery struct {
 	CreatedAt     time.Time       `json:"created_at"`
 	SentAt        *time.Time      `json:"sent_at,omitempty"`
 	Snapshot      json.RawMessage `json:"snapshot,omitempty"`
-	// 一緒に読む描画コンテキスト。JSON には入れない（DTO は server 層が組み立てる）。
+	// Jointly loaded rendering context, not serialized to JSON (the server layer assembles the DTO).
 	Channel *NotificationChannel `json:"-"`
-	// FindingID と EventKind はイベントから渡す。履歴一覧から脆弱性の詳細へ直接移るためである。
+	// FindingID/EventKind come from the event so the history list can jump straight to the finding detail.
 	FindingID int64  `json:"finding_id,string"`
 	EventKind string `json:"event_kind"`
-	// ChannelName と ChannelKind は一覧表示用の重複フィールドで、画面の 2 度目の照会を省く。
+	// ChannelName/ChannelKind are redundant fields for list display, saving the frontend a second query.
 	ChannelName string `json:"channel_name"`
 	ChannelKind string `json:"channel_kind"`
 }
@@ -61,8 +61,8 @@ type NotificationDelivery struct {
 const notificationDeliveryCols = `d.id, d.event_id, d.channel_id, d.state, d.attempts, d.next_attempt_at,
        d.last_error, d.batch_id, d.created_at, d.sent_at`
 
-// joinedDeliveryQuery は配信行の統一した読み取り形である。配信、イベントのスナップショット、チャネル設定。
-// メッセージを 1 通描画するには 3 つとも要る。分けて読むと往復が 3 回になる。
+// joinedDeliveryQuery is the uniform read shape for delivery rows: delivery + event snapshot + channel configuration.
+// Rendering a message needs all three; querying them separately would cost three round trips.
 const joinedDeliveryQuery = `SELECT ` + notificationDeliveryCols + `,
        e.snapshot, e.kind, e.finding_id,
        c.id, c.name, c.kind, c.enabled, c.config, c.mode, c.filter, c.rate_per_min
@@ -103,24 +103,24 @@ func scanNotificationDelivery(sc interface{ Scan(...any) error }) (*Notification
 	return &dl, nil
 }
 
-// claimQuery は取得 1 回を表す。先に sel で候補を選んでロックし、sending にして
-// リースを延ばす。sel の中の lease の位置は、呼び出し側が $n のプレースホルダを置き、自分で引数を渡す。
+// claimQuery describes one claim: first select and lock the candidates via sel, then set them to sending and
+// extend the lease. The lease position in sel is a $n placeholder supplied by the caller, who also passes the argument.
 type claimQuery struct {
 	sql  string
 	args []any
 }
 
-// ClaimRealtimeDeliveries は、あるチャネルの期限が来たリアルタイム配信を、最大 limit 件取得する。
+// ClaimRealtimeDeliveries claims a batch of due realtime deliveries for one channel, at most limit rows.
 //
-// 意図的に**チャネル 1 つずつ**取得する。「全体から一括で取って、送るものだけ選ぶ」にはしない。レート制限の門は配信エンジンがチャネルごとに
-// 持つ。先にこのチャネルが今ラウンドであと何件送れるかを知り、同じ数だけ取る。そうしないとレート制限が
-// 再試行回数を消費する。逆に先に取って捨てると、レート制限で止めた行はすでに attempts を 1 回数えており、
-// 3 回の予算が待ちだけで尽き、最後は failed になる。
+// Claiming is deliberately **per channel** rather than "claim a global batch and pick what to send": the rate gate is kept per channel
+// in the delivery engine, and only by first knowing how many this channel may still send this round and then claiming exactly that many rows
+// does rate limiting avoid burning retry attempts. Done the other way round (claim, then drop), rows blocked by the rate limit would already have one attempt counted,
+// the budget of 3 would be used up by pure waiting, and they would end in failed.
 //
-// 条件には「リース期限切れの sending」を含む。それがクラッシュ後の自己回復の着地点である。lease は 1 回の
-// 配信の最悪所要時間（チャネルの HTTP クライアントのタイムアウトは 15 秒）より明らかに大きくなければならない。そうでないと、同じ行を 2 つの dispatcher が
-// 同時に配信する。無効化したチャネルもここで止める。無効化は既存の配信を skipped にしているが、
-// ここでもう一度止めて、無効化と取得が同時に走ったときの取りこぼしを避ける。
+// The condition includes "sending with an expired lease" - that is where crash self-healing lands. lease must be clearly larger than the worst-case
+// duration of one delivery (the channel HTTP client timeout is 15 seconds), otherwise the same row would be delivered by two dispatchers
+// at once. Disabled channels are also excluded: the disable operation has already marked existing deliveries as skipped,
+// and this is a second guard against anything slipping through when disabling and claiming race.
 func (d *DB) ClaimRealtimeDeliveries(ctx context.Context, channelID int64, limit int, lease time.Duration) ([]*NotificationDelivery, error) {
 	if limit <= 0 {
 		return nil, nil
@@ -137,15 +137,15 @@ LIMIT $5`,
 	}, nil)
 }
 
-// DigestBatchDue は、そのチャネルが期限の来たバッチを溜めているかを報告する。未配信があり、かつ**最も古い 1 件**の
-// 経過時間がまとめ周期に達している。
+// DigestBatchDue reports whether the channel has accumulated a due batch: pending deliveries exist and the **oldest one**
+// has reached the age of the digest period.
 //
-// 判定は壁時計ではなく、最も古い配信の経過時間による。作りたてのチャネルが、正時への揃えだけで
-// 1 件だけの「まとめ」をすぐ出さず、長く滞留したバッチがもう 1 周むだに待たない。
+// The decision is based on the age of the oldest delivery rather than the wall clock: a freshly created channel will not, by aligning to the hour,
+// immediately emit a "digest" of a single item, and a long-backlogged batch does not wait another round for nothing.
 //
-// ClaimDigestBatch と分けるのは意味が違うからである。この関数は「送るべきか」だけに答える。
-// 取得はそのチャネルの未配信を**すべて**持っていく（経過時間が足りないものも含む）。そうしないと 1 周期が
-// 複数のメッセージに分かれ、まとめの意味が無くなる。
+// It is separate from ClaimDigestBatch because the semantics differ: this function only answers "should we send",
+// whereas the claim takes **all** pending rows of the channel (including those not yet old enough) - otherwise one period
+// would be split into several messages and the digest would be pointless.
 func (d *DB) DigestBatchDue(ctx context.Context, channelID int64, minAge time.Duration) (bool, error) {
 	var due bool
 	err := d.QueryRowContext(ctx, `SELECT EXISTS (
@@ -158,28 +158,28 @@ func (d *DB) DigestBatchDue(ctx context.Context, channelID int64, minAge time.Du
 	return due, err
 }
 
-// ClaimDigestBatch は、あるチャネルの今期限が来た未配信を、1 つのまとめバッチとして取得する。
-// 1 バッチは最大 MaxDigestBatchSize 件である。
+// ClaimDigestBatch claims the channel's currently due pending deliveries as one digest batch,
+// at most MaxDigestBatchSize rows per batch.
 //
-// 同じバッチの配信は batch_id を共有し、集合の最小 id をバッチ番号にする（安定し、読め、
-// 追加のシーケンスは要らない）。再試行では COALESCE で元のバッチ番号を残し、「この N 件は一緒に送った」が
-// 何度再試行しても成り立つようにする。
+// All deliveries in a batch share batch_id, using the smallest id in the set as the batch number (stable, readable,
+// no extra sequence needed). On retry COALESCE keeps the original batch number, so "these N were sent together"
+// still holds after several retries.
 //
-// ランダムではなく id の昇順で先頭 N 件を取る。最も早くできた配信を先に送り、滞留しても
-// 「新しい脆弱性が先に出て、古い脆弱性が永遠に後ろに残る」飢餓を起こさない。
+// The first N rows are taken in ascending id order rather than at random: the earliest deliveries go out first, so a backlog does not cause
+// the starvation of "new findings go first, old findings queue forever".
 func (d *DB) ClaimDigestBatch(ctx context.Context, channelID int64, limit int, lease time.Duration) ([]*NotificationDelivery, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
-	// limit は**メモリ上の上限**で、呼び出し側は MaxDigestBatchSize を渡す。ここでさらに挟み、
-	// より大きい値が入るのを防ぐ。
+	// limit is the **memory bound**; callers pass MaxDigestBatchSize, and it is clamped again here
+	// in case a caller passes a larger value.
 	//
-	// 「レート制限の枠」をバッチサイズとして受けないのは意図的である。レート制限の単位はメッセージ件数である。1 バッチは
-	// 1 通だけ送り、トークンを 1 つ消費する。差し引くのは server 層の takeTokens である。これは「1 バッチに何件の
-	// 脆弱性を入れるか」とは単位が違う。以前は rate_per_min を digest に効かせるため、毎ラウンドの
-	// 要求予算をバッチサイズとして渡していた。その結果、rate=20/min のチャネルは 1 バッチに脆弱性を 1 件しか入れず、
-	// digest はまとめの文面が付いたリアルタイム通知へ退化した。レート制限を変えるなら takeTokens の want を変える。
-	// ここは動かさない。
+	// The "rate-limit quota" is deliberately not accepted as the batch size: rate limiting counts messages - one batch sends
+	// one message and consumes one token, deducted by takeTokens in the server layer - which is a different dimension from "how many
+	// findings a batch holds". To make rate_per_min apply to digests, the per-round request budget was once passed in
+	// as the batch size, and as a result a channel with rate=20/min held just 1 finding per batch,
+	// degrading the digest into realtime push with digest wording. To change rate limiting, change the want of takeTokens;
+	// do not touch this.
 	if limit > MaxDigestBatchSize {
 		limit = MaxDigestBatchSize
 	}
@@ -206,14 +206,14 @@ WHERE id IN (`+ph+`)`, append([]any{batchID}, idArgs...)...)
 	return out, err
 }
 
-// claimDeliveries は「選択、sending にしてリースを延ばす、完全な行を読む」を、すべて 1 つのトランザクションで行う。
-// postClaim は任意の追加手順である（まとめバッチはここで batch_id を書く）。
+// claimDeliveries performs "select + set sending and extend lease + read the full rows", all in one transaction.
+// postClaim is an optional extra step (digest batches use it to write batch_id).
 func (d *DB) claimDeliveries(ctx context.Context, lease time.Duration, cq claimQuery, postClaim func(*sql.Tx, []int64) error) ([]*NotificationDelivery, error) {
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback() //nolint:errcheck // コミット成功後は no-op
+	defer tx.Rollback() //nolint:errcheck // no-op after a successful commit
 
 	ids, err := selectForClaim(ctx, tx, cq.sql, cq.args...)
 	if err != nil {
@@ -222,8 +222,8 @@ func (d *DB) claimDeliveries(ctx context.Context, lease time.Duration, cq claimQ
 	if len(ids) == 0 {
 		return nil, tx.Commit()
 	}
-	// sending にし、next_attempt_at を未来へ動かす。この未来の時刻がリース期限である。
-	// 「リース期限内」と「再試行時刻前」は同じ条件で表せる。列は増やさない。
+	// Set sending and push next_attempt_at into the future: that future moment is the lease expiry, so
+	// "lease not expired" and "not yet time to retry" share the same condition and no new column is needed.
 	ph, idArgs := placeholders(3, ids)
 	if _, err := tx.ExecContext(ctx, `UPDATE notification_deliveries
 SET state=$1, attempts=attempts+1, next_attempt_at=now()+make_interval(secs => $2)
@@ -278,7 +278,7 @@ func loadDeliveriesTx(ctx context.Context, tx *sql.Tx, ids []int64) ([]*Notifica
 	return out, rows.Err()
 }
 
-// MarkDeliveriesSent は配信の一群を配信済みにする。
+// MarkDeliveriesSent marks a batch of deliveries as delivered.
 func (d *DB) MarkDeliveriesSent(ctx context.Context, ids []int64) error {
 	ph, args := placeholders(2, ids)
 	if len(args) == 0 {
@@ -289,10 +289,10 @@ SET state=$1, sent_at=now(), last_error='' WHERE id IN (`+ph+`)`, append([]any{N
 	return err
 }
 
-// RescheduleDeliveries は配信の一群を pending に戻し、再試行時刻を後ろへずらす。
+// RescheduleDeliveries returns a batch of deliveries to pending and pushes back the retry time.
 //
-// 新しい中間状態を足さず pending に戻すのは、「残り何回か」を 1 か所だけで
-// 表すためである（MaxNotifyAttempts）。状態機械の分岐が再試行方針とともに膨らまない。
+// Returning to pending instead of introducing a new intermediate state keeps "how many chances are left" expressed
+// in one place only (MaxNotifyAttempts), so the state machine's branches do not grow with the retry policy.
 func (d *DB) RescheduleDeliveries(ctx context.Context, ids []int64, delay time.Duration, errMsg string) error {
 	ph, args := placeholders(4, ids)
 	if len(args) == 0 {
@@ -305,15 +305,15 @@ WHERE id IN (`+ph+`)`,
 	return err
 }
 
-// DeferDeliveries は配信の一群を pending に戻してすぐ再取得できるようにし、**取得時に数えた試行を取り消す**。
+// DeferDeliveries returns a batch of deliveries to pending, immediately claimable, and **undoes the attempt counted at claim time**.
 //
-// 用途は 1 つだけである。まとめメッセージをチャネルの長さ上限で分割して送るとき、この通に入らなかった項目は次のバッチへ残す。
-// それは失敗ではないので、再試行予算を消費してはならない。取得時に attempts は楽観的に +1 済みなので、
-// ここで戻す。戻さないと、500 件の滞留が 1 区切り 20 件で 25 区切りになり、
-// 末尾の項目は 3 区切り目で MaxNotifyAttempts により failed になる。それらは一度もエラーを出していない。
+// There is only one use: when a digest message is sent in segments under the channel's length limit, entries that did not fit stay for the next batch.
+// That is not a failure, so it must not consume the retry budget - attempts was already optimistically incremented at claim time
+// and must be decremented here. Otherwise a backlog of 500 would be cut into 25 segments of 20,
+// and the tail entries would be judged failed by MaxNotifyAttempts at the 3rd segment without ever having had an error.
 //
-// GREATEST(...,0) は、「手動再送で attempts を 0 にしたあとにここへ来る」場合を受ける。
-// カウントを負にしない。
+// GREATEST(...,0) covers the case "someone manually resent, resetting attempts to zero, and then got here again",
+// keeping the counter from going negative.
 func (d *DB) DeferDeliveries(ctx context.Context, ids []int64, reason string) error {
 	ph, args := placeholders(3, ids)
 	if len(args) == 0 {
@@ -326,9 +326,9 @@ WHERE id IN (`+ph+`)`,
 	return err
 }
 
-// FailDeliveries は配信の一群を最終失敗にし、配信履歴での手動再送を待つ。
+// FailDeliveries marks a batch of deliveries as finally failed, waiting for a manual resend from the delivery history.
 func (d *DB) FailDeliveries(ctx context.Context, ids []int64, errMsg string) error {
-	// プレースホルダは $3 から始まる。$1 は state、$2 は last_error である。
+	// Placeholders start at $3: $1 is state, $2 is last_error.
 	ph, args := placeholders(3, ids)
 	if len(args) == 0 {
 		return nil
@@ -338,9 +338,9 @@ func (d *DB) FailDeliveries(ctx context.Context, ids []int64, errMsg string) err
 	return err
 }
 
-// RetryNotificationDelivery は配信を 1 件手動で再送する。pending に戻し、再試行回数を 0 にし、
-// すぐに期限切れにする。回数を消すのは意図的である。人が「再送」を押すのは、前の失敗原因が処理済みという意味で、
-// 古い回数で制限する理由は無い。
+// RetryNotificationDelivery manually resends one delivery: reset to pending, zero the retry counter,
+// due immediately. Zeroing the counter is deliberate - a manual "resend" means the cause of the earlier failures has been dealt with,
+// and limiting it by the old count makes no sense.
 func (d *DB) RetryNotificationDelivery(ctx context.Context, id int64) error {
 	res, err := d.ExecContext(ctx, `UPDATE notification_deliveries
 SET state=$2, attempts=0, next_attempt_at=now(), last_error=''
@@ -349,12 +349,12 @@ WHERE id=$1 AND state IN ($3,$4)`, id, NotifyStatePending, NotifyStateFailed, No
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("配信 %d は存在しないか、現在の状態では再送できません", id)
+		return fmt.Errorf("delivery %d not found or its current state does not allow resending", id)
 	}
 	return nil
 }
 
-// NotificationDeliveryFilter は配信履歴の照会条件である。
+// NotificationDeliveryFilter holds the query conditions for the delivery history.
 type NotificationDeliveryFilter struct {
 	ChannelID int64
 	State     string
@@ -382,7 +382,7 @@ func (f NotificationDeliveryFilter) where() (string, []any) {
 	return " WHERE " + strings.Join(conds, " AND "), args
 }
 
-// ListNotificationDeliveries は配信履歴をページで返す。新しいものが先である。
+// ListNotificationDeliveries returns the delivery history page by page, newest first.
 func (d *DB) ListNotificationDeliveries(ctx context.Context, f NotificationDeliveryFilter, page, pageSize int) ([]*NotificationDelivery, int, error) {
 	if page < 1 {
 		page = 1
@@ -416,14 +416,14 @@ JOIN notification_events e ON e.id = d.event_id`+where, args...).Scan(&total); e
 	return out, total, rows.Err()
 }
 
-// truncateNotifyError はエラー情報を、列が受け付ける長さまで切る。チャネルの応答本文は長いことがある
-// （汎用 Webhook が自前のサービスに当たったときが特に長い）。切らないと履歴一覧のペイロードが膨らむ。
+// truncateNotifyError truncates the error message to a length the column accepts. Response bodies returned by channels can be long
+// (especially when a generic webhook hits a self-hosted service); without truncation the history list payload would bloat.
 func truncateNotifyError(msg string) string {
 	const max = 500
 	if len(msg) <= max {
 		return msg
 	}
-	// 文字境界まで戻し、UTF-8 の途中で切って画面が文字化けするのを避ける。
+	// Back off to a character boundary so half a UTF-8 character is not left behind to render as garbage in the frontend.
 	cut := max
 	for cut > 0 && !isUTF8Start(msg[cut]) {
 		cut--
@@ -433,8 +433,8 @@ func truncateNotifyError(msg string) string {
 
 func isUTF8Start(b byte) bool { return b&0xC0 != 0x80 }
 
-// placeholders は start から始まる $n のプレースホルダ列と対応する引数を作り、IN (...) に使う。
-// 例は start=3, ids=[7,8] で "$3,$4" と [7,8] になる。
+// placeholders builds the $n placeholder string starting at start plus the matching arguments, for use in IN (...).
+// For example start=3, ids=[7,8] → "$3,$4", [7,8].
 func placeholders(start int, ids []int64) (string, []any) {
 	ph := make([]string, 0, len(ids))
 	args := make([]any, 0, len(ids))

@@ -5,18 +5,18 @@ import (
 	"time"
 )
 
-// LLM の再試行方針。5 層の再試行の「回数と間隔」の全体設定。docs/LLM重试设计.md を参照。
-// settings 表の JSON 値 1 つに置く。マシン全体で 1 組の実行パラメータであり、これのために表は開かない。
-// 読み取りは組み込み既定で補う。キーが無い（新しい庫、または一度も設定していない）ときは、定数を直書きしていた頃と振る舞いが一致する。
+// LLM retry policy: the global "attempts + interval" configuration for the five retry layers; see the LLM retry design doc.
+// Stored as a single JSON value in the settings table -- it is one machine-wide runtime parameter and does not deserve its own table;
+// reads fall back to the built-in defaults, so when the key is missing (fresh database / never configured) the behaviour is identical to the hard-coded-constant era.
 
 const settingLLMRetryPolicy = "llm_retry_policy"
 
 // RetryRule is one layer's knob pair. The zero value means "unset":
 //
-//	Attempts   0 は組み込みの既定回数を使う。-1 はその層の再試行を閉じる。0 より大きければその値を使う
-//	IntervalMS 0 はその層の元の間隔方針を使う（通常は指数バックオフ）。0 より大きければ固定のミリ秒間隔にする
+//	Attempts   0 = use the built-in default count; -1 = disable this retry layer; >0 = use this value
+//	IntervalMS 0 = use the layer's original interval strategy (usually exponential backoff); >0 = use a fixed interval in milliseconds
 //
-// -1 は「明示的に閉じる」であり、「0 回」ではない。0 はすでに「未設定」が使っている。
+// -1 means "explicitly off" rather than "0 times", because 0 is already taken by "unset".
 type RetryRule struct {
 	Attempts   int `json:"attempts"`
 	IntervalMS int `json:"interval_ms"`
@@ -76,20 +76,20 @@ func (o RetryOverride) Clamped() RetryOverride {
 	return o
 }
 
-// LLMRetryPolicy holds the 5 層の retry configuration. Connect/Empty/Stream are the
+// LLMRetryPolicy holds the five-layer retry configuration. Connect/Empty/Stream are the
 // per-request layers (a profile may override them, see LLMProfile.Retry);
 // Breaker and Intent are process-wide by nature and live only here.
 type LLMRetryPolicy struct {
-	// Connect。SDK の接続再試行（接続リセット、タイムアウト、429、5xx。ストリーム開始前）。既定は 3 回、指数バックオフ。
+	// Connect: SDK connection retry (connection reset / timeout / 429 / 5xx, before the stream starts). Default 3 attempts, exponential backoff.
 	Connect RetryRule `json:"connect"`
-	// Empty。SDK の空応答の再試行（完了したが content block が無い。openai 形式だけ）。既定は 2 回、指数バックオフ。
+	// Empty: SDK empty-response retry (completed but no content block, openai format only). Default 2 attempts, exponential backoff.
 	Empty RetryRule `json:"empty"`
-	// Stream。同じ provider の安全窓の再試行（出力を渡す前の、切れたストリームの再送）。既定は 2 回、0.5 秒から指数（上限 4 秒）。
+	// Stream: same-provider safe-window retry (replay after a stream drop before any output was delivered). Default 2 attempts, exponential from 0.5s (capped at 4s).
 	Stream RetryRule `json:"stream"`
-	// Breaker。ポーリングのサーキットブレーカ。Attempts は、連続した瞬間失敗がこの回数で遮断する（既定 3。-1 は瞬間失敗では遮断しない。
-	// 残高不足や鍵の失効のような硬い失敗は、すぐに遮断する）。IntervalMS は固定の冷却時間（0 は既定の 1/5/30 分の段階）。
+	// Breaker: failover circuit breaker. Attempts = number of consecutive transient failures that trip the breaker (default 3; -1 = transient failures never trip it,
+	// hard failures such as insufficient balance / invalid key still trip it immediately); IntervalMS = fixed cooldown duration (0 = default 1/5/30min ladder).
 	Breaker RetryRule `json:"breaker"`
-	// Intent。worker が model_error で終わったあとの、インテント全体の再実行。既定は 2 回、固定 3 秒。
+	// Intent: rerun of the whole intent after a worker ends with model_error. Default 2 attempts, fixed 3s.
 	Intent RetryRule `json:"intent"`
 }
 

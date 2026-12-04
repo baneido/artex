@@ -14,23 +14,28 @@ import (
 	"unicode/utf8"
 )
 
-// singleMsg は、引用符と改行を含む 1 件のメッセージを作ります。タイトルと要約に `"` と `\n` を意図して入れます。
-// テンプレートの埋め込みが、不正な JSON を最も出しやすい入力です。
+// singleMsg builds a single-item message with quotes and a newline. The title/summary
+// deliberately contain `"` and `\n`: that is exactly the input for which template
+// interpolation most easily produces invalid JSON.
 func singleMsg() Message {
 	return Message{
 		Items: []Item{{
 			FindingID: 42,
-			Name:      `ログイン箇所の "SQLインジェクション" リスク`,
-			VulnClass: "SQLインジェクション",
+			Name:      `Login "SQL injection" risk`,
+			VulnClass: "SQL injection",
 			Severity:  "high",
-			Summary:   "パラメータ id\n未フィルタのため注入",
+			Summary:   "parameter id\nnot filtered, leading to injection",
 			Assets:    []string{"a.example.com", "b.example.com"},
 			DetailURL: "https://artex.local/function/findings/detail?id=42",
 		}},
 	}
 }
 
-// batchMsg は、まとめ用のメッセージを作ります。名前の「漏洞」は、マルチバイトで長さ上限を超えるためのフィクスチャです。
+// batchMsg builds a digest (batch) message.
+//
+// The Chinese names/summaries are intentional and must stay: the byte-limit and
+// rune-limit packing/truncation tests (WeCom, Telegram, pack_test.go) rely on
+// multi-byte CJK content, and pack_test.go matches on the "漏洞N" names.
 func batchMsg(n int) Message {
 	m := Message{Batch: true, WindowMinutes: 30, HomeURL: "https://artex.local/function/findings"}
 	for i := 0; i < n; i++ {
@@ -46,7 +51,8 @@ func batchMsg(n int) Message {
 	return m
 }
 
-// capturePost は仮の受信端を立て、受け取った本文とヘッダーを断言関数へ渡します。
+// capturePost starts a fake receiver and passes the received request body and
+// headers back to the assertion function.
 func capturePost(t *testing.T, respBody string, assert func(t *testing.T, body map[string]any, r *http.Request)) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -54,7 +60,7 @@ func capturePost(t *testing.T, respBody string, assert func(t *testing.T, body m
 		var body map[string]any
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &body); err != nil {
-				t.Errorf("リクエスト本文が正当な JSON ではありません: %v\n原文: %s", err, raw)
+				t.Errorf("request body is not valid JSON: %v\nraw: %s", err, raw)
 			}
 		}
 		if assert != nil {
@@ -70,46 +76,47 @@ func capturePost(t *testing.T, respBody string, assert func(t *testing.T, body m
 func TestDingTalkSendsActionCardWhenLinkPresent(t *testing.T) {
 	srv := capturePost(t, `{"errcode":0,"errmsg":"ok"}`, func(t *testing.T, body map[string]any, _ *http.Request) {
 		if body["msgtype"] != "actionCard" {
-			t.Fatalf("戻りリンクがあるときは actionCard を送る必要があります。実際は %v です", body["msgtype"])
+			t.Fatalf("with a deep link an actionCard should be sent, got %v", body["msgtype"])
 		}
 		card, _ := body["actionCard"].(map[string]any)
 		if card["singleURL"] != "https://artex.local/function/findings/detail?id=42" {
-			t.Errorf("戻りリンクが失われています: %v", card["singleURL"])
+			t.Errorf("deep link lost: %v", card["singleURL"])
 		}
 	})
 	if _, err := (dingTalkChannel{}).Send(context.Background(), map[string]any{"webhook": srv.URL}, singleMsg()); err != nil {
-		t.Fatalf("配信に失敗しました: %v", err)
+		t.Fatalf("delivery failed: %v", err)
 	}
 }
 
 func TestDingTalkFallsBackToMarkdownForBatch(t *testing.T) {
 	srv := capturePost(t, `{"errcode":0,"errmsg":"ok"}`, func(t *testing.T, body map[string]any, _ *http.Request) {
 		if body["msgtype"] != "markdown" {
-			t.Fatalf("まとめメッセージは markdown を送る必要があります。実際は %v です", body["msgtype"])
+			t.Fatalf("a digest message should be sent as markdown, got %v", body["msgtype"])
 		}
 		md, _ := body["markdown"].(map[string]any)
-		if !strings.Contains(md["text"].(string), "直近 30 分") {
-			t.Errorf("まとめ本文に時間窓がありません: %v", md["text"])
+		if !strings.Contains(md["text"].(string), "last 30 minutes") {
+			t.Errorf("digest body is missing the time window: %v", md["text"])
 		}
 	})
 	if _, err := (dingTalkChannel{}).Send(context.Background(), map[string]any{"webhook": srv.URL}, batchMsg(3)); err != nil {
-		t.Fatalf("配信に失敗しました: %v", err)
+		t.Fatalf("delivery failed: %v", err)
 	}
 }
 
-// TestDingTalkBusinessErrorIsPermanent は「HTTP 200 でも errcode が 0 でない」判定を固定します。
-// errcode を見ないと、配信失敗を成功と記録します。国内の IM プラットフォームに共通する落とし穴です。
+// TestDingTalkBusinessErrorIsPermanent pins the "HTTP 200 but errcode non-zero"
+// classification. Not checking errcode would record a failed delivery as a
+// success -- a pitfall shared by all the Chinese IM platforms.
 func TestDingTalkBusinessErrorIsPermanent(t *testing.T) {
 	srv := capturePost(t, `{"errcode":310000,"errmsg":"keywords not in content"}`, nil)
 	_, err := (dingTalkChannel{}).Send(context.Background(), map[string]any{"webhook": srv.URL}, singleMsg())
 	if err == nil {
-		t.Fatal("errcode が 0 でないときはエラーになる必要があります")
+		t.Fatal("a non-zero errcode should produce an error")
 	}
 	if !IsPermanent(err) {
-		t.Fatalf("キーワード不一致は設定の誤りです。永久失敗である必要があります。実際は %v です", err)
+		t.Fatalf("a keyword mismatch is a configuration error and should be marked as a permanent failure, got %v", err)
 	}
 	if !strings.Contains(err.Error(), "310000") {
-		t.Errorf("エラー情報にプラットフォームのエラーコードが必要です。実際は %v です", err)
+		t.Errorf("the error message should carry the platform error code, got %v", err)
 	}
 }
 
@@ -120,19 +127,19 @@ func TestWeComTruncatesCJKWithinByteLimit(t *testing.T) {
 		content, _ := md["content"].(string)
 		contentLen = len(content)
 		if !utf8.ValidString(content) {
-			t.Fatal("切り詰め後が正当な UTF-8 ではありません。企業 WeChat はメッセージ全体を拒否します")
+			t.Fatal("not valid UTF-8 after truncation -- WeCom would reject the whole message")
 		}
 	})
-	// 十分に長い中国語のまとめを作ります。4096 バイトを必ず超えます。
+	// Build a Chinese digest long enough that it is guaranteed to exceed 4096 bytes.
 	m := batchMsg(200)
 	if _, err := (weComChannel{}).Send(context.Background(), map[string]any{"webhook": srv.URL}, m); err != nil {
-		t.Fatalf("配信に失敗しました: %v", err)
+		t.Fatalf("delivery failed: %v", err)
 	}
 	if contentLen > weComMarkdownLimit {
-		t.Fatalf("本文は %d バイトで、企業 WeChat の上限 %d を超えています", contentLen, weComMarkdownLimit)
+		t.Fatalf("body of %d bytes exceeds the WeCom limit %d", contentLen, weComMarkdownLimit)
 	}
 	if contentLen == 0 {
-		t.Fatal("本文が空です")
+		t.Fatal("body is empty")
 	}
 }
 
@@ -140,13 +147,13 @@ func TestWeComRateLimitIsRetryableButKeyErrorIsPermanent(t *testing.T) {
 	limited := capturePost(t, `{"errcode":45009,"errmsg":"api freq out of limit"}`, nil)
 	_, err := (weComChannel{}).Send(context.Background(), map[string]any{"webhook": limited.URL}, singleMsg())
 	if err == nil || IsPermanent(err) {
-		t.Fatalf("45009 はローリングウィンドウの制限です。再試行できる必要があります。実際は %v です", err)
+		t.Fatalf("45009 is rolling-window rate limiting and should be retryable, got %v", err)
 	}
 
 	badKey := capturePost(t, `{"errcode":93000,"errmsg":"invalid webhook url"}`, nil)
 	_, err = (weComChannel{}).Send(context.Background(), map[string]any{"webhook": badKey.URL}, singleMsg())
 	if err == nil || !IsPermanent(err) {
-		t.Fatalf("93000 は key が無効です。再試行では直りません。永久失敗である必要があります。実際は %v です", err)
+		t.Fatalf("93000 means the key is invalid, retrying will not heal it, so it should be a permanent failure, got %v", err)
 	}
 }
 
@@ -154,18 +161,20 @@ func TestFeishuCardStructureAndSign(t *testing.T) {
 	const secret = "SECtest123"
 	srv := capturePost(t, `{"code":0,"msg":"success"}`, func(t *testing.T, body map[string]any, _ *http.Request) {
 		if body["msg_type"] != "interactive" {
-			t.Fatalf("対話式カードを送る必要があります。実際は %v です", body["msg_type"])
+			t.Fatalf("an interactive card should be sent, got %v", body["msg_type"])
 		}
 		card, _ := body["card"].(map[string]any)
 		header, _ := card["header"].(map[string]any)
 		if header["template"] != "orange" {
-			t.Errorf("high の配色は orange である必要があります。実際は %v です", header["template"])
+			t.Errorf("high severity should use the orange color, got %v", header["template"])
 		}
-		// secret があるときは署名パラメータが必要です。無いと Feishu は 19021 で拒否します。
+		// When a secret is configured the signing parameters are mandatory,
+		// otherwise Feishu rejects the message with 19021.
 		if body["sign"] == nil || body["timestamp"] == nil {
-			t.Fatalf("署名パラメータがありません: %v", body)
+			t.Fatalf("missing signing parameters: %v", body)
 		}
-		// カードの要素にボタンが 1 つあり、その url は脆弱性の詳細を指します。
+		// The card elements should include a button whose url points to the
+		// finding details.
 		elements, _ := card["elements"].([]any)
 		foundButton := false
 		for _, e := range elements {
@@ -182,23 +191,23 @@ func TestFeishuCardStructureAndSign(t *testing.T) {
 			}
 		}
 		if !foundButton {
-			t.Fatal("カードに、詳細ページを指すボタンがありません")
+			t.Fatal("the card has no button pointing to the details page")
 		}
 	})
 	cfg := map[string]any{"webhook": srv.URL, "secret": secret}
 	if _, err := (feishuChannel{}).Send(context.Background(), cfg, singleMsg()); err != nil {
-		t.Fatalf("配信に失敗しました: %v", err)
+		t.Fatalf("delivery failed: %v", err)
 	}
 }
 
 func TestFeishuWithoutSecretOmitsSign(t *testing.T) {
 	srv := capturePost(t, `{"code":0,"msg":"success"}`, func(t *testing.T, body map[string]any, _ *http.Request) {
 		if body["sign"] != nil || body["timestamp"] != nil {
-			t.Fatalf("secret が無いときは署名パラメータを付けてはいけません: %v", body)
+			t.Fatalf("signing parameters should not be present when no secret is configured: %v", body)
 		}
 	})
 	if _, err := (feishuChannel{}).Send(context.Background(), map[string]any{"webhook": srv.URL}, singleMsg()); err != nil {
-		t.Fatalf("配信に失敗しました: %v", err)
+		t.Fatalf("delivery failed: %v", err)
 	}
 }
 
@@ -207,27 +216,28 @@ func TestTelegramEscapesHTMLInUntrustedContent(t *testing.T) {
 	srv := capturePost(t, `{"ok":true}`, func(t *testing.T, body map[string]any, _ *http.Request) {
 		text, _ = body["text"].(string)
 		if body["parse_mode"] != "HTML" {
-			t.Fatalf("HTML の解析モードである必要があります。実際は %v です", body["parse_mode"])
+			t.Fatalf("HTML parse mode should be used, got %v", body["parse_mode"])
 		}
 	})
 	m := Message{Items: []Item{{
 		Severity: "high",
-		// タイトルと要約は、対象やモデルの出力から来ます。信頼できない内容です。
+		// The title and summary come from the target under test / model output and
+		// are untrusted content.
 		Name:    `<script>alert(1)</script>`,
 		Summary: "a & b < c",
 	}}}
 	if _, err := (telegramChannel{}).Send(context.Background(),
 		map[string]any{"bot_token": "tok", "chat_id": "1", "base_url": srv.URL}, m); err != nil {
-		t.Fatalf("配信に失敗しました: %v", err)
+		t.Fatalf("delivery failed: %v", err)
 	}
 	if strings.Contains(text, "<script>") {
-		t.Fatalf("HTML がエスケープされていません。注入できます: %q", text)
+		t.Fatalf("HTML not escaped, injection is possible: %q", text)
 	}
 	if !strings.Contains(text, "&lt;script&gt;") {
-		t.Fatalf("エスケープ後のエンティティが必要です。実際は %q です", text)
+		t.Fatalf("expected the escaped entities, got %q", text)
 	}
 	if !strings.Contains(text, "a &amp; b") {
-		t.Fatalf("& がエスケープされていません。実際は %q です", text)
+		t.Fatalf("& not escaped, got %q", text)
 	}
 }
 
@@ -236,61 +246,63 @@ func TestTelegramErrorClassification(t *testing.T) {
 	_, err := (telegramChannel{}).Send(context.Background(),
 		map[string]any{"bot_token": "tok", "chat_id": "1", "base_url": rateLimited.URL}, singleMsg())
 	if err == nil || IsPermanent(err) {
-		t.Fatalf("429 は再試行できる必要があります。実際は %v です", err)
+		t.Fatalf("429 should be retryable, got %v", err)
 	}
 
 	forbidden := capturePost(t, `{"ok":false,"error_code":403,"description":"bot was blocked by the user"}`, nil)
 	_, err = (telegramChannel{}).Send(context.Background(),
 		map[string]any{"bot_token": "tok", "chat_id": "1", "base_url": forbidden.URL}, singleMsg())
 	if err == nil || !IsPermanent(err) {
-		t.Fatalf("403 は設定の問題です。永久失敗である必要があります。実際は %v です", err)
+		t.Fatalf("403 is a configuration problem and should be a permanent failure, got %v", err)
 	}
 }
 
 func TestWebhookDefaultTemplateProducesValidJSON(t *testing.T) {
-	// 既定テンプレートがある理由です。タイトルに引用符と改行があると、素朴な
-	// `"title": "{{.Title}}"` は不正な JSON を出します。{{json .}} は出しません。
+	// This is the reason the default template exists: when the title contains quotes
+	// and newlines, any naive `"title": "{{.Title}}"` style produces invalid JSON.
+	// Only {{json .}} does not.
 	srv := capturePost(t, `{"ok":true}`, func(t *testing.T, body map[string]any, _ *http.Request) {
-		if body["title"] != `[🟠 高] ログイン箇所の "SQLインジェクション" リスク` {
-			t.Errorf("タイトルが正しく戻っていません: %v", body["title"])
+		if body["title"] != `[🟠 High] Login "SQL injection" risk` {
+			t.Errorf("title not restored correctly: %v", body["title"])
 		}
 		items, _ := body["items"].([]any)
 		if len(items) != 1 {
-			t.Fatalf("items の数は 1 である必要があります。実際は %d です", len(items))
+			t.Fatalf("items should have 1 entry, got %d", len(items))
 		}
 		it, _ := items[0].(map[string]any)
-		if it["summary"] != "パラメータ id\n未フィルタのため注入" {
-			t.Errorf("要約が正しく戻っていません: %v", it["summary"])
+		if it["summary"] != "parameter id\nnot filtered, leading to injection" {
+			t.Errorf("summary not restored correctly: %v", it["summary"])
 		}
-		// 数値は JSON の数値である必要があります。文字列になってはいけません（json:"...,string" のような書き方が、この落とし穴に入ります）。
+		// Numbers must be JSON numbers rather than strings (styles like
+		// json:"...,string" fall into this trap).
 		if _, ok := it["finding_id"].(float64); !ok {
-			t.Errorf("finding_id は数値である必要があります。実際は %T です", it["finding_id"])
+			t.Errorf("finding_id should be a number, got %T", it["finding_id"])
 		}
 	})
 	if _, err := (webhookChannel{}).Send(context.Background(), map[string]any{"url": srv.URL}, singleMsg()); err != nil {
-		t.Fatalf("配信に失敗しました: %v", err)
+		t.Fatalf("delivery failed: %v", err)
 	}
 }
 
 func TestWebhookCustomTemplateAndHeaders(t *testing.T) {
 	srv := capturePost(t, `{"ok":true}`, func(t *testing.T, body map[string]any, r *http.Request) {
 		if r.Header.Get("X-Token") != "s3cret" {
-			t.Errorf("独自ヘッダーが失われています: %v", r.Header)
+			t.Errorf("custom header lost: %v", r.Header)
 		}
-		if body["msg"] != "3 件" {
-			t.Errorf("独自テンプレートの描画が違います: %v", body["msg"])
+		if body["msg"] != "3 items" {
+			t.Errorf("custom template rendered incorrectly: %v", body["msg"])
 		}
 		if body["first"] != "漏洞1" {
-			t.Errorf("range の取り出しが違います: %v", body["first"])
+			t.Errorf("range extraction is wrong: %v", body["first"])
 		}
 	})
 	cfg := map[string]any{
 		"url":           srv.URL,
 		"headers":       map[string]any{"X-Token": "s3cret"},
-		"body_template": `{"msg": {{json (printf "%d 件" .Count)}}, "first": {{json (index .Items 0).Name}}}`,
+		"body_template": `{"msg": {{json (printf "%d items" .Count)}}, "first": {{json (index .Items 0).Name}}}`,
 	}
 	if _, err := (webhookChannel{}).Send(context.Background(), cfg, batchMsg(3)); err != nil {
-		t.Fatalf("配信に失敗しました: %v", err)
+		t.Fatalf("delivery failed: %v", err)
 	}
 }
 
@@ -298,7 +310,7 @@ func TestWebhookRejectsNonJSONRenderResult(t *testing.T) {
 	cfg := map[string]any{"url": "https://example.com/hook", "body_template": `not json at all`}
 	_, err := (webhookChannel{}).Send(context.Background(), cfg, singleMsg())
 	if err == nil || !IsPermanent(err) {
-		t.Fatalf("描画結果が JSON でないときは永久失敗である必要があります（テンプレートの誤りで、再試行は無意味です）。実際は %v です", err)
+		t.Fatalf("a non-JSON render result should be a permanent failure (the template is wrong, retrying is useless), got %v", err)
 	}
 }
 
@@ -311,7 +323,7 @@ func TestWebhookValidateCatchesBadConfigEarly(t *testing.T) {
 	}
 	for i, cfg := range bad {
 		if err := (webhookChannel{}).Validate(cfg); err == nil {
-			t.Errorf("%d 組目の設定は拒否される必要があります: %v", i, cfg)
+			t.Errorf("config #%d should be rejected: %v", i, cfg)
 		}
 	}
 }
@@ -319,48 +331,52 @@ func TestWebhookValidateCatchesBadConfigEarly(t *testing.T) {
 func TestEmailMessageIsWellFormed(t *testing.T) {
 	msg, err := buildEmailMessage("artex@example.com", []string{"a@example.com", "b@example.com"}, singleMsg())
 	if err != nil {
-		t.Fatalf("メールの組み立てに失敗しました: %v", err)
+		t.Fatalf("failed to assemble the email: %v", err)
 	}
 	if !strings.HasPrefix(msg, "From: artex@example.com\r\n") {
-		t.Fatalf("From ヘッダーが違います:\n%s", msg)
+		t.Fatalf("From header is wrong:\n%s", msg)
 	}
 	if !strings.Contains(msg, "To: a@example.com, b@example.com\r\n") {
-		t.Fatalf("To ヘッダーが違います:\n%s", msg)
+		t.Fatalf("To header is wrong:\n%s", msg)
 	}
-	// 日本語の件名は RFC 2047 でエンコードします。しないと、クライアントは文字化けして表示します。
+	// A non-ASCII subject (the severity emoji here) must be RFC 2047 encoded,
+	// otherwise clients display it as garbled text.
 	if !strings.Contains(msg, "Subject: =?utf-8?") {
-		t.Fatalf("件名が RFC 2047 でエンコードされていません:\n%s", msg)
+		t.Fatalf("subject is not RFC 2047 encoded:\n%s", msg)
 	}
 	if dec, err := new(mime.WordDecoder).DecodeHeader(mustExtractHeader(t, msg, "Subject")); err != nil {
-		t.Fatalf("件名をデコードできません: %v", err)
-	} else if !strings.Contains(dec, "SQLインジェクション") {
-		t.Fatalf("件名をデコードした内容が違います: %q", dec)
+		t.Fatalf("subject cannot be decoded: %v", err)
+	} else if !strings.Contains(dec, "SQL injection") {
+		t.Fatalf("decoded subject content is wrong: %q", dec)
 	}
 
-	// 本文は base64 です。解くと正当な HTML になります。
+	// The body is base64 and should decode to valid HTML.
 	parts := strings.SplitN(msg, "\r\n\r\n", 2)
 	if len(parts) != 2 {
-		t.Fatal("メールにヘッダーと本文の区切りがありません")
+		t.Fatal("email is missing the header/body separator")
 	}
 	decoded, err := base64.StdEncoding.DecodeString(strings.ReplaceAll(strings.TrimSpace(parts[1]), "\r\n", ""))
 	if err != nil {
-		t.Fatalf("本文の base64 デコードに失敗しました: %v", err)
+		t.Fatalf("failed to base64-decode the body: %v", err)
 	}
 	html := string(decoded)
 	if !strings.HasPrefix(html, "<div") {
-		t.Fatalf("本文が HTML ではありません: %.80s", html)
+		t.Fatalf("body is not HTML: %.80s", html)
 	}
-	// タイトルはテキストの位置にそのまま出ます。HTML のテキスト内容では、二重引用符は正当な文字で、エスケープは不要です。
-	// 「そのまま残る」と断言するのは、あとから引用符のエスケープを 1 層足して、引用符が
-	// &quot; と表示されるのを防ぐためです。
-	if !strings.Contains(html, `"SQLインジェクション"`) {
-		t.Fatalf("タイトルの引用符は、テキストの位置ではそのまま残る必要があります: %.200s", html)
+	// The title appears verbatim in text position: double quotes are legal
+	// characters in HTML text content and need no escaping. Asserting "kept
+	// verbatim" here is to prevent someone from mistakenly adding a layer of quote
+	// escaping in the future, which would make the quotes display as &quot;.
+	if !strings.Contains(html, `"SQL injection"`) {
+		t.Fatalf("quotes in the title should be kept verbatim in text position: %.200s", html)
 	}
 }
 
-// TestEmailEscapesStructuralInjection は、メール本文が本当に防ぐ注入を覆います。
-// 脆弱性のタイトルと要約は、対象とモデルの出力から来ます。信頼できない内容です。テキストの位置では
-// & < > をエスケープします（しないとタグを注入できます）。属性の位置では引用符もエスケープします（しないと href を閉じられます）。
+// TestEmailEscapesStructuralInjection covers the injection that the email body
+// really needs to guard against: the finding title and summary come from the target
+// under test and model output and are untrusted content. Text position must escape
+// & < > (otherwise tags can be injected), and attribute position must additionally
+// escape quotes (otherwise href can be closed).
 func TestEmailEscapesStructuralInjection(t *testing.T) {
 	m := Message{
 		Items: []Item{{
@@ -372,21 +388,23 @@ func TestEmailEscapesStructuralInjection(t *testing.T) {
 	}
 	html := htmlBody(m, 0)
 	if strings.Contains(html, "<script>") {
-		t.Fatalf("タイトルがエスケープされていません。タグを注入できます: %s", html)
+		t.Fatalf("title not escaped, tags can be injected: %s", html)
 	}
 	if !strings.Contains(html, "&lt;script&gt;") {
-		t.Fatalf("エスケープ後のエンティティが必要です: %s", html)
+		t.Fatalf("expected the escaped entities: %s", html)
 	}
 	if !strings.Contains(html, "a &amp; b &gt; c") {
-		t.Fatalf("& と > がエスケープされていません: %s", html)
+		t.Fatalf("& and > not escaped: %s", html)
 	}
-	// 戻りリンクは、管理者が設定できる public_base_url です。信頼度は高いですが、属性の位置では
-	// 引用符をエスケープします。引用符を含むアドレスが href を閉じ、イベントハンドラを注入できます。
+	// The deep link is the admin-configurable public_base_url and is fairly
+	// trustworthy in itself, but attribute position must still escape quotes --
+	// otherwise an address containing a quote would close href and inject an event
+	// handler.
 	if strings.Contains(html, `onmouseover=alert(1)">`) {
-		t.Fatalf("href 属性が正しくエスケープされていません: %s", html)
+		t.Fatalf("href attribute not escaped correctly: %s", html)
 	}
 	if !strings.Contains(html, "&quot;") {
-		t.Fatalf("属性の位置の引用符はエスケープされる必要があります: %s", html)
+		t.Fatalf("quotes in attribute position should be escaped: %s", html)
 	}
 }
 
@@ -397,12 +415,13 @@ func mustExtractHeader(t *testing.T, msg, name string) string {
 			return strings.TrimPrefix(line, name+": ")
 		}
 	}
-	t.Fatalf("%s ヘッダーが見つかりません", name)
+	t.Fatalf("%s header not found", name)
 	return ""
 }
 
 func TestChannelValidateReportsMissingFields(t *testing.T) {
-	// 検証エラーは設定する人に直接出ます。何が欠けているかを具体的に言います。「設定が無効」のような漠然とした文では足りません。
+	// Validation errors are shown directly to whoever is configuring the channel and
+	// must say clearly what is missing, rather than a vague "invalid configuration".
 	cases := []struct {
 		kind   string
 		cfg    map[string]any
@@ -414,28 +433,30 @@ func TestChannelValidateReportsMissingFields(t *testing.T) {
 		{KindTelegram, map[string]any{}, "Bot Token"},
 		{KindTelegram, map[string]any{"bot_token": "t"}, "Chat ID"},
 		{KindEmail, map[string]any{}, "SMTP"},
-		{KindEmail, map[string]any{"host": "h"}, "ポート"},
-		{KindEmail, map[string]any{"host": "h", "port": 587, "from": "f"}, "宛先"},
+		{KindEmail, map[string]any{"host": "h"}, "port"},
+		{KindEmail, map[string]any{"host": "h", "port": 587, "from": "f"}, "recipient"},
 	}
 	for _, tc := range cases {
 		ch, ok := Get(tc.kind)
 		if !ok {
-			t.Fatalf("チャネル %s は登録されていません", tc.kind)
+			t.Fatalf("channel %s is not registered", tc.kind)
 		}
 		err := ch.Validate(tc.cfg)
 		if err == nil {
-			t.Errorf("%s の設定 %v は検証に失敗する必要があります", tc.kind, tc.cfg)
+			t.Errorf("%s config %v should fail validation", tc.kind, tc.cfg)
 			continue
 		}
 		if !strings.Contains(err.Error(), tc.substr) {
-			t.Errorf("%s のエラー情報は %q に触れる必要があります。実際は %q です", tc.kind, tc.substr, err.Error())
+			t.Errorf("the error message of %s should mention %q, got %q", tc.kind, tc.substr, err.Error())
 		}
 	}
 }
 
-// TestEmailSMTPErrorClassification は、SMTP の 4xx と 5xx の意味の区別を固定します。
-// 4xx も永久失敗にすると、グレーリストを有効にしたメールサーバーは、すべての配信が最初の
-// 試行のあと failed に落ちます。グレーリストは、自動再試行が最も効く場面です。
+// TestEmailSMTPErrorClassification pins the semantic distinction between SMTP 4xx
+// and 5xx. If 4xx were also classified as a permanent failure, a mail server with
+// greylisting enabled would make every notification land in failed after the first
+// attempt -- and greylisting is precisely the scenario where automatic retry should
+// do its job.
 func TestEmailSMTPErrorClassification(t *testing.T) {
 	cases := []struct {
 		reply     string
@@ -447,40 +468,42 @@ func TestEmailSMTPErrorClassification(t *testing.T) {
 		{"550 5.1.1 User unknown", true},
 		{"553 5.1.3 Bad address syntax", true},
 		{"554 5.7.1 Relay access denied", true},
-		// 応答コードが取れないときは「再試行できる」として扱います。1 回多く試します。一瞬の
-		// 障害を、直らない障害にしてはいけません。
+		// When no reply code can be extracted, treat it as "retryable": better to
+		// try once more than to write off a possibly transient fault.
 		{"unexpected EOF", false},
 		{"", false},
 	}
 	for _, tc := range cases {
-		err := smtpStageError("宛先が拒否された", errors.New(tc.reply))
+		err := smtpStageError("recipient rejected", errors.New(tc.reply))
 		if got := IsPermanent(err); got != tc.permanent {
-			t.Errorf("応答 %q: 期待する permanent=%v、実際は %v です", tc.reply, tc.permanent, got)
+			t.Errorf("reply %q: expected permanent=%v, got %v", tc.reply, tc.permanent, got)
 		}
-		// 分類がどちらでも、原文は使う人が調査できるよう残します。
+		// However it is classified, the original text must be kept for the user to
+		// troubleshoot.
 		if tc.reply != "" && !strings.Contains(err.Error(), tc.reply) {
-			t.Errorf("応答 %q の原文が捨てられています: %v", tc.reply, err)
+			t.Errorf("the original text of reply %q was dropped: %v", tc.reply, err)
 		}
 	}
 }
 
 func TestRegistryCoversAllKinds(t *testing.T) {
-	// 6 つのチャネルは 1 つも欠けてはいけません。1 つ欠けると、UI の選択肢から静かに消えます。
+	// All six channels are required -- a missing one silently disappears from the UI
+	// dropdown.
 	want := []string{KindDingTalk, KindEmail, KindFeishu, KindTelegram, KindWebhook, KindWeCom}
 	got := Kinds()
 	if len(got) != len(want) {
-		t.Fatalf("チャネル数は %d である必要があります。実際は %d です: %v", len(want), len(got), got)
+		t.Fatalf("there should be %d channels, got %d: %v", len(want), len(got), got)
 	}
 	for _, k := range want {
 		if !ValidKind(k) {
-			t.Errorf("チャネル %s は登録されていません", k)
+			t.Errorf("channel %s is not registered", k)
 		}
 		if ch, ok := Get(k); !ok || ch.Kind() != k {
-			t.Errorf("チャネル %s の Kind() が登録キーと一致しません", k)
+			t.Errorf("Kind() of channel %s does not match its registry key", k)
 		}
 	}
 	if ValidKind("nope") {
-		t.Error("登録されていない種別が検証を通ってはいけません")
+		t.Error("an unregistered type should not pass validation")
 	}
 }
 
@@ -488,16 +511,16 @@ func TestPermanentErrorUnwrap(t *testing.T) {
 	base := &permanentSentinel{}
 	err := Permanent(base)
 	if !IsPermanent(err) {
-		t.Fatal("永久失敗と識別される必要があります")
+		t.Fatal("should be recognized as a permanent failure")
 	}
 	if !strings.Contains(err.Error(), "sentinel") {
-		t.Fatalf("エラー情報は下位の内容を通す必要があります: %v", err)
+		t.Fatalf("the error message should pass the underlying error through: %v", err)
 	}
 	if Permanent(nil) != nil {
-		t.Fatal("Permanent(nil) は nil を返す必要があります")
+		t.Fatal("Permanent(nil) must return nil")
 	}
 	if IsPermanent(nil) {
-		t.Fatal("nil は永久失敗ではありません")
+		t.Fatal("nil is not a permanent failure")
 	}
 }
 

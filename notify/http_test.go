@@ -9,12 +9,14 @@ import (
 	"testing"
 )
 
-// このファイルは doJSON の HTTP 層のエラー分類を覆う。
+// This file covers doJSON's HTTP-layer error classification.
 //
-// 別に測る理由: 各チャネルアダプタが扱うのはプラットフォーム自身の業務エラーコード（DingTalk の errcode、
-// Feishu の code、Telegram の ok フィールド）で、HTTP 層の分類は doJSON がまとめて行う。
-// 両者は独立した 2 つの防御だ。これが無いと、503 を返す中継ゲートウェイを永続的な失敗とみなし、
-// 再試行をすぐ放棄する。403 は再試行できるとみなされ、退避を 3 周むだにする。
+// Why it is tested separately: each channel adapter only handles the platform's own
+// business error codes (DingTalk errcode, Feishu code, Telegram's ok field), while the
+// **HTTP-layer** classification is done uniformly by doJSON; the two are independent lines
+// of defense. Without this one, a relay gateway returning 503 would be treated as a
+// permanent failure and retries abandoned outright, while a 403 would be treated as
+// retryable and back off three rounds for nothing.
 
 func replyServer(t *testing.T, status int, body string) *httptest.Server {
 	t.Helper()
@@ -33,16 +35,16 @@ func TestDoJSONClassifiesHTTPStatus(t *testing.T) {
 		status    int
 		permanent bool
 	}{
-		{"200 成功はエラーではない", 200, false},
-		{"429 制限は再試行できる", 429, false},
-		{"408 リクエストタイムアウトは再試行できる", 408, false},
-		{"500 サーバーエラーは再試行できる", 500, false},
-		{"502 ゲートウェイエラーは再試行できる", 502, false},
-		{"503 サービス利用不可は再試行できる", 503, false},
-		{"400 パラメータ誤りは永続的な失敗", 400, true},
-		{"401 認証失敗は永続的な失敗", 401, true},
-		{"403 アクセス禁止は永続的な失敗", 403, true},
-		{"404 アドレス不存在は永続的な失敗", 404, true},
+		{"200 success is not an error", 200, false},
+		{"429 rate limit is retryable", 429, false},
+		{"408 request timeout is retryable", 408, false},
+		{"500 server error is retryable", 500, false},
+		{"502 bad gateway is retryable", 502, false},
+		{"503 service unavailable is retryable", 503, false},
+		{"400 bad request is permanent", 400, true},
+		{"401 auth failure is permanent", 401, true},
+		{"403 forbidden is permanent", 403, true},
+		{"404 not found is permanent", 404, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -50,70 +52,73 @@ func TestDoJSONClassifiesHTTPStatus(t *testing.T) {
 			_, err := doJSON(context.Background(), "GET", srv.URL, nil, nil)
 			if tc.status < 300 {
 				if err != nil {
-					t.Fatalf("2xx はエラーになってはいけません: %v", err)
+					t.Fatalf("2xx should not error: %v", err)
 				}
 				return
 			}
 			if err == nil {
-				t.Fatal("2xx 以外はエラーになる必要があります")
+				t.Fatal("non-2xx should error")
 			}
 			if got := IsPermanent(err); got != tc.permanent {
-				t.Fatalf("HTTP %d の permanent 判定が違います。期待 %v 実際 %v (%v)",
+				t.Fatalf("wrong permanent verdict for HTTP %d: want %v got %v (%v)",
 					tc.status, tc.permanent, got, err)
 			}
-			// ステータスコードはエラーに出る必要がある。出ないと、ユーザーは自分の設定ミスか相手の障害かを判断できない。
-			// 断言するのは数字であり、Go の英語 StatusText ではない。このパッケージの文面は日本語で、
-			// 数字だけが言語に依存せず、安定して断言できる。
+			// The status code must appear in the error, otherwise the user cannot tell whether
+			// they misconfigured something or the peer is down. Assert on the number rather
+			// than Go's StatusText: the wording of this package's messages may change, and
+			// the number is the language-independent part that can be asserted on stably.
 			if !strings.Contains(err.Error(), strconv.Itoa(tc.status)) {
-				t.Errorf("エラー情報には HTTP ステータス %d が必要です。実際は %v", tc.status, err)
+				t.Errorf("the error message should carry HTTP status code %d, got %v", tc.status, err)
 			}
 		})
 	}
 }
 
-// TestDoJSONIncludesResponseSnippet は snippet を覆う。相手が返したエラー説明は持ち帰る。
-// 持ち帰らないと、ユーザーは「失敗した」としか知らず、相手が拒否した理由が分からない。
+// TestDoJSONIncludesResponseSnippet covers snippet: the error explanation returned by the
+// peer must be carried back, otherwise the user only knows "it failed", not why the peer refused.
 func TestDoJSONIncludesResponseSnippet(t *testing.T) {
 	srv := replyServer(t, 400, `{"error":"invalid webhook token"}`)
 	_, err := doJSON(context.Background(), "GET", srv.URL, nil, nil)
 	if err == nil {
-		t.Fatal("エラーになる必要があります")
+		t.Fatal("should error")
 	}
 	if !strings.Contains(err.Error(), "invalid webhook token") {
-		t.Errorf("エラー情報には相手の説明が必要です。実際は %v", err)
+		t.Errorf("the error message should carry back the peer's explanation, got %v", err)
 	}
 }
 
-// TestDoJSONSnippetIsSingleLineAndBounded は snippet の形を制約する。
-// 相手の応答はそのまま last_error 列とフロントの表に入る。複数行や長すぎる文はレイアウトとペイロードを壊す。
+// TestDoJSONSnippetIsSingleLineAndBounded constrains the shape of snippet: the peer's
+// response goes as-is into the last_error column and the frontend table, and multi-line /
+// over-long content would break the layout and the payload.
 func TestDoJSONSnippetIsSingleLineAndBounded(t *testing.T) {
-	// 改行、タブ、5000 文字の長い内容を含む応答。
+	// A response with newlines, tabs and 5000 characters of over-long content.
 	long := strings.Repeat("x", 5000)
 	srv := replyServer(t, 500, "line1\nline2\r\n\tline3 "+long)
 	_, err := doJSON(context.Background(), "GET", srv.URL, nil, nil)
 	if err == nil {
-		t.Fatal("エラーになる必要があります")
+		t.Fatal("should error")
 	}
 	msg := err.Error()
 	if strings.ContainsAny(msg, "\r\n\t") {
-		t.Errorf("エラー情報は 1 行に畳む必要があります。実際は %q", msg)
+		t.Errorf("the error message should be collapsed into one line, got %q", msg)
 	}
-	// snippet の上限は 200 文字に固定の接頭辞で、合計は元の応答よりずっと小さい必要がある。
+	// snippet caps at 200 characters + a fixed prefix; the total must be far smaller than the raw response.
 	if len(msg) > 400 {
-		t.Errorf("エラー情報が長すぎます（%d バイト）。snippet で切る必要があります: %q", len(msg), msg)
+		t.Errorf("error message too long (%d bytes), should be truncated by snippet: %q", len(msg), msg)
 	}
 }
 
-// TestDoJSONRejectsOversizedResponse は、読み取りに上限があることを確認する。相手が異常に巨大な内容を返したとき、
-// 応答全体をメモリへ読んではいけない（配信履歴の 1 件ごとに last_error を 1 つ保存する）。
+// TestDoJSONRejectsOversizedResponse confirms reading is capped: when a misbehaving peer
+// returns a huge payload, the whole response must not be read into memory (every entry in
+// the delivery history stores a copy of last_error).
 func TestDoJSONRejectsOversizedResponse(t *testing.T) {
 	huge := strings.Repeat("A", 1<<20) // 1 MiB
 	srv := replyServer(t, 400, huge)
 	_, err := doJSON(context.Background(), "GET", srv.URL, nil, nil)
 	if err == nil {
-		t.Fatal("エラーになる必要があります")
+		t.Fatal("should error")
 	}
 	if len(err.Error()) > 400 {
-		t.Errorf("巨大な応答は長さを限って読み、切る必要があります。エラー情報の長さは %d", len(err.Error()))
+		t.Errorf("an oversized response should be read with a cap and truncated, error message length %d", len(err.Error()))
 	}
 }

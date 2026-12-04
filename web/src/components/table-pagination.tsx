@@ -3,6 +3,7 @@
 import { useEffect, useRef } from "react";
 
 import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
+import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
 import { Pagination, PaginationContent, PaginationEllipsis, PaginationItem } from "@/components/ui/pagination";
@@ -12,6 +13,9 @@ interface TablePaginationProps {
   page: number; // 1-based
   pageSize: number;
   total: number; // total (after filtering)
+  totalApproximate?: boolean;
+  totalCapped?: boolean;
+  hasMore?: boolean;
   onPageChange: (p: number) => void;
   onPageSizeChange: (s: number) => void;
   pageSizeOptions?: number[];
@@ -34,14 +38,22 @@ export function TablePagination({
   page,
   pageSize,
   total,
+  totalApproximate = false,
+  totalCapped = false,
+  hasMore = false,
   onPageChange,
   onPageSizeChange,
   pageSizeOptions = [10, 20, 50],
 }: TablePaginationProps) {
-  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const { t } = useTranslation();
+  const totalPages = Math.max(1, Math.ceil(total / pageSize), hasMore ? page + 1 : 0);
   const safePage = Math.min(Math.max(1, page), totalPages);
-  const from = total === 0 ? 0 : (safePage - 1) * pageSize + 1;
-  const to = Math.min(safePage * pageSize, total);
+  const hasItems = total > 0 || hasMore;
+  const from = hasItems ? (safePage - 1) * pageSize + 1 : 0;
+  const to = hasMore ? safePage * pageSize : Math.min(safePage * pageSize, total);
+  let totalLabel: string | number = total;
+  if (totalCapped) totalLabel = `${total}+`;
+  else if (totalApproximate) totalLabel = `~${total}`;
   const onPageChangeRef = useRef(onPageChange);
   onPageChangeRef.current = onPageChange;
 
@@ -64,13 +76,11 @@ export function TablePagination({
             ))}
           </SelectContent>
         </Select>
-        <span>件/ページ</span>
-        {total > 0 ? (
-          <span className="tabular-nums">
-            {from}–{to} / 全 {total} 件
-          </span>
+        <span>{t("pagination.perPage")}</span>
+        {hasItems ? (
+          <span className="tabular-nums">{t("pagination.range", { from, to, total: totalLabel, count: total })}</span>
         ) : (
-          <span>全 0 件</span>
+          <span>{t("pagination.empty")}</span>
         )}
       </div>
 
@@ -83,7 +93,7 @@ export function TablePagination({
                 size="icon-sm"
                 disabled={safePage === 1}
                 onClick={() => onPageChange(safePage - 1)}
-                aria-label="前のページ"
+                aria-label={t("common.previous")}
               >
                 <ChevronLeftIcon className="size-4" />
               </Button>
@@ -112,7 +122,7 @@ export function TablePagination({
                 size="icon-sm"
                 disabled={safePage === totalPages}
                 onClick={() => onPageChange(safePage + 1)}
-                aria-label="次のページ"
+                aria-label={t("common.next")}
               >
                 <ChevronRightIcon className="size-4" />
               </Button>

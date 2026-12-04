@@ -8,43 +8,59 @@ import (
 	"strings"
 )
 
-// Channel は通知チャネルのアダプタです。実装は状態を持ってはいけません。同じインスタンスを複数のチャネル
-// 設定が並行して使い回し、認証情報は必ず cfg 引数から渡します。
+// Channel is the adapter for one notification channel. Implementations must be
+// **stateless**: the same instance is reused concurrently by multiple channel
+// configurations, and credentials are always passed in through the cfg parameter.
 type Channel interface {
-	// Kind はチャネル種別の識別子を返します。登録表のキーと一致させます。
+	// Kind returns the channel type identifier; it must match the registry key.
 	Kind() string
-	// Validate は設定の保存時に呼び、必須フィールドと形式を検証します。返したエラーはそのまま
-	// 設定者に出るので、文面は「どのフィールドが無いか」を書き、漠然と「設定が無効」とは書きません。
+	// Validate is called when a configuration is saved and checks required fields
+	// and formats. The returned error is shown directly to whoever is configuring the
+	// channel, so the wording must say "which field is missing" rather than a vague
+	// "invalid configuration".
 	Validate(cfg map[string]any) error
-	// Send はメッセージを 1 回配信し、実際に届いた件数とエラーを返します。
+	// Send delivers one message and returns the **number of items actually delivered**
+	// together with an error.
 	//
-	// 件数を返す理由: 各プラットフォームにはメッセージ長の上限があり、まとめが 1 バッチに入らないときは切れます。
-	// 呼び出し側が無条件にバッチ全体を届いたことにすると、切れた項目は消えます。メッセージには無く、
-	// 配信履歴は成功になり、脆弱性が一度も出ていないことを示す場所がありません。kept を返すと、
-	// 呼び出し側は先頭の kept 件だけに印を付け、残りは次のバッチに残します。
+	// Why return the count: every platform has a message length limit, and a digest
+	// message that cannot hold the whole batch gets truncated. If the caller
+	// unconditionally marked the whole batch as delivered, the items that were cut
+	// off would vanish -- not visible in the message, shown as successful in the
+	// delivery history, and nowhere to discover that the finding was never sent.
+	// With kept returned, the caller marks only the first kept items and leaves the
+	// rest for the next batch.
 	//
-	// エラーは配信失敗です。*PermanentError は再試行してはいけない失敗です。
-	// 失敗のとき kept に意味は無く、呼び出し側は無視します。
+	// A returned error means delivery failed; a *PermanentError means it should not
+	// be retried. On failure kept is meaningless and the caller should ignore it.
 	Send(ctx context.Context, cfg map[string]any, m Message) (int, error)
-	// DefaultRatePerMin は、そのチャネルの公式が勧める 1 分あたりの配信上限を返します。チャネルを新規作成するときの
-	// 既定の制限値です。0 は既知の制限が無いことを示します。
+	// DefaultRatePerMin returns the per-minute delivery limit officially recommended
+	// for this channel, used as the default rate limit when a new channel instance is
+	// created. Returning 0 means there is no known limit.
 	DefaultRatePerMin() int
-	// SecretKeys は、そのチャネル設定のうち認証情報にあたるキー名を返します。API の表示ではこれらの値をマスクし、
-	// 更新時にマスク値を受け取ったら保存済みの元の値を残します。どのフィールドが認証情報かは実装だけが知っています
-	// （企業 WeChat は Webhook アドレス全体が認証情報で、DingTalk は secret だけです）。
-	// この知識はチャネルが提供し、上位が推測してはいけません。
+	// SecretKeys returns the key names in this channel's configuration that are
+	// credentials. The values of these keys are masked when echoed by the API, and
+	// when an update carries a masked value the original value in the database is
+	// kept. Only the implementation knows which fields count as credentials (for
+	// WeCom the entire Webhook URL is the credential, while for DingTalk it is only
+	// the secret inside it), so this knowledge must be provided by the channel and
+	// cannot be guessed by upper layers.
 	SecretKeys() []string
-	// DestinationKeys は、そのチャネル設定のうち「メッセージをどこへ送るか」を決めるキー名を返します。
+	// DestinationKeys returns the key names in this channel's configuration that
+	// decide "where the message is sent".
 	//
-	// SecretKeys と同じく安全に関わるものです。宛先アドレスと認証情報は別々のフィールドで、
-	// 「アドレスだけ変えて、認証情報はそのまま残す」を許すと、チャネル設定を変えられる人が保存済みの本物の認証情報を
-	// 自分の制御するサーバーへ送れます。チャネル設定のマスクが意味を失います。
-	// PrepareConfigUpdate を参照してください。
+	// Like SecretKeys this is security-relevant: the destination address and the
+	// credentials are two independent sets of fields. If "change only the address
+	// and keep the credentials as they are" were allowed, anyone able to edit the
+	// channel configuration could send the real credentials stored in the database
+	// to a server they control, and masking the channel configuration would lose
+	// all meaning. See PrepareConfigUpdate for details.
 	DestinationKeys() []string
 }
 
-// registry はチャネルの登録表です。init() の自己登録ではなく、意図して明示的なリテラルを使います。「どのチャネルがあるか」を
-// 1 か所で見渡せ、チャネルを足し忘れたときは実行時の副作用ではなくコンパイル時に分かります。
+// registry is the channel registry. It deliberately uses an explicit literal rather
+// than init() self-registration: this way "which channels exist" is visible in one
+// place, and adding a channel exposes omissions at compile time instead of relying on
+// runtime side effects.
 var registry = map[string]Channel{
 	KindDingTalk: dingTalkChannel{},
 	KindFeishu:   feishuChannel{},
@@ -54,19 +70,20 @@ var registry = map[string]Channel{
 	KindEmail:    emailChannel{},
 }
 
-// Get は種別に対応するチャネル実装を取ります。
+// Get returns the channel implementation for a kind.
 func Get(kind string) (Channel, bool) {
 	c, ok := registry[kind]
 	return c, ok
 }
 
-// ValidKind は、kind が対応しているチャネル種別かを報告します。
+// ValidKind reports whether kind is a supported channel type.
 func ValidKind(kind string) bool {
 	_, ok := registry[kind]
 	return ok
 }
 
-// Kinds は対応しているチャネル種別をすべて返します。辞書順です（UI のドロップダウンを安定して出すため）。
+// Kinds returns all supported channel types in lexicographic order (so the UI
+// dropdown renders them stably).
 func Kinds() []string {
 	out := make([]string, 0, len(registry))
 	for k := range registry {
@@ -76,16 +93,18 @@ func Kinds() []string {
 	return out
 }
 
-// PermanentError は、再試行してはいけない配信失敗を示します。認証情報の誤り、宛先の拒否、リクエスト本文の不正などです。
-// 再試行が意味を持つのは一時的な障害（ネットワークの揺れ、制限、相手の 5xx）だけです。永続的な失敗を退避しながら繰り返すと、
-// 成功せず、本当のエラーが再試行ログに埋もれます。
+// PermanentError marks a delivery failure that should not be retried: bad
+// credentials, the target refusing, an invalid request body, and so on.
+// Retrying only makes sense for transient faults (network jitter, rate limiting,
+// peer 5xx); backing off and retrying a permanent failure over and over will never
+// succeed and also buries the real error in the retry logs.
 type PermanentError struct{ Err error }
 
 func (e *PermanentError) Error() string { return e.Err.Error() }
 func (e *PermanentError) Unwrap() error { return e.Err }
 
-// Permanent は err を永続的な失敗として印を付けます。err が nil のときは nil を返し、
-// `return Permanent(someCheck())` と書けます。
+// Permanent marks err as a permanent failure. It returns nil when err is nil,
+// which makes it convenient to write `return Permanent(someCheck())`.
 func Permanent(err error) error {
 	if err == nil {
 		return nil
@@ -93,19 +112,22 @@ func Permanent(err error) error {
 	return &PermanentError{Err: err}
 }
 
-// IsPermanent は、err の連鎖に永続的な失敗の印があるかを報告します。
+// IsPermanent reports whether the err chain carries the permanent-failure marker.
 func IsPermanent(err error) bool {
 	var pe *PermanentError
 	return errors.As(err, &pe)
 }
 
-// ---- 設定読み取りの helper ----
+// ---- config reading helpers ----
 //
-// チャネル設定はデータベースの JSONB 列から来て、encoding/json で復元すると map[string]any になります。
-// 数値はすべて float64、配列は []any です。以下の helper はこの変換をまとめ、ユーザーが
-// UI で空欄にしたときの型のずれ（ポートを文字列で入れるなど）も受けます。
+// Channel configuration comes from a JSONB column in the database; after
+// encoding/json deserialization it is a map[string]any where numbers are always
+// float64 and arrays are []any. The helpers below unify this conversion layer and
+// tolerate type drift caused by users leaving fields blank in the UI (such as
+// entering the port as a string).
 
-// cfgString は文字列の設定項目を取ります。前後の空白はすべて切ります。Web フォームからのコピーには空白が付きやすいです。
+// cfgString reads a string config item, always trimming leading and trailing
+// whitespace -- copy-pasting from a web form picks it up easily.
 func cfgString(cfg map[string]any, key string) string {
 	v, ok := cfg[key]
 	if !ok {
@@ -118,7 +140,8 @@ func cfgString(cfg map[string]any, key string) string {
 	return strings.TrimSpace(s)
 }
 
-// cfgInt は整数の設定項目を取ります。float64（JSON の既定）と文字列の両方を受けます。
+// cfgInt reads an integer config item, accepting both float64 (the JSON default)
+// and string sources.
 func cfgInt(cfg map[string]any, key string) int {
 	switch v := cfg[key].(type) {
 	case float64:
@@ -136,7 +159,7 @@ func cfgInt(cfg map[string]any, key string) int {
 	}
 }
 
-// cfgBool は真偽の設定項目を取ります。文字列 "true"/"1" も受けます。
+// cfgBool reads a boolean config item, accepting the strings "true"/"1".
 func cfgBool(cfg map[string]any, key string) bool {
 	switch v := cfg[key].(type) {
 	case bool:
@@ -149,11 +172,13 @@ func cfgBool(cfg map[string]any, key string) bool {
 	}
 }
 
-// cfgStrings は文字列配列の設定項目を取ります。空白を切り、空文字は捨てます。
+// cfgStrings reads a string-array config item, trimming whitespace and dropping
+// empty strings automatically.
 func cfgStrings(cfg map[string]any, key string) []string {
 	raw, ok := cfg[key].([]any)
 	if !ok {
-		// 文字列 1 つも受けます。値が 1 つのフォーム送信を楽にするためです。
+		// A single string is accepted too, which is convenient for form submissions
+		// with only one value.
 		if s := cfgString(cfg, key); s != "" {
 			return []string{s}
 		}
@@ -172,7 +197,8 @@ func cfgStrings(cfg map[string]any, key string) []string {
 	return out
 }
 
-// cfgMap は文字列マップの設定項目（カスタム HTTP ヘッダーなど）を取ります。キーと値の空白を切り、空のキーは捨てます。
+// cfgMap reads a string-map config item (such as custom HTTP headers); keys are
+// trimmed of whitespace and empty keys are dropped.
 func cfgMap(cfg map[string]any, key string) map[string]string {
 	raw, ok := cfg[key].(map[string]any)
 	if !ok {

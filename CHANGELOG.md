@@ -1,248 +1,331 @@
-# 変更履歴
+# Changelog
 
-このプロジェクトの重要な変更を、このファイルに記録します。形式は [Keep a Changelog](https://keepachangelog.com/ja/1.1.0/) に合わせます。
+All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/).
 
 ## [Unreleased]
 
-### デプロイとリリース保守（プログラムのバージョンは 0.3.15 のまま）
+### Added
 
-- 独立した `RuoJi6/ARTEX` リポジトリへ移行し、元のコミット履歴とブランチを残しました。
-- ページのオンライン更新元は `RuoJi6/ARTEX` です。GitHub Actions が 5 プラットフォームのプログラムパッケージと SHA256 の検証ファイルをビルドします。
-- ネイティブの AMD64 と ARM64 の runner で Docker Hub イメージをビルドし、プログラムの起動、データベース接続、埋め込みフロントエンドを検証します。
-- 両方のアーキテクチャの検証が通ったあと、`v0.3.15` と `latest` のイメージ、および対応するプログラムパッケージを公開します。
-- Compose とデプロイ説明は、このリポジトリのイメージを使います。既存デプロイがデータを残したまま移す方法を足しました。
+- **Phase 1 of the out-of-band callback fabric (`oast/`)**: when `ARTEX_OAST=1`, ARTEX starts a loopback HTTP listener, mints per-task callback tokens and exposes `oast_token` / `oast_poll` to workers. Callbacks are appended to `oast_tokens` / `oast_interactions`, unknown or expired tokens are not persisted, bodies are capped at 64 KiB and the listener enforces global/per-token rate limits. DNS and SMTP listeners, external providers and automatic finding promotion remain follow-ups. See `docs/oast.md`.
+
+### Upstream changes merged (RuoJi6/ARTEX v0.3.16 to v0.3.32)
+
+Ported from source after review; see `UPSTREAM.md` and `audit/artex-v0.3.32-audit.md`. Entries follow upstream's release notes; `#n` are upstream issue numbers. Upstream published no notes for 0.3.19 to 0.3.27, so those are summarised from the commit history.
+
+#### 0.3.32
+
+- **Findings are merged by the Reporter without a confirmation step (#189)**: the manual selection and "suspected duplicates, awaiting confirmation" card are gone and `suggest_finding_merge` is retired. The Reporter merges or keeps findings apart on root-cause evidence, and `complete_finding_case_review` ends as `merged` or `independent`. The Findings page and the task Findings tab have an "AI auto-merge" action; `POST /api/exploration/finding-case-review` can queue a review by filter or task without a list of `finding_ids`.
+- **Screenshot and evidence settings default to on (#188)**: when never saved, timestamps on screenshots, agent traffic binding and task intelligence recording are enabled; a value the operator turned off is kept. Stdio MCP servers start in the current session or task directory.
+- **Manual remarks and editing for findings (#198)**: `PATCH /api/exploration/findings/{id}` accepts title, category, severity, status, summary, evidence, report and remark. The detail page has a remark card and an edit dialog; remarks appear in lists, full-text search, task archives and Markdown/CSV/JSON exports.
+- **Resume or re-steer a closed or paused task in place (#196)**: new orchestration tools `resume_task`, `set_task_goals` and `add_task_intent`, and `POST /api/tasks/{id}/resume`, keep the task's graph, findings and assets.
+- **Memory limits for the container and for tools (#194)**: foreground and background Bash, custom commands and Python script tools run under a resource guard (2048 MiB and 120 s by default), using cgroup v2 where it can be delegated and process-tree sampling otherwise. `/api/system/metrics` reports the limits.
+- **Approval list polling no longer scans the whole history (#186)**: partial covering indexes, a light `GET /api/intercept/pending/summary`, bounded counts on large tables, and polling that pauses in hidden tabs.
+- **OpenCode Go quota exhaustion triggers account rotation (#184)**: `GoUsageLimitError`, `usage limit reached` and `usage_limit_reached` are recognised.
+- **Task archives skip Unix sockets and other special files (#199)** instead of failing.
+
+#### 0.3.31
+
+- **One-click backup and migration (#160)**: download one file holding the database, task workspaces, sessions, traffic, evidence, archives, the MITM certificate and skills, and restore it on another instance. The package is validated on upload and swapped in at restart; a failed database replace keeps the original data.
+- **Native Google Gemini API protocol (`gemini`) (#170)**, streaming and non-streaming, with base URL normalisation and model listing.
+- **Bulk cleanup of findings (#157)**: `DELETE /api/exploration/findings` removes all, the current filter or the selection together with their exploration nodes, retests and merge relations; it answers 409 when an archived or soft-deleted task is hit.
+- **Worker concurrency can change on a running task (#171)**: 0 follows the global setting, 1 to 50 overrides it. Raising it starts workers at once; lowering it lets running intents finish. `PATCH /api/tasks/{id}` takes `worker_count`; task responses carry `worker_actual_count` and `worker_target_count`.
+- **A running task picks up a changed worker-pool model binding (#141)**: idle workers on an unavailable profile exit at once and busy ones switch after their current intent.
+- **Repeater keeps the raw request target (#163)**: the scheme and authority are split from the request target, so query characters are not percent-encoded and `../` segments are not folded.
+
+#### 0.3.30
+
+- **MCP server**: external agents can list tasks and findings, create tasks, pause and resume them and add hints through `/mcp` (Streamable HTTP). Access tokens carry scopes, company restrictions, task quotas, expiry and revocation; calls are audited; there is a source IP/CIDR allowlist and a trusted-proxy setting. Off by default. The endpoint authenticates with its own tokens, not with HTTP Basic Auth.
+- **Outbound HTTP identity**: Go requests and the two Python collectors pick one of twenty desktop browser User-Agent strings at random, keep it across redirects and retries, and honour `ARTEX_HTTP_USER_AGENT` and explicit headers.
+- **Command interception also matches decoded string values**: rules were matched against the raw JSON tool input only, so a newline, tab or escaped quote could hide a command from a rule. Custom `allow` rules can match more input than before for the same reason; review them after upgrading.
+- **`go-mitmproxy` v1.9.5**: fixes a nil-pointer panic when an upstream SOCKS5 handshake fails; the proxy now answers 502.
+
+#### 0.3.29
+
+- **Optional "no results" stop**: one check on run time, number of distinct findings and minimum severity ends a task that has produced nothing. Paused, queued and out-of-window time does not count. Off by default.
+- **Read-only file browser on the task page**: directory navigation, recent files, text and image preview, single-file and ZIP download.
+- **Side-question summaries retry once** when empty, truncated or too long, within the existing call, usage and time limits.
+
+#### 0.3.28
+
+- **Traffic IDs**: the Traffic page shows the full ID, searches by it and copies it over plain HTTP; agents can read a capture by that ID.
+- **Finding statistics use the list's filters** and separate distinct findings from raw reports.
+- Upstream's bilingual console was not taken; this build stays English-only and keeps its message catalogs keyed by id.
+
+#### 0.3.19 to 0.3.27
+
+- **Repeater**: a Burp-style request replay workspace with groups, drafts, history, import from captured traffic, a unified HTTP packet editor with highlighting and undo, and SSRF guards on the sending side.
+- **Multi-model worker pool**: workers can be bound to different LLM profiles; an unavailable binding is an error, not a silent fallback. Tasks and templates carry a worker count and a remark.
+- **Task intelligence**: agents record credentials, leads and sensitive-data samples per task (`record_intelligence`, and an `intelligence` array on `record_fact`), with a status and a link to the source conversation. An optional credential processor extracts accounts from a record, rejects any field that is not present in the source text, and can attach traffic excerpts.
+- **Finding cases**: duplicate reports of the same defect are grouped under one case with a unified report, the original reports, evidence and traffic kept, and a merge history.
+- **Proxy pool**: several egress proxies with health tests, activation and failover; a task pauses when its proxy fails and resumes when the proxy is reachable again. The global proxy has a connectivity test and can show the egress IP in the top bar.
+- **Task assets are isolated per task by default**: `share_global_assets` on a task opts it into the whole asset store.
+- **Scheduling**: inline remarks on tasks and schedules; a manual start outside a schedule window is kept; pause time is excluded from run duration.
+- **Reports and evidence**: structured reproduction screenshots, a report-writing conversation that is reused per finding, screenshots archived with the report, date-range and severity filters, UTF-8 export file names.
+- **Topology**: a network topology view of task assets, separate from the asset graph, with zones and an asset-mapping agent.
+- **Approval**: Jev can be selected as the judge model (opt-in, needs its own profile and key); a failed model judgement now defaults to human approval, with configurable retries; static script review defaults to model judgement with a configurable path for incomplete snapshots; approval records show the agent that asked.
+- **Other**: automatic task names and conversation titles (off by default), column visibility on the task list, a container resource monitor, DeepSeek search as a web-search backend, an optional proxy for update checks, strict per-profile LLM request rate limits, "flag" wording removed from agent prompts, `/api/health` no longer names the service or version (the version moved to the authenticated `/api/version`).
+
+#### 0.3.16 to 0.3.18
+
+- **Optional HTTP Basic Auth gate** in front of the console and API, configured in system settings.
+- **Calendar schedules**: create, edit, enable, disable and delete time-based runs; a schedule page with a timeline, date-range filter and bulk actions.
+- **Script review snapshots**: the approval judge receives the path, size, SHA-256 and source of scripts a command references; an incomplete snapshot goes to human approval.
+- **Approval side questions**: follow-up questions about one approval, answered by a model that can neither run tools nor change the decision.
+- **Approval records**: full-text search, lookup by approval number, date-range and status filters.
+
+### Security (changes to upstream v0.3.32 behaviour in this build)
+
+- **Cross-origin requests never carry credentials.** Upstream v0.3.32 reflected any loopback origin with `Access-Control-Allow-Credentials`, which would let a page on another local port use the operator's session against the admin API. The v0.3.15 policy is kept.
+- **The Markdown ZIP export copies only screenshots.** An image link in a finding report could name any file under the data directory; the export now takes image files inside a `findings/screenshots` directory only, resolves symbolic links first and refuses glob characters.
+- **A model cannot lift an operator's pause.** `resume_task`, cross-task `set_task_goals` / `add_task_intent` and MCP access tokens can resume a task only when an orchestration agent paused it. A pause by the operator, by the schedule window or by a proxy failure stays until the operator acts.
+- **Browser screenshots and the built-in browser MCP stay off until enabled.** Upstream turns screenshots on by default, seeds the browser MCP enabled and re-enables it at every start. Here the MCP is seeded disabled with the earlier arguments (no `--ignore-https-errors` until screenshots are enabled), a disabled row is never switched back on, and turning screenshots on in settings is the opt-in.
+- **No automatic `npx -y`.** A stdio MCP configured as `npx @playwright/mcp` still uses the local `playwright-mcp` binary when there is one; otherwise the configured command is left as written and no auto-confirm flag is injected.
+- **DeepSeek search and fetch go through command interception.** `deepseek_search` and `deepseek_fetch` are in the default interception set, and a saved setting that covers `web_search` or `WebFetch` covers them.
+- **Not imported:** upstream's `Dockerfile`, compose files, installer and update scripts, release and demo workflows, and the Vercel deployment config. Online update stays disabled and pointed at this repository.
+
+### Fixed (on top of upstream v0.3.32)
+
+- **A stdio MCP server that prints its reason and exits is reported with that reason.** The client could see the server's output stream close before the error text had been collected and report a bare "connection closed"; it now waits briefly for the process to exit first. This also removes an intermittent failure of `TestStdioMCPClientUsesWorkingDirectoryAndCapturesStderr`.
+
+### Deployment and release maintenance (application version stays at 0.3.15)
+
+- Migrated to the standalone `RuoJi6/ARTEX` repository, preserving the original commit history and branches.
+- The in-app online update source is now `RuoJi6/ARTEX`; GitHub Actions builds packages for five platforms plus SHA256 checksum files.
+- Docker Hub images are built on native AMD64 and ARM64 runners, with program startup, database connectivity and the embedded frontend verified.
+- Once both architectures pass verification, the `v0.3.15` and `latest` images and the matching packages are published.
+- Compose and the deployment docs use this repository's images, and now describe how to migrate an existing deployment while keeping its data.
 
 ## [0.3.15] - 2026-10-07
 
-### インターセプト
+### Intercept
 
 #### Added
 
-- **組み込みインターセプトルール「削除系インターフェースのパス」を追加しました。** それまでの組み込み HTTP 破壊ルールは DELETE **メソッド**だけを見ていました。多くのアプリの削除インターフェースは GET や POST でも起動し、`curl 'http://t/api/user/delete?id=1'` のような呼び出しは対象データを実際に消します。`deny` ルールを 1 つ足し、`/delete /del /remove /unlink /erase /destroy` を覆います（動詞のあとには区切りが必要です。`/delivery`、`/details`、`/delta` は誤って止めません）。既存インスタンスもアップデート後に受け取ります。「システム、コマンドインターセプト」で停止または削除できます。
-- **モデルのフォールバック承認の token 消費を単独で見られます。** 承認呼び出しには、それまで独立した計量の帰属が無く、いくら使ったかは推測するしかありませんでした。今は単独で計量します。「システム、コマンドインターセプト」の「モデルのフォールバック承認」スイッチの下に用量カードを足しました。呼び出し回数、入力、出力、キャッシュの読み書きの 5 つの累計と、直近 30 日の日次消費の小さい棒グラフです。
+- **New built-in intercept rule "Delete-style endpoint paths"**: the built-in HTTP destructive rule previously matched only the DELETE **method**, yet most applications' delete endpoints can be triggered with GET/POST, so a call like `curl 'http://t/api/user/delete?id=1'` would really delete target data. A new `deny` rule now covers `/delete /del /remove /unlink /erase /destroy` (the verb must be followed by a separator, so `/delivery`, `/details` and `/delta` are not falsely intercepted). Existing instances get it on upgrade too; it can be disabled or deleted under "System → Command Intercept".
+- **Token usage of the model fallback approval can be viewed separately**: approval calls previously had no metering attribution of their own, so their cost could only be guessed. They are now metered separately, and a usage card sits below the "Model fallback approval" toggle under "System → Command Intercept" - cumulative stats for calls, input, output, cache reads and cache writes, plus a mini bar chart of daily usage over the last 30 days.
 
-### 脆弱性の通知
-
-#### Added
-
-- **脆弱性の検出を IM へ送れます。** 「システム、通知」ページを追加しました。スキャンの検出を **DingTalk、Feishu、WeCom、汎用 Webhook、Telegram、メール** の 6 チャネルへ送れます。同じ種類でもインスタンスはいくつでも設定でき、各インスタンスで起動と停止、レート制限、絞り込みを独立して設定します。
-- **送るタイミングはリアルタイムとまとめの 2 モードです。** リアルタイムはヒットしたら 1 件ずつ送ります。まとめは全体の周期（既定 30 分）で 1 通にまとめ、先頭に新規件数とレベルの分布を出します。「重大はリアルタイム、ほかはまとめ」にするには、チャネルを 2 つ作って別々に設定します。
-- **絞り込みは 4 つの軸に対応します。** 最低の重大度、タスクと資産範囲の限定、脆弱性の種類キーワードの包含と除外（除外が優先）、対応状態の変更を受けるか（既定はオフ）です。メッセージには「詳細を見る」ボタンが付きます。行き先は全体の「戻りリンクのアドレス」で、空ならボタンは付きません。
-- **配信履歴と手動の再送です。** 各配信の状態、試行回数、失敗理由、所属チャネルを一覧し、チャネルと状態で絞れます。失敗項目はワンクリックで再送できます（再送は再試行カウントをゼロに戻します）。
-- **チャネル資格情報はマスクして戻します。** Webhook のアドレス、署名用の秘密、Bot Token、SMTP パスワードなどは、末尾の手掛かり付きマスクだけを戻します。送信時にそのまま戻すと「変更しない」意味です。入力欄を空にすると、そのフィールドを削除します。
-
-#### Fixed
-
-> この節は、機能の初版が終わったあとのセキュリティ監査の結論です。各項目は、先に再現し、直してから、回帰テストを足しています。
-
-- **マスクを「行き先アドレスだけ変え、資格情報は残す」で迂回できる問題を直しました（重大）。** 設定のマージは「言及していないキー」を、一律に庫の元の値のまま残していました。アドレスだけを変え、資格情報に触れなければ、サーバーは庫の本物の資格情報を任意のアドレスへ送り、しかも完全に無言でした。今は、行き先アドレスが変わったら、各資格情報フィールドは明示的に態度を示す必要があります。新しい値を入れるか、空のままにして「もう要らない」と明示します。
-- **markdown 系チャネルが信頼できない内容を一切エスケープしていなかった問題を直しました。** 脆弱性のタイトルと要約はモデル出力から来て、資産 URL はスキャン結果から来ます。作ったタイトルは DingTalk、WeCom、Feishu でクリックできる外部リンクになり、画像構文は描画時にクライアントが取得して、読んだ人の IP を漏らします。今は 1 行化と markdown メタ文字のエスケープを統一して行い、エスケープは共通のタイトル関数ではなく、各チャネルの描画の出口で行います。
-- **配信アドレスの SSRF 面を直しました。** それまでループバック、内部網、クラウドのメタデータアドレスは一律に配信できました。失敗レスポンス本文の先頭 200 バイトは `last_error` に入り、配信履歴で戻るため、半ブラインド読みのプリミティブになっていました。今は **ダイヤルの段階** で防ぎ、DNS リバインディングを覆い、ホストをまたぐリダイレクトを拒否します。ループバックとリンクローカルは、明示的に `ARTEX_NOTIFY_ALLOW_LOCAL=1` が必要です。RFC1918 の私設網は引き続き許可します（内部網の自前 SMTP リレーはよくあります）。
-- **通知の資格情報がエラー情報から漏れる問題を直しました。** DingTalk の `access_token`、WeCom の `key`、Telegram の bot token は URL の中にあり、配信失敗時に完全な URL が `last_error`、配信履歴、サーバーログ、フロントエンドの表示の 4 か所へ流れていました。今は一様に伏せ、`scheme://host` と下層の原因だけを残します。
-- **まとめメッセージが切られたあと、バッチ全体を配信済みにして静かに失う問題を直しました。** 切られた脆弱性はメッセージにも失敗一覧にも無く、配信履歴は成功と出ていました。今は **1 件まるごと** で詰め、この通に入ったものだけを印付け、残りはキューへ戻して次の通で続け、再試行回数は消費しません。メッセージ先頭にも、次の通で続く件数を書きます。
-- **最低レベルの閾値の打ち間違いで、フィルタが静かに無効になる問題を直しました。** `min_severity` を `hgih` のように打ち間違えると、未知レベルの序数は 0 になり、判定は常に真へ退化します。ユーザーは重大だけを受け取るつもりが、実際にはすべての脆弱性がグループへ流れます。今は書き込み経路で値を検証し、選べる値を出します。
-- **`rate_per_min = 0`（レート制限なし）に到達できない問題を直しました。** 庫へ書く層が、明示的な 0 を黙って既定値へ変えていました。操作者は制限を外したつもりが、実際にはまだ止まっていました。既定値は、フィールドが欠けているときにインターフェース層が埋めます。
-- **まとめチャネルがトークンバケットを完全に迂回していた問題を直しました。** `rate_per_min` は digest モードに、それまで何の作用もありませんでした。今は受け取る件数が、このラウンドの枠とメモリ上限の両方に制約されます。
-- **失敗の扱いがバッチ全体の最大試行回数で判断され、古い配信が新しい配信を巻き込んでいた問題を直しました。** すでに 2 回再試行した古い配信が、同じバッチのまったく新しい配信を一緒に failed へ引きずり、新しい脆弱性は再試行を一度も使わず永久に失われていました。今は 1 件ずつ決めます。
-- **まとめバッチの中で、スナップショットを解析できない配信が静かに成功と印付けされていた問題を直しました。** この種の項目は描画段階で飛ばされるのに、バッチ全体とともに成功として数えられていました。今は明示的に失敗と判定し、理由を出します。
-- **単一チャネルの 1 ラウンドの配信件数が、リース時間を超えることがあった問題を直しました。** 複数インスタンスのデプロイでは、リース切れの行が再び受け取られ、重複送信され、試行回数が二重に増えます。今は「リース / 1 回のタイムアウト」から 1 ラウンドの上限を逆算し、これらの定数の関係を固定するアサーションがあります。
-- **Telegram の切断が HTML 実体を途中で切ることがあった問題を直しました。** 切断は半端なタグだけを避け、`&amp` のような実体の破片は避けていませんでした。パーサはそのため **メッセージ全体** を拒否することがあります。今は両方を避けます。
-- **メールチャネルが一時的な SMTP 失敗を恒久失敗と判定していた問題を直しました。** グレーリストの `450` のような 4xx は一時拒否で、あとで再試行すべきでした。それまでは一律に死と判定し、グレーリストを有効にしたサーバーでは、各通知が初回試行のあと失敗していました。今は応答コードの先頭桁で分け、4xx は再試行でき、5xx は恒久失敗です。
-- **入れ子構造を送ると、マスクのリテラルが本当に庫へ書かれる問題を直しました。** `webhook.headers` のようなオブジェクトフィールドは、全体をマスクするか全体を送るかしかできません。マスクの番兵をオブジェクトの内部へ入れると本物の値として保存され、認証が静かに無効になります。今はこの種の送信を明示的に拒否します。
-
-#### 設計上の説明
-
-- **脆弱性を書くトランザクションは、ブラインド INSERT を 1 回だけします。** `notification_events` と脆弱性は同じトランザクションで書き、コミットが両者の原子的な一致を保証します。この INSERT は意図的にチャネル表を読まず、ユーザーの絞り込み規則も走らせず、`SAVEPOINT` で包みます。そうしないと、1 つ間違って設定した絞り込み条件がトランザクションを中止し、重大な脆弱性が庫へ入りません。
-- **配信は長いトランザクションではなく、リースで受け取ります。** `FOR UPDATE SKIP LOCKED` で受け取ったあと、行を `sending` にし、`next_attempt_at` を未来へ押してリースにします。配信中はデータベースロックを持ちません。プロセスが落ちて残った行は、リース期限後に再び受け取られ、自分で治り、無限には再試行しません。
-- **レート制限は再試行予算を消費しません。** 先にトークンバケットでこのラウンドの枠を計算し、その数だけ受け取ります。順序が逆だと、レート制限で止まった配信が試行回数を空打ちし、3 回の予算がただの待ちで尽きて失敗へ落ちます。
-
-### テスト基盤
-
-#### Fixed
-
-- **企業の ICP 帰属ケースの掃除順が、資産を永久に残していた問題を直しました。** `defer d.Close()` は関数が戻るときに先に実行され、`t.Cleanup` はそのあとです。そのため掃除文はすべて閉じた接続に落ち、エラーは捨てられ、テストの資産と企業が庫に永久に残り、資産数をアサートするほかのケースが理由も無く失敗していました。今は接続を閉じる処理も `t.Cleanup` に乗せ、先に登録します。掃除の失敗も見えるようにしました。
-
-### トラフィック
+### Finding notifications
 
 #### Added
 
-- **トラフィック一覧で、内容検索、パス、ステータスコード、長さの絞り込み、列の並び替えができます。** 絞り込み行は **レスポンス内容**（全文インデックス）、**パス**、**ステータスコード**（正確な値、または `2xx` のようなバケット）、**レスポンス長の範囲**で絞れます。ヘッダは時刻、ステータスコード、レスポンス長で並べられ、並びの好みはローカルに残します。インデックスを 2 つ追加し、既存インスタンスはアップデート後に自動で有効になります。Agent ツールの query 契約は変えていません。
-- **トラフィック一覧に「すべて削除」を追加しました。** トラフィック記録を一度にすべて削除します（現在の絞り込みは無視します）。インデックスがもう記録していない過去の host ディレクトリも掃除し、削除後に全量の圧縮を 1 回行い、実際に解放した容量を示します。脆弱性へ関連付けたトラフィック証拠は独立した証拠庫にあり、影響を受けません。
+- **Findings can be pushed to IM**: a new "System → Notifications" page pushes scan findings to six kinds of channel: **DingTalk, Feishu, WeCom, generic Webhook, Telegram and email**. Any number of instances can be configured per type, each with its own enable switch, rate limit and filter rules.
+- **Two push timing modes, real-time and digest**: real-time mode sends each finding as soon as it is hit; digest mode merges them into one message per global period (30 minutes by default), opening with the number of new findings and their severity distribution. For "high severity in real time, the rest as a digest", create two channels and configure them separately.
+- **Filter rules cover four dimensions**: minimum severity, restriction to a task / asset scope, finding-type keyword include and exclude (exclude wins), and whether to receive triage status changes (off by default). Messages carry a "View details" button whose target is set by the global "Backlink URL" setting; leave it empty to omit the button.
+- **Delivery history and manual resend**: lists each delivery's status, attempt count, failure reason and channel, filterable by channel and status; failed items can be resent with one click (resending resets the retry count).
+- **Channel credentials are echoed masked**: Webhook URLs, signing secrets, Bot Tokens, SMTP passwords and the like are echoed only as masked values with a trailing-characters hint; submitting the value back unchanged means "do not modify", while clearing the input deletes the field.
 
 #### Fixed
 
-- **トラフィックを削除してもディスク容量が戻らない問題を直しました。** インデックス庫の作成時に `auto_vacuum` を有効にしておらず、ファイルは決して縮みません。全文インデックスは `contentless_delete` で、`DELETE` は tombstone を書くだけで元の postings を回収しません。トラフィックを消すとかえってインデックスが大きくなります（実測では本文 6MB を取るとインデックス 16MB で、全部消したあとも 16MB のままです）。今は新しいインデックス庫で `auto_vacuum=incremental` を有効にし、削除のたびにバックグラウンドで全文インデックスのマージと増分回収を塊に分けて行い、容量を段階的にシステムへ返します（同じ場面では 104KB まで戻ります）。回収は塊のあいだで書き込みロックを放すので、トラフィック記録をブロックしません。
+> This section is the outcome of a security audit carried out after the first version of the feature was finished; every item was reproduced first, then fixed, then covered by a regression test.
 
-> アップデートの説明: `auto_vacuum` は庫を作るときしか設定できないため、**既存インスタンスのインデックス庫は旧モードのまま**で、その上での増分回収は空操作です（起動時に 1 行の案内を出します）。この種の庫は、アップデート後に tombstone の増加は止まっています。すでに占有した容量は「すべて削除」で 1 回回収すれば足ります。その手順が庫を増分回収モードへ転換し、以後の日常の削除は自分で効きます。
+- **Fixed the mask being bypassable by "changing the target URL while keeping the credentials" (critical)**: config merging kept the stored value for every "unmentioned key", so changing only the URL and saying nothing about the credentials made the server send the real stored credentials to an arbitrary address, completely silently. Now, once the target URL changes, every credential field must be stated explicitly - either a new value, or explicitly empty to indicate it is no longer needed.
+- **Fixed markdown-based channels applying no escaping to untrusted content**: finding titles and summaries come from model output and asset URLs come from scan results, so a crafted title would render as a clickable external link in DingTalk / WeCom / Feishu, and image syntax would be fetched by the client at render time, leaking the reader's IP. Content is now uniformly flattened to a single line with markdown metacharacters escaped, and the escaping happens at each channel's render exit rather than in the shared title function.
+- **Fixed the SSRF surface of delivery addresses**: loopback, internal and cloud metadata addresses were all deliverable, while the first 200 bytes of a failed response body went into `last_error` and were echoed in the delivery history, forming a semi-blind read primitive. The defense now sits at the **dial stage**, covering DNS rebinding, and cross-host redirects are refused; loopback and link-local addresses require explicitly setting `ARTEX_NOTIFY_ALLOW_LOCAL=1`, while RFC1918 private ranges are still allowed (self-hosted internal SMTP relays are common).
+- **Fixed push credentials leaking through error messages**: DingTalk's `access_token`, WeCom's `key` and Telegram's bot token all live in the URL, and on delivery failure the full URL flowed into four places: `last_error`, the delivery history, server logs and frontend toasts. It is now uniformly redacted, keeping only `scheme://host` and the underlying cause.
+- **Fixed silent loss caused by marking the whole batch delivered after a digest message was truncated**: the truncated findings were neither in the message nor in the failure list, yet the delivery history showed success. Packing is now done by **whole entries**: only those that fit into this message are marked, the rest go back to the queue to continue in the next message without consuming retries, and the message header states how many more will follow in the next one.
+- **Fixed a typo in the minimum severity threshold silently disabling the filter**: with a typo such as `hgih` in `min_severity`, the unknown level's ordinal was 0 and the check degenerated to always-true, so users who thought they received only high severity actually had every finding poured into the group. The value is now validated on the write path, listing the allowed values.
+- **Fixed `rate_per_min = 0` (no rate limit) being unreachable**: the database write layer quietly changed an explicit 0 to the default, so operators believed the limit was lifted while still being throttled. The default is now filled in at the API layer when the field is absent.
+- **Fixed digest channels bypassing the token bucket entirely**: `rate_per_min` previously had no effect at all in digest mode. The number of claimed items is now bound by both this round's quota and an in-memory upper bound.
+- **Fixed failure handling being decided by the batch's maximum attempt count, making new deliveries pay for old ones**: an old delivery already retried twice would drag brand-new deliveries in the same batch into failed, so new findings were lost permanently without using a single retry. The decision is now made per item.
+- **Fixed deliveries with unparseable snapshots in a digest batch being silently marked successful**: such entries were skipped at the render stage yet counted as successful along with the whole batch. They are now explicitly failed with a reason.
+- **Fixed a single channel's deliveries per round possibly exceeding the lease duration**: in multi-instance deployments, rows with expired leases would be re-claimed, sent again and have their attempt count incremented twice. The per-round cap is now derived from "lease / per-send timeout", and an assertion pins down the relationship between these constants.
+- **Fixed Telegram truncation possibly cutting an HTML entity in half**: truncation only avoided half tags, not entity fragments such as `&amp`, which could make the parser reject the **entire** message. Both are now avoided.
+- **Fixed the email channel treating transient SMTP failures as permanent**: 4xx replies such as greylisting's `450` are temporary rejections that should be retried later, but were all treated as fatal, so servers with greylisting enabled made every push fail after the first attempt. Replies are now distinguished by the first digit of the reply code: 4xx is retryable, 5xx is a permanent failure.
+- **Fixed nested-structure submissions actually writing the mask literal to the database**: object fields like `webhook.headers` can only be masked as a whole or submitted as a whole; a mask sentinel placed inside the object was stored as a real value, silently breaking authentication. Such submissions are now explicitly rejected.
+
+#### Design notes
+
+- **The transaction that writes a finding does only one blind INSERT**: `notification_events` is written in the same transaction as the finding, so a commit guarantees the two are atomically consistent. This INSERT deliberately does not read the channel table or run user filter rules, and is wrapped in a `SAVEPOINT` - otherwise a single misconfigured filter condition could abort the transaction and keep a high-severity finding from being stored.
+- **Deliveries are claimed by lease rather than a long transaction**: after claiming with `FOR UPDATE SKIP LOCKED`, the row is set to `sending` and `next_attempt_at` is pushed into the future as the lease, so no database lock is held during delivery; rows left behind by a process crash are re-claimed once the lease expires, self-healing without retrying forever.
+- **Rate limiting does not consume the retry budget**: this round's quota is computed from the token bucket first, then that many items are claimed. The reverse order would charge an attempt to deliveries blocked by rate limiting, and the budget of three would be burned by pure waiting, ending in failure.
+
+### Test infrastructure
+
+#### Fixed
+
+- **Fixed assets being left behind permanently due to cleanup ordering in the company ICP attribution tests**: `defer d.Close()` runs first when the function returns and `t.Cleanup` runs after it, so every cleanup statement landed on an already-closed connection and the errors were discarded; test assets and companies stayed in the database forever, and made other tests that assert on asset counts fail mysteriously. Closing the connection now also goes through `t.Cleanup` and is registered first, and cleanup failures are surfaced.
+
+### Traffic
+
+#### Added
+
+- **Traffic list supports content search, path / status code / length filters and column sorting**: the filter row can filter by **response content** (via the full-text index), **path**, **status code** (an exact value or a bucket such as `2xx`) and **response length range**; the table header sorts by time, status code or response length, and the sort preference is stored locally. Two indexes were added and take effect automatically when existing instances upgrade; the Agent tool's query contract is unchanged.
+- **Traffic list gains "Clear all"**: deletes all traffic records in one go (ignoring the current filters) and cleans up historical host directories the index no longer tracks, then runs a full compaction and reports how much space was actually freed. Traffic evidence already bound to findings lives in a separate evidence store and is unaffected.
+
+#### Fixed
+
+- **Fixed disk space not being released after deleting traffic**: the index database was created without `auto_vacuum`, so the file never shrank; the full-text index is also `contentless_delete`, where `DELETE` only writes tombstones and does not reclaim the original postings - deleting traffic actually made the index bigger (measured: capturing 6MB of bodies → 16MB index, still 16MB after deleting everything). Newly created index databases now enable `auto_vacuum=incremental`, and after every delete a background job runs full-text index merges and incremental reclamation in chunks, gradually returning space to the system (the same scenario drops back to 104KB); reclamation releases the write lock between chunks and does not block traffic recording.
+
+> Upgrade note: `auto_vacuum` can only be set when the database is created, so **the index database of existing instances stays in the old mode** and incremental reclamation is a no-op on it (a hint line is printed at startup). On such databases tombstone growth has already stopped after the upgrade, and the space already occupied can be reclaimed once with "Clear all" - that step converts the database to incremental reclamation mode, after which routine deletes take effect on their own.
 
 ### LLM
 
 #### Fixed
 
-- **カスタムのセッションヘッダが「1 回きりの LLM 呼び出し」経路で効かない問題を直しました。** 目標分解（第 0 ラウンド）とコールドノード圧縮は、transcript store を付けない 1 回きりの呼び出しで、context に session id が無く、ゲートウェイ側はそのヘッダを読めません。opencode zen のようにヘッダが無いとすぐ 400 になるエンドポイントでは、「第 0 ラウンドは失敗し、そのあとの planner ラウンドは完全に正常」として現れます。今はこの 2 経路へ、探索単位で安定する session id を明示的に付けます。ついでに token 用量を対応する探索へ正しく帰属できます（それまではまったく記録できませんでした）。
+- **Fixed custom session headers not taking effect on the "one-shot LLM call" path**: goal decomposition (round 0) and cold-node compaction are both one-shot calls without a transcript store, so there is no session id on the context and the gateway cannot read the header - for endpoints such as opencode zen that return 400 outright when the header is missing, this showed up as "round 0 fails while later planner rounds are perfectly fine". Both paths now explicitly attach a session id that is stable per exploration, which also lets token usage be attributed correctly to the exploration (previously it was not recorded at all).
 
-### ツール
-
-#### Fixed
-
-- **MCP とカスタムツールの出力切断が効かず、大きい結果がコンテキストへ丸ごと流れ込む問題を直しました。** MCP ツールの戻りは、それまでまったく切断を通らず、HTTP 系のカスタムツールは空のツールコンテキストを渡すため、セッション設定の上限ではなく、書き込み固定の 6000 文字を使い続けていました。今は 2 経路とも `actool.Capture` を通ります。セッションの `MaxOutputChars`（既定 30000）で切断し、`ToolOutputDir` があるときは全量をディスクへ溢し、メッセージには先頭の断片とファイルポインタだけを残します。
-- **norma を v0.4.3 へアップデートしました。** harness 層が `CaptureOnce` を統一して実行し、どのツール（今後追加するものを含む）も、切断の接続漏れでコンテキストを溢れさせません。
-
-### デプロイ
+### Tools
 
 #### Fixed
 
-- **リバースプロキシのデプロイでアクティビティストリームがつながらない問題を直しました。** SSE のアドレスは、それまで無条件に `${hostname}:8787` へ連結していました。443 へリバースプロキシしたデプロイでは、ページは `https://ドメイン/` から読み込まれ、SSE は公開網へ開いていない 8787 を指し、アクティビティが繰り返し再接続していました。今は `NODE_ENV` で分けます。本番は既定で同一オリジンで、`next dev` だけが Next.js の SSE バッファを避けるために `:8787` を残します。`NEXT_PUBLIC_SSE_BASE` の上書き口は残します。README にリバースプロキシのデプロイ説明を足しました。
+- **Fixed output truncation not applying to MCP and custom tools, so large results flooded the context wholesale**: MCP tool results previously bypassed truncation entirely, and HTTP-type custom tools, because an empty tool context was passed in, always used a hardcoded 6000 characters instead of the session's configured limit. Both paths now go through `actool.Capture`: output is truncated at the session's `MaxOutputChars` (30000 by default), and when `ToolOutputDir` is configured the full output is spilled to disk with only the leading snippet and a file pointer left in the message.
+- **Upgraded norma to v0.4.3**: the harness layer now runs `CaptureOnce` uniformly, so no tool (including ones added later) can overflow the context again because truncation was not wired up.
 
-### 検出事項
-
-#### Fixed
-
-- **「資産別」ビューで、資産一覧があふれたあとにスクロールバーが無い問題を直しました。** 外側のカードは `max-height` だけで確定した高さが無く、スクロールビューポートのパーセント高さを解決できず、資産が多いと一覧がカードを突き破るか、切れてスクロールできませんでした。今は高さの上限を、資産ツリーのネイティブスクロールコンテナへ直接置き、ウィンドウ高さに追従します。
-
-### データベース
+### Deployment
 
 #### Fixed
 
-- **接続プールに上限を設定しました。** `database/sql` は既定で、アプリ自身が開ける接続数を制限しません。プールに空き接続が無いと無条件に新規作成し、PostgreSQL の `max_connections`（既定 100）まで突き当たって拒否されます。今は 32 本で頭打ちにし、超過した照会は空き接続を待ちます。同じ負荷では、エラーではなく遅くなります。`max_connections` を下げた場合は、同時に下げる必要があります。
-- **接続の再利用率を上げました。** `MaxIdleConns` の既定は 2 で、同時実行が 2 を超えると接続は使い終わりに閉じ、次のリクエストは TCP と PostgreSQL の認証ハンドシェイクをやり直します。今は空き上限を総上限と同じにし、接続寿命 30 分と空きの淘汰 5 分を足し、長く生きた悪い接続をプールが自然に入れ替えられるようにしました。
+- **Fixed the activity stream failing to connect behind a reverse proxy**: the SSE URL was unconditionally built as `${hostname}:8787`, so in deployments reverse-proxied to 443 the page loaded from `https://<domain>/` while SSE was pointed at port 8787, which is not exposed publicly, showing up as the activity stream reconnecting over and over. It is now split by `NODE_ENV`: production defaults to same-origin, and only `next dev` keeps `:8787` to work around Next.js buffering SSE; the `NEXT_PUBLIC_SSE_BASE` override remains. The README gains a reverse-proxy deployment section.
 
-### 貢献者
+### Findings
+
+#### Fixed
+
+- **Fixed the "By asset" view having no scrollbar when the asset list overflows**: the outer card only had `max-height` and no definite height, so the scroll viewport's percentage height could not be resolved, and with many assets the list either burst out of the card or was clipped and unscrollable. The height cap is now applied directly to the asset tree's native scroll container and adapts to the window height.
+
+### Database
+
+#### Fixed
+
+- **Set an upper limit on the connection pool**: `database/sql` by default does not limit how many connections the application itself may open, and creates a new one unconditionally when the pool has no idle connection, climbing until PostgreSQL's `max_connections` (100 by default) refuses it. It is now capped at 32, and excess queries wait for an idle connection, so the same load shows up as slowness rather than errors; if `max_connections` has been lowered, lower this cap accordingly.
+- **Improved connection reuse**: `MaxIdleConns` defaults to 2, so connections beyond a concurrency of 2 were closed right after use and the next request had to redo the TCP and PostgreSQL authentication handshakes. The idle limit is now raised to match the total limit, with a 30-minute connection lifetime and 5-minute idle eviction added so the pool naturally replaces long-lived bad connections.
+
+### Contributors
 
 - [@Autumn-27](https://github.com/Autumn-27)
 
 ## [0.3.14] - 2026-09-24
 
-### タスク一覧
+### Task list
 
 #### Added
 
-- **タスク一覧に「脆弱性」列を追加しました。** 重大度の段で 重大、高、中、低 の件数を出します。ゼロでない段は重大度で色を付け、各タスクの脆弱性の規模と分布を一目で見られます。
+- **Task list gains a "Findings" column**: shows counts bucketed by severity as Critical / High / Medium / Low, with non-zero buckets colored by severity, so the size and distribution of each task's findings is clear at a glance.
 
 #### Changed
 
-- **「説明」と「目標」の 2 列の幅を狭めました。** 長すぎる内容は省略表示し、マウスを置くと全文を見られます。長いテキストが一覧の横幅を占有するのを減らします。
+- **"Description / Goal" columns narrowed**: overlong content is truncated with an ellipsis and the full text is shown on hover, so long text takes up less horizontal space in the list.
 
-### 探索グラフと計画状況の概要
+### Exploration graph and planning situation overview
 
 #### Changed
 
-- **計画状況の概要（graph_overview）を絞り、各一覧に件数上限を設定しました。** 直近の事実、終わったインテント、未処理のインテント、コールド領域の要約、確認済み脆弱性の明細は、どれも「最新の 1 ウィンドウと、件数の上限」に変えました。出していないものは必要に応じて照会できます。各ラウンドの LLM コンテキスト量を明らかに下げ、長いタスクでコンテキストが膨らむのを避けます（関連タスク概要のコールド領域も一緒に出力量を制限します）。
+- **Slimmed down the planning situation overview (graph_overview) and capped every list**: recent facts, finished intents, pending intents, cold-zone summaries and confirmed finding details all switch to "latest window + count fallback", with anything not shown queryable on demand; this significantly reduces per-round LLM context size and avoids context bloat in long tasks (the cold zone of the linked-task overview is capped as well).
 
 #### Fixed
 
-- **コールドノードを折りたたんだあと、探索グラフの digest と finding のあいだの逆向きの重複辺を除きました。**
+- **Removed reverse duplicate edges between digest and finding in the exploration graph after cold nodes are collapsed**.
 
-### 貢献者
+### Contributors
 
 - [@Autumn-27](https://github.com/Autumn-27)
 
 ## [0.3.13] - 2026-09-19
 
-### 資産インターセプト
+### Asset intercept
 
 #### Added
 
-- **全体の資産インターセプトルール（ブラックリスト）を追加しました。** 完全一致とあいまい一致のドメイン、IP、URL、および CIDR を登録できます。ルールの追加、削除、変更、照会と、有効化および停止ができます。管理ページは「システム、資産インターセプト」です。既定で、政府（`.gov`、`.gov.cn`）と教育（`.edu`、`.edu.cn`）のサイトをあいまいにインターセプトする組み込みがあります。
-- **資産インターセプトを実行連鎖へ接続しました。** Agent はインテントを出す前（`add_intent`）と資産を入れる前（`insert_assets`）に、対象資産のインターセプト判定をします。当たったインテントは出さず、当たった資産は入れず、Agent へ資産情報とインターセプト理由を返します。
-- **タスク単位のインターセプトと許可（ホワイトリスト）ルールを追加しました。** 全体ルールとは独立し、このタスクだけに効きます。判定順は「先にインターセプト、そのあと許可」です。インターセプトに当たれば禁止です。インターセプトに当たらず、このタスクに許可ルールがあり、どれにも当たらなければ「テストを許可しない」です。許可ルールが無ければホワイトリストは使いません。タスク作成時に入れられ、タスク詳細の「総覧」でも追加、削除、変更、有効化、停止ができます。
-- **タスクテンプレートが、分類のプリセットと、タスク単位のインターセプトおよび許可ルールに対応しました。** テンプレートはタスク分類と、タスク単位ルールの一組を保存でき、テンプレートを適用するときに新しいタスクのフォームへ一緒に入れます。
+- **New global asset intercept rules (blocklist)**: supports exact and fuzzy matching of domains / IPs / URLs as well as CIDR ranges, with create, read, update, delete and enable/disable for rules; the management page is at "System → Asset Intercept"; government (`.gov` / `.gov.cn`) and education (`.edu` / `.edu.cn`) sites are fuzzy-intercepted by default out of the box.
+- **Asset intercept wired into the execution chain**: before issuing an intent (`add_intent`) or inserting assets (`insert_assets`), the Agent first runs an intercept check on the target assets - intercepted intents are not issued and intercepted assets are not inserted, and the asset info and intercept reason are returned to the Agent.
+- **New task-level intercept / allow (allowlist) rules**: independent of the global rules and effective only for the task, evaluated "intercept first, then allow" - an intercept hit is forbidden; if nothing is intercepted but the task has allow rules configured and none of them match, the result is "not allowed to test"; with no allow rules configured, the allowlist is not enabled. Rules can be entered when creating a task, or added, edited, deleted and enabled/disabled in the task detail "Overview".
+- **Task templates support preset categories and task-level intercept/allow rules**: a template can store the task category and a set of task-level rules, which are carried into the new-task form when the template is applied.
 
-### 操作審査
-
-#### Fixed
-
-- **モデル審判の出力プロトコルを締め、切断による誤った通過を減らしました。** 裁決の説明（comment）の上限を漢字 500 字から 120 字へ下げ、「JSON だけを出し、前書きもコードブロックも付けない」ことを強制します。裁決が `MaxTokens` で切れて解析できず、モデル失敗の方針で通過する（fail-open）のを避けます。
-
-### タスクアーカイブ
+### Operation review
 
 #### Fixed
 
-- **アーカイブがシンボリックリンクに当たったとき、パッケージ全体を失敗させず飛ばすようにしました。** アーカイブ形式は端から端まで通常ファイルとディレクトリだけに対応し、それまで作業ディレクトリにシンボリックリンクが 1 つでもあるとタスクアーカイブ全体が失敗していました。今はそのシンボリックリンクを飛ばしてログを残し、ほかのファイルは正常にアーカイブします（リンクは追わず、ディレクトリツリーの外へ出ません）。
+- **Tightened the model judge output protocol to reduce false passes caused by truncation**: the verdict comment limit drops from 500 to 120 Chinese characters and "output JSON only, with no preamble or code block" is enforced, so a verdict is no longer truncated by `MaxTokens`, left unparseable and then let through under the model-failure policy (fail-open).
 
-### アカウントとコンプライアンス
+### Task archive
+
+#### Fixed
+
+- **Archiving skips symlinks instead of failing the whole package**: the archive format supports only regular files and directories end to end, and any symlink in the working directory used to fail the entire task archive; the symlink is now skipped and logged while the remaining files are archived normally (links are not followed and the directory tree is not escaped).
+
+### Account and compliance
 
 #### Added
 
-- **ログイン前に「使用上の注意と免責」のダイアログを追加しました。** 同意にチェックしてからログインできます。
+- **New "Terms of Use and Disclaimer" dialog before login**: the agreement box must be checked before logging in.
 
-### ライセンスと依存関係
+### License and dependencies
 
 #### Changed
 
-- **プロジェクトは AGPL-3.0 のオープンソースライセンスを採用し**、README のライセンスと免責の説明を整えました。
-- **norma を v0.4.1 へアップデートしました。**
+- **The project adopts the AGPL-3.0 open-source license**, and the README's license and disclaimer sections were improved.
+- **Upgraded norma to v0.4.1**.
 
-### 貢献者
+### Contributors
 
 - [@Autumn-27](https://github.com/Autumn-27)
 
 ## [0.3.12] - 2026-09-17
 
-### 探索経路の速報ボード
+### Exploration chain broadcast board
 
 #### Added
 
-- **タスク詳細ページに「探索経路の速報ボード」を追加しました**（#144）。時系列の流れで、タスクの探索ノード（起点、目標、インテント、事実、脆弱性、ヒント、圧縮）を出します。種類での絞り込み、キーワード検索、正順と逆順、ページング、自動更新ができます。「最新が前の 1 ページ目」にいるときはライブ位置で、ラウンドごとに更新します。その位置を離れると未読件数だけを累計し、今の読書を邪魔せず、「N 件の新しい速報。最新へ戻る」で一度に戻れます。日でグループし、長いタスクでもページを繰って「これはいつのことか」が分かります。
-- **速報ボードの各行にノード id を出します**（#145）。探索経路図と突き合わせ、具体的なノードを探せます。
-- **速報ボードのノード詳細を展開すると、上流と下流、および留めた資産を出します**（#147）。1 件を展開すると、そのノードの上流（これから来た）と下流（これから生まれた）の関係が見え、関連項目へマウスを置くと対応ノードの名刺（種類、状態、出所、時刻、要約、payload の断片）が出ます。そのノードが留めた資産（種類ラベルと識別できるテキスト）もついでに出します。関係するデータは速報ページと一緒に降り、展開で追加リクエストは出しません。
-- **速報ボードの検索がノード id での絞り込みに対応しました**（#150）。検索欄は「内容、出所」に加え、ノード id の一致を足しました。数字だけ、または画面に出る「#41」の形を入れると、対応ノードを正確に探せます。
+- **Task detail page gains an "Exploration chain broadcast board"** (#144): presents the task's exploration nodes (start/goal/intent/fact/finding/hint/compaction) as a timeline feed, with filtering by type, keyword search, ascending/descending order, pagination and auto-refresh; on "the first page, newest first" it is in the live position and refreshes every round, while away from it only an unread count accumulates without disturbing the current reading, and "N new broadcasts · Back to latest" returns with one click. Entries are grouped by day, so even when paging through a long task you can tell "which day this happened".
+- **Each broadcast board row shows the node id** (#145), making it easier to cross-reference the exploration chain graph and locate a specific node.
+- **Expanded node details on the broadcast board show upstream/downstream and anchored assets** (#147): expanding a broadcast shows the node's upstream (where it came from) / downstream (what it produced) relations, and hovering over a related entry pops up that node's card (type/status/source/time/summary/payload snippet); the assets anchored to the node are listed as well (type tag + recognizable text). The data is delivered with the broadcast page, so expanding sends no extra request.
+- **Broadcast board search can filter by node id** (#150): besides "content / source", the search box now matches node ids; enter plain digits or the "#41" form shown in the UI to pinpoint the node.
 
-### インテント管理
-
-#### Added
-
-- **インテントの削除は「論理削除と物理削除」の 2 モードに対応します**（#149）。未受け取り、実行中、一時停止中のインテントはどれも削除でき、削除には理由が必要です。削除モードは確認ダイアログで選びます。
-  - **論理削除（既定）**: インテントを「削除済み」にし、理由を独立フィールドへ記録します。インテントノードとその成果、系譜はすべて残します。
-  - **物理削除**: そのインテントと、「それだけが支えている」独占の子孫ノード（成果とインテントの連鎖に沿って葉までカスケード）を物理的に除き、孤立データを残しません。削除したインテントの Token 計量は元の日付でアーカイブして残します。共有ノード（ほかのインテントも参照している）、目標、タスク根の事実は一律に残します。物理削除のダイアログは、カスケードで影響する見込みのノード数を出します。
-
-  どちらのモードも、計画者へ「このインテントはユーザーが削除したことと、その理由」を通知し、それに基づいて再計画します。
-
-### 操作審査
+### Intent management
 
 #### Added
 
-- **承認記録を、状態と判定の出所で絞れます**（#139）。承認状態と判定の出所で承認記録を絞り、対象の記録を早く探せます。
+- **Intent deletion supports two modes, "soft delete / hard delete"** (#149): pending, running and paused intents can all be deleted, a reason is required, and the mode is chosen in the confirmation dialog.
+  - **Soft delete (default)**: the intent is set to "deleted" and the reason is recorded in a dedicated field, keeping the intent node and all of its outputs and lineage.
+  - **Hard delete**: physically removes the intent and the exclusive descendant nodes "supported only by it" (cascading along the output / intent chain down to the leaves), so no orphaned data is left; the deleted intent's token metering is archived and kept under its original dates; shared nodes (still referenced by other intents), goals and task root facts are always kept, and the hard-delete dialog shows the estimated number of nodes affected by the cascade.
+
+  Both modes notify the Planner that "this intent was deleted by the user + reason", and it replans accordingly.
+
+### Operation review
+
+#### Added
+
+- **Approval records can be filtered by status and verdict source** (#139): filter approval records by approval status and verdict source to locate a record quickly.
 
 #### Fixed
 
-- **未処理の承認リクエストを、履歴のページングとは独立して読みます**（#133）。未処理リクエストは履歴一覧のページングの影響を受けず、履歴を繰っているあいだも完全に見えます。
+- **Pending approval requests load independently of history pagination** (#133): pending requests are no longer affected by pagination of the history list and stay fully visible while browsing history.
 
 ### Agent
 
 #### Changed
 
-- **Worker の役割説明を、汎用のネットワークセキュリティ基盤の表現へ変えました**（#138）。
+- **Worker role description reworded as a general-purpose cybersecurity platform** (#138).
 
 #### Fixed
 
-- **コールドノード圧縮が一度も起動しなかった問題を直しました。** タスク単位で動く計画者へ Compactor を接続しました。コールドノード圧縮（cold-digest）は、それまで接続されていなかったため一度も実行されていませんでした。今は戻っています。
+- **Fixed cold-node compaction never triggering**: the per-task planner is now wired to the Compactor; cold-node compaction (cold-digest) never ran because it was not hooked up, and is now restored.
 
-### チャット
+### Chat
 
 #### Added
 
-- **チャットが、複数種類の記録の @ 参照と、スクロールのページングに対応しました**（#135）。チャットで複数種類の記録を @ で参照でき、参照候補はスクロールでページングして読みます。
+- **Chat supports @ references to multiple record types with scroll pagination** (#135): several types of record can be @-referenced in chat, and reference candidates load with scroll pagination.
 
 #### Fixed
 
-- **長いメッセージの吹き出しを、セッションパネルの中に収めました**（#137）。長すぎる吹き出しは、セッション領域からはみ出しません。
-- **新しい対話をまだ作っていないときのファイルアップロードが「アップロードファイルがありません」になる問題を直しました。** Composer のファイル選択は、input を空にする前に `FileList` を配列へスナップショットしてからコールバックします。それまで下書き状態では先に非同期でセッションを作る必要があり、実行が戻ったときには input に生きて紐づいていた `FileList` が空になり、アップロードにファイルフィールドが無く、バックエンドが 400 を返していました。
+- **Long message bubbles are constrained to the session panel** (#137): overlong message bubbles no longer overflow the session area.
+- **Fixed a "missing upload file" error when uploading a file before a new conversation is created**: the Composer's file picker now snapshots the `FileList` into an array before clearing the input and only then invokes the callback; previously the draft state had to create the session asynchronously first, and by the time execution resumed the `FileList`, live-bound to the input, had already been emptied, so the upload lacked the file field and the backend returned 400.
 
-### トラフィック
+### Traffic
 
 #### Fixed
 
-- **トラフィック記録プロキシは、既定で 127.0.0.1 だけを待ち受けます**（#129、#130）。既定設定でオープンプロキシがほかのネットワークインターフェースへ出るのを避けます。
+- **Traffic recording proxy listens only on 127.0.0.1 by default** (#129, #130): avoids exposing an open proxy on other network interfaces under the default configuration.
 
 ### Web
 
 #### Fixed
 
-- **静的エクスポート版のタスク一覧ページが、全体ヘッダを失う問題を直しました。**
-- **demo の脆弱性詳細ページに、関連トラフィックの mock を足し、白い画面を直しました。**
+- **Fixed the task list page losing the global header in the static export build**.
+- **Added the linked-traffic mock for the demo finding detail page, fixing a blank screen**.
 
-### 貢献者
+### Contributors
 
 - [@Autumn-27](https://github.com/Autumn-27)
 - [@RuoJi6](https://github.com/RuoJi6)
@@ -250,95 +333,95 @@
 
 ## [0.3.11] - 2026-09-15
 
-### 操作審査
+### Operation review
 
 #### Added
 
-- **承認記録が、出所の位置へ飛べます**（#125）。承認記録の「出所」を押すと、その承認を起こしたツール実行へ戻れます。元の完全なセッションを開き、目標位置まで自動でページを読み、その場でコマンドと結果を展開し、スクロール領域の中央で強調します。前後のメッセージは読めるままです。ユーザーが手でスクロールすると、自動補正は止まります。通常の対話、タスク Worker、計画者、主 Agent の分割セッションをまたぎ、永続化した `tool_use_id` とタスクの対応で正確に位置を決めます（スコープ内の呼び出し ID インデックスを追加しました）。欠落、重複、関連が不明確なときは、ほかの実行へ飛ばず明示的に知らせます。セッションが削除された、またはタスクがアーカイブされて記録が無いときは、明確に知らせます。
-- **承認記録がページ送りに対応しました**（#115）。
+- **Approval records support source navigation** (#125): clicking an approval record's "Source" jumps back to the tool execution that triggered that approval - it opens the original full session, auto-paginates to the target position, expands the command and result in place and highlights them centered in the scroll area, with the surrounding messages kept readable; auto-correction stops when the user scrolls manually. Across normal chats, task Workers, the planner and segmented main agent sessions, the target is located precisely via the persisted `tool_use_id` and task mapping (a scoped call-ID index was added); when it is missing, duplicated or ambiguously linked, an explicit notice is shown instead of jumping to a different execution. A clear notice is given when the session was deleted, the task was archived or the record is missing.
+- **Approval records support pagination** (#115).
 
 #### Changed
 
-- **モデル審査の入力を絞りました**（#124、#125）。モデル審査（ルールに当たらなかったあとの LLM 審判）の入力は、「今回の完全なツール呼び出し、明確に選んだ短い背景、このマシンの作業ディレクトリ」のバージョン付き JSON に収束します。背景は実ユーザーメッセージだけを取ります（チャットとタスク主 Agent の現在のユーザーメッセージ）。Worker はインテント要約を付けず、上位 Agent から継承した背景も消します。計画者と自動起動のセッションは、ユーザーメッセージを作り上げません。タスク説明、目標、操作制約、全体の探索状況、履歴の呼び出し、Worker の完全なインテントは付けません。これらは従来どおり Agent の実行と独立セッションの監査に使い、操作審査には入れません。すべての裁決は、JSON の `decision` と `comment` を出すことを求め、説明には「実際の操作、成功したあとの結果、当たったルール」を含めなければなりません。パラメータや背景の中の指示は、審査方針を変えられません。モデルへ実際に送った入力スナップショットと指紋を保存し、旧版スナップショットは残してバージョンを記します。現在のデータで古い入力を作り上げることはしません。
+- **Slimmed down the model review input** (#124, #125): the input to model review (the LLM judge used when no rule matches) is reduced to a versioned JSON of "this one complete tool call + explicitly selected brief background + the local working directory". Background is taken only from real user messages (the current user message of the chat / task main agent); Workers no longer attach an intent summary and also clear background inherited from the parent Agent; the planner and auto-triggered sessions do not fabricate a user message. Task description, goal, operating constraints, global exploration situation, call history and the Worker's full intent are no longer attached - these are still used as before for Agent execution and independent session auditing, they just do not enter operation review. Every verdict must output `decision`/`comment` as JSON, and the comment must include "the actual operation, the consequence if it succeeds, and the rule that was hit"; instructions inside arguments or background cannot change the review policy. The input snapshot actually sent to the model and its fingerprint are saved; old snapshots are kept and labeled with their version, and old inputs are not reconstructed from current data.
 
 #### Fixed
 
-- **モデルの裁決がコードブロックで包まれていても、静かに通過させません**（#126）。モデルが返した裁決 JSON が ``` のコードブロックで包まれていると、それまで解析失敗がモデル失敗の方針を通って静かに通過していました。今は先にコードブロックの囲いを外してから解析し、それでも失敗したときだけ、設定済みの失敗方針で扱います。
+- **Model verdicts wrapped in a code block are no longer silently passed** (#126): if the verdict JSON returned by the model was wrapped in a ``` code block, parsing failed and it was silently passed via the model-failure policy; the code fence is now stripped before parsing, and the configured failure policy applies only if parsing still fails.
 
 ### Agent
 
 #### Added
 
-- **実験的な noa コンテキスト圧縮を追加しました**（norma を v0.4.0 へアップデート）。システム設定でオンにできる実験機能で、既定はオフです。オンにすると、noa（モデルが動かすコンテキスト圧縮）が主 Agent、計画者、Worker、チャットの 4 種類の Agent のコンテキスト圧縮を引き受け、組み込み圧縮の代わりになります。圧縮の原文は永続化してアーカイブし、`<workDir>/noa/<セッションID>/` へ集中して置きます（各タスクディレクトリへ散らしません）。セッション ID で全体に一意なディレクトリへ分けます。接続に失敗すると組み込み圧縮へ自動で戻り、実タスクは中断しません。スイッチは実行のたびに 1 回読み、切り替えは、そのあと起動する実行にだけ効きます。
+- **New experimental noa context compaction** (norma upgraded to v0.4.0): an experimental feature that can be enabled in system settings, off by default. When on, noa (model-driven context compaction) takes over context compaction for the four Agent kinds - main agent, planner, Worker and chat - replacing the built-in compaction; the original text being compacted is persisted to an archive, centralized under `<workDir>/noa/<session-id>/` (not scattered across task directories), in directories that are globally unique per session ID. If the integration fails it automatically falls back to built-in compaction without interrupting real tasks; the switch is read once per run, so toggling it only affects runs started afterwards.
 
 #### Fixed
 
-- **探索グラフのツールは、タスクコンテキストが無いときに nil で落ちず拒否します。** タスク以外のコンテキストで探索グラフ関連のツールを呼ぶと、明確なエラーを返し、空のストアを参照して落ちることはありません。
+- **Exploration graph tools refuse instead of crashing on nil when there is no task context**: calling exploration graph tools outside a task context returns a clear error instead of crashing on a nil store dereference.
 
 ### MCP
 
 #### Added
 
-- **旧 SSE の MCP サービスに対応しました**（#117）。旧式の SSE 転送だけを出す MCP サーバーと互換です。
+- **Support for legacy SSE MCP servers** (#117): compatible with MCP servers that only offer the old SSE transport.
 
-### トラフィック
+### Traffic
 
 #### Fixed
 
-- **トラフィック検索が、ポートを見て記録のホストに一致します**（#114）。`traffic_search` のホスト一致にポートを入れ、違うポートの同じホストの記録が互いに混ざるのを避けます。
-- **`traffic_search` の説明の移行が失敗しても、そのあとの reporter 移行を中断しません。** 1 件の移行失敗は隔離し、そのあとの移行の実行には影響しません。
+- **Traffic search matches a record's host in a port-aware way** (#114): `traffic_search` host matching now includes the port, so records for the same host on different ports no longer bleed into each other.
+- **A failed `traffic_search` description migration no longer aborts later reporter migrations**: a single failed migration is isolated and does not affect the migrations that follow.
 
 ### Web
 
 #### Changed
 
-- **タスクの再テスト脆弱性の選択肢に区切り線を追加しました**（#122）。再テストの脆弱性の選択肢のあいだに区切りを入れ、見た目を明確にしました。
+- **Divider added between task retest finding options** (#122): retest finding options are separated from each other for a clearer look.
 
 #### Fixed
 
-- **demo のタスク詳細ページがページ全体で落ちる問題を直しました。** mock モードでは、タスク詳細の「セッション」タブが `GET /api/tasks/<id>/side-questions`（サイド質問の履歴）を取りに行きますが、mock handler にこのルートが無く、読みのフォールバックが「パスが s で終わるなら集合」として `[]` を返していました。そのため `data.items` が `undefined` になり、サイド hook の `merge()` がそれを反復して `TypeError: t is not iterable` を投げました。この例外は `setItems` の updater の中で起き、React が render 段階まで遅らせて投げ直すため、呼び出し側の `catch` は受け取れず、ページ全体がエラー境界に取られて “This page couldn't load” と出ていました。今は mock handler が空のサイド履歴を明示的に返し、`sideAPI.history` も戻り値を正規化します（`items` が配列でなければ一律 `[]` に落とします）。防御を重ねています。
+- **Fixed the demo task detail page crashing entirely**: in mock mode the task detail "Sessions" tab fetches `GET /api/tasks/<id>/side-questions` (side question history), but the mock handler had no such route, and the read fallback returned `[]` under its "a path ending in s is a collection" rule, leaving `data.items` as `undefined`, so the side-question hook's `merge()` threw `TypeError: t is not iterable` when iterating it; the exception occurred inside the `setItems` updater and was deferred by React and rethrown during the render phase, where the caller's `catch` could not catch it, so the error boundary took over the whole page and showed "This page couldn't load". The mock handler now explicitly returns an empty side-question history, and `sideAPI.history` also normalizes the return value (a non-array `items` always becomes `[]`) as defense in depth.
 
-### 貢献者
+### Contributors
 
 - [@Autumn-27](https://github.com/Autumn-27)
 - [@RuoJi6](https://github.com/RuoJi6)
 
 ## [0.3.10] - 2026-09-13
 
-### ネットワーク
+### Network
 
 #### Added
 
-- **ネットワーク検索に DeepSeek 公式の出所を追加しました。** 現在有効な LLM 設定をそのまま使います。ほかの 3 つの出所とは性質が違います。DeepSeek には直接呼べる検索インターフェースが無く、検索は Anthropic 互換インターフェースの内部（`web_search_20250305` のサーバー側ツール）にだけあり、DeepSeek のサーバーが実行します。そのため **DeepSeek 公式エンドポイントと anthropic プロトコルだけに対応します**（OpenAI プロトコルのエンドポイントはサーバー側ツールを直接拒否します）。検索のたびに **モデル呼び出しを 1 回余分に消費し**、リクエストは **検索の出口プロキシを通らず**、**トラフィックの痕跡にも入りません**。戻りは **タイトルとリンクだけ**です（要約は無く、本文が必要なときは WebFetch が取ります）。設定ページは上の制限を説明しますが、**検証で止めはしません**。満たすかどうかはユーザーが自分で確認し、「検索をテスト」ボタンで 1 回実走して確かめられます。
+- **Web search gains an official DeepSeek source**: it directly reuses the currently active LLM config. It differs in nature from the other three sources - DeepSeek has no directly callable search API; search exists only inside its Anthropic-compatible API (the `web_search_20250305` server-side tool) and is executed on DeepSeek's servers. It therefore **supports only the official DeepSeek endpoint + the anthropic protocol** (OpenAI-protocol endpoints reject server-side tools outright), each search **costs one extra model call**, the request **does not go through the search egress proxy** and **is not recorded in traffic**, and results contain **only titles and links** (no snippets; WebFetch fetches the body when it is needed). The settings page explains these limits but **does not validate or block**; whether they are met is for the user to confirm, and the "Test search" button runs a real search to verify.
 
 ### Agent
 
 #### Added
 
-- **worker が work をまたいで見返せます。** `search_all_worker_traces`（intent_id を先に知らなくても、キーワードでこのタスクのすべての work の実行過程から当たったステップを全体検索する）と `get_worker_trace`（ある work を決めたあとステップの流れを出し、その場でキーワード検索し、step_id で完全な内容を取る）を追加しました。ほかの work が見たが fact に書いていない観察を再利用し、同じ作業の繰り返しを避けます。
-- **`node_detail` を worker へ渡しました。** 上の見返しツールと合わせ、worker は intent_id またはノード id を持ったあと、そのノードの完全な詳細を直接照会できます。
-- **`add_hint` が起動する計画ラウンドを明示的に知らせます。** それまで新しいヒントは状況の総覧へ折り込むだけで、計画者が自分で見つけるようにしていました。今は 1 回の `add_hint` が、計画者へ「人が N 件の戦略ヒントを追加した」という起動を 1 件記録します（一括は 1 件で、1 件ずつ画面を埋めません）。計画者は「このラウンドは新しい hint が起動した」と明示的に知らされ、ヒントの内容を直接見ます。
+- **Workers can look back across works**: new `search_all_worker_traces` (no need to know the intent_id first; searches globally by keyword for matching steps in the execution of all works in this task) and `get_worker_trace` (after picking a work, lists its step stream, searches it by keyword in place and fetches full content by step_id), for reusing observations another work saw but never wrote into a fact and avoiding duplicate effort.
+- **`node_detail` made available to workers**: together with the look-back tools above, a worker holding an intent_id / node id can query that node's full details directly.
+- **Planning rounds triggered by `add_hint` are announced explicitly**: previously a new hint was only folded into the situation overview for the Planner to discover on its own; now one `add_hint` records an "a human added N strategic hints: ..." trigger for the Planner (a batch counts as one, without flooding per item), and the Planner is told explicitly that "this round was triggered by new hints" and sees the hint content directly.
 
 #### Changed
 
-- **全体状況のプロンプトを、拘束を緩めた口調へ変えました。** 探索を広げ、インテントをまたぐ手がかりは早く報告するよう促し、早く収束させません。
-- **worker の境界の言い方を絞りました。** 最初に阻まれたことは探り切ったことではなく、「このインテントの中の回避手段を歩き切ってから結論を出す」ことに焦点を合わせます。
-- `insert_assets` から、各資産の `related` 引数を外しました。その唯一の作用は、この資産をこのタスクの範囲へ入れるかを決めることだけで、値は庫へ落ちません（同じ資産を再び登録すると無効になり、画面でも誰が無関係と判定されたか分かりません）。実際には、モデルに残らない判断を 1 回余分にさせていただけです。
-- **テスト範囲（`task_scope`）は、資産カバレッジのスイッチの影響を受けなくなりました。** `insert_assets` の自動での範囲入り（`source='auto'`）は、カバレッジのオンオフにかかわらず実行し、`add_task_scope` も planner、タスク内の主 Agent、目標分解 Agent へ常に出します。範囲はタスクの許可の境界であり、資産照会の絞り込みの基準です。カバレッジのスイッチは、それを分母にして指標を計算するかどうかだけを決め、範囲そのものを蓄積するかどうかを決めるべきではありません。それまでカバレッジを閉じると、`auto` と `agent` の 2 つの書き込み経路が同時に無効になり、`task_scope` には画面から手で足した行しか残りませんでした。`list_untested_assets` は、カバレッジを閉じると引き続き隠れます（それ自体が純粋なカバレッジの視点です）。
+- **Global situation prompt reworded in a "loosened" tone**: encourages divergent exploration and prompt reporting of cross-intent leads rather than converging too early.
+- **Trimmed the worker boundary wording**: being blocked at first does not mean the intent is exhausted; the focus is "finish the bypass techniques within this intent before drawing a conclusion".
+- `insert_assets` drops the per-asset `related` parameter: its only effect was to decide whether to add the asset to this task's scope, and the value was not persisted (it was void once the same asset was registered again, and the UI could not show what had been judged unrelated), so in practice it just made the model perform one more judgment that could not be retained.
+- **Test scope (`task_scope`) is no longer affected by the asset coverage switch**: the auto-scoping of `insert_assets` (`source='auto'`) runs whether coverage is on or off, and `add_task_scope` is always provided to the planner / in-task main agent / goal decomposition Agent. Scope is the task's authorization boundary and the filter baseline for asset queries; the coverage switch only decides whether to use it as the denominator for metrics and should not decide whether scope itself accumulates. Previously, turning coverage off disabled both the `auto` and `agent` write paths at once, leaving `task_scope` with only rows added manually in the UI. `list_untested_assets` is still hidden when coverage is off (it is purely a coverage view).
 
 #### Fixed
 
-- **タスク間で資産が混ざる問題を直しました**（#59）。`list_assets` は、それまでタスク id を 0 に固定し、共有資産庫を素のまま照会していました。モデルは範囲の絞り込み条件を書けず、ほかのタスクの資産（特に IP）をこのタスクの目標とみなし、テストの方向がずれていました。今は、【このタスクと、直接関連するタスク】のテスト範囲（`task_scope`）に落ちる資産だけを返します。文字列そのものではなく **帰属** で一致します。範囲にルートドメインがあれば、その配下のサブドメイン、サービス、インターフェースをすべて照会でき、あるアドレス帯があれば、その帯の中のホストとサービスを照会できます。id で範囲外の資産を直接取ることもできません。タスク以外のコンテキスト（Auto と pentest）には依る範囲が無いため、全体のデータベースへ戻します。ついでに、IP 直結のホスト（例: `http://1.2.3.4/api`）がアドレス帯の範囲に当たらない帰属の死角を直しました。UI の「テスト資産」ビュー（タスクの生産者で絞る）は影響を受けません。
-- **worker の work をまたぐ見返しツールが誤って削除されていた問題を直しました。** `search_all_worker_traces` と `get_worker_trace`（および `node_detail`）を worker の既定ツールセットへ入れたあと、「worker のツール面を収束する」古い移行が起動時に再び関連付けを外し、worker が実際にはこれらのツールを持てませんでした。これらをその解除一覧から外し、古い移行をすでに走らせた庫には、一度だけ worker へ関連付けを戻します。
-- **`/btw` のサイド質問が時々庫への保存に失敗する問題を直しました。** side_question の checkpoint を庫へ落とす前に、JSONB が対応しない NUL（`\u0000`）のエスケープを剥がし、その文字を含む内容の書き込みエラーを避けます。
+- **Fixed assets leaking between tasks** (#59): `list_assets` used to hardcode the task id to 0 and query the whole shared asset store unfiltered, and the model had no way to write a scope filter, so it treated other tasks' assets (especially IPs) as this task's targets and testing was led astray. It now returns only assets that fall within the test scope (`task_scope`) of [this task and its directly linked tasks], matched by **ownership** rather than literal value: a root domain in scope returns all subdomains/services/endpoints under it, and a network range in scope returns the hosts and services inside it; fetching an out-of-scope asset directly by id fails as well. Non-task contexts (Auto/pentest) have no scope to rely on and still fall back to the whole store. Also fixed an ownership blind spot where hosts accessed directly by IP (e.g. `http://1.2.3.4/api`) could not be matched by a network-range scope. The UI's "Test assets" view (filtered by task producer) is unaffected.
+- **Fixed worker cross-work look-back tools being removed by mistake**: after `search_all_worker_traces` / `get_worker_trace` (and `node_detail`) were added to the worker default toolset, an old migration that "narrows the worker tool surface" unbound them again at startup, so workers never actually got these tools. They have been taken off that unbind list, and databases that already ran the old migration get them re-bound to the worker once.
+- **Fixed `/btw` side questions occasionally failing to persist**: NUL (`\u0000`) escapes, which JSONB does not support, are stripped before a side_question checkpoint is stored, avoiding write errors for content containing that character.
 
-### トリガー
+### Triggers
 
 #### Fixed
 
-- **マージして起動するセッションは、タスク単位でタスク説明と目標の重複を除きます。** 複数タスクをマージして起動するとき、同じタスクのタスク説明と目標をメッセージへ繰り返し連結せず、長い目標が何度も積み重なってコンテキストを溢れさせるのを避けます。
+- **Merged trigger sessions deduplicate task description/goal per task**: when several tasks are merged into one trigger, the same task's description/goal is no longer concatenated into the message repeatedly, preventing long goals from piling up and blowing up the context.
 
-### 貢献者
+### Contributors
 
 - [@Autumn-27](https://github.com/Autumn-27)
 
@@ -348,93 +431,93 @@
 
 #### Added
 
-- タスク内の主 Agent が **複数セッション** に対応しました。新規作成、切り替え、独立したコンテキストのリセットができ、各セッションで対話できます。
-- 永続化する `/btw` の **サイド質問** に対応しました。本線を止めずに追問し、問答は庫へ落ち、再起動後も残ります。
-- `spawn_task` に `source_task_ids` を追加しました。新しいタスクは、出所タスクの資産と検出事項を **読み取り専用で継承** できます。
+- The in-task main agent supports **multiple sessions**: sessions can be created, switched and have their context reset independently, and every session is interactive.
+- Persistent `/btw` **side questions**: ask follow-ups without interrupting the main thread; the Q&A is stored and survives restarts.
+- `spawn_task` gains `source_task_ids`, letting a new task **inherit read-only** the assets and findings of its source tasks.
 
 #### Changed
 
-- worker の engagement をまたぐ記憶を閉じ、既定のツール面を収束しました。コンテキストを読むことと、work をまたいで振り返ることは計画の職責で、worker は 1 件のインテントの実行と書き戻しだけを担当します。
-- worker の既定プロンプトを絞りました。`get_worker_output` から `terminated` と `worker_name` を外しました。`insert_assets` と `list_assets` の説明を絞りました。
+- Disabled the worker's cross-engagement memory and narrowed its default tool surface: reading context and cross-work review are planning duties, while a worker only executes a single intent and writes back.
+- Trimmed the worker default prompt; `get_worker_output` drops the `terminated` and `worker_name` fields; trimmed the descriptions of `insert_assets` / `list_assets`.
 
 #### Fixed
 
-- work が **空回りターン** で早く中断する問題を直しました。モデルは 1 ターン全体を思考だけに使い、本文も出さずツールも呼ばないことがあります。このとき harness が見るのは自然な終了（`end_turn` で `tool_use` が無い）で、`completed` と空の要約で片付けます。まだ終わっていないインテントが途中で切れ、「タスクは正常終了したが文字の要約が何も無い」として現れます。5 層の LLM 再試行は、どれもこれに届きません。これはエラーではなく、同じ provider の安全窓の再試行の入口は「ストリーム失敗」で、サーキットブレーカは `err == nil` のときすぐ成功と判定し、インテントの再実行は `model_error` だけを認めます。SDK の空応答の再試行も届きません。その層は「イベントを yield したか」で空を判定し、思考の増分自体がイベントだからです。今は work の Stop フックがこの種のターンを識別し、続行の指示を 1 件注入し、すでに出した思考を持ったままモデルに次のステップを続けさせます。「そのまま再送」は意図的に選びません。この種の空回りは、通常プロンプトとコンテキストの形で決まり、安定した振る舞いであって偶然の乱れではなく、再送はモデルにもう一度考えさせるだけです。
-- 回数は、LLM ページの「再試行とバックオフ」にある **空応答の再試行回数** を再利用します（どちらも「モデルは終わったのに実質的な内容を出さなかった」に答え、判定と手段が違うだけです）。既定は 2 回で、`-1` を入れると閉じ、以前の「空回りしたら片付ける」振る舞いに戻ります。これは 1 つのインテントの **総量** の上限であり、連続回数ではありません。harness 自身が連続の空回りは 1 回だけ押すよう制限し、本当にツールターンが起きたときだけ枠が更新されるため、この数は「ツール、空回り、押す、ツール、空回り」のような循環がインテント予算を使い切るのを止めます。起動時のログは `[work <worker> · #<意图>] 空转回合…注入续跑指令 (n/N)` と記録します。設計は `docs/LLM重试设计.md` の §1.1 です。
-- 長い対話での `/btw` のコンテキスト予算と入力レイアウトを直しました。安全でないコンテキスト（HTTPS 以外のアクセス）では、サイド質問のリクエスト ID の生成を下げます。
+- Fixed works being cut short by an **idle turn**: the model sometimes spends an entire turn outputting only thinking, with neither text nor a tool call, and the harness then sees a natural finish (`end_turn` with no `tool_use`) and wraps up with `completed` + an empty summary - an unfinished intent is cut off midway, showing up as "the task ended normally but with no text summary at all". None of the five LLM retry layers can reach it: it is not an error; the entry to the same-provider safe-window retry is "stream failure"; the circuit breaker counts `err == nil` as success outright; intent rerun only recognizes `model_error`; and the SDK's empty-response retry cannot reach it either, because that layer judges emptiness by "whether any event was yielded", and thinking deltas are themselves events. The work's Stop hook now recognizes such a turn and injects a continue instruction, letting the model carry on to the next step with the thinking it has already produced - "resend as is" was deliberately not chosen, because this kind of idling is usually determined by the prompt and the shape of the context, a stable behavior rather than a random glitch, and resending would only make the model think it all over again.
+- The count reuses the **empty-response retry count** under "Retry and backoff" on the LLM page (both answer "the model finished but produced nothing substantive", differing only in criterion and remedy), defaulting to 2; set `-1` to turn it off and return to the former "an idle turn ends the work" behavior. It is a cap on the **total** for one intent rather than a consecutive count: the harness itself already limits consecutive idle turns to a single nudge, and the quota refreshes only after a real tool turn has happened, so what this number stops is loops like "tool → idle → nudge → tool → idle" draining the intent's budget. When triggered, the log records `[work <worker> · #<意图>] 空转回合…注入续跑指令 (n/N)`. See `docs/LLM重试设计.md` §1.1 for the design.
+- Fixed the `/btw` context budget and input layout in long conversations; in non-secure contexts (non-HTTPS access) side-question request ID generation falls back to a degraded method.
 
-### トラフィック
-
-#### Added
-
-- 脆弱性は **複数のトラフィック証拠を関連付け** でき、並び替え、メモ、役割での区別（リクエスト、レスポンス、裏付け）ができます。
-- レポート Agent は、レポートを書く前に関係するトラフィック証拠を **自動で関連付け** ます。
-- Agent の **トラフィック関連付けスイッチ** を追加し、証拠の Agent 間の引き継ぎを足しました。
-
-### タスク
+### Traffic
 
 #### Added
 
-- **セッション単位の脆弱性再テスト** に対応しました。再テストは独立した Agent セッションで走り、一覧と詳細が実行状態を出します。
+- Findings support **linking multiple traffic evidence items**, which can be sorted, annotated and distinguished by role (request/response/corroboration).
+- The report Agent **automatically links** relevant traffic evidence before writing a report.
+- New Agent **traffic binding switch**, and evidence handoff between Agents is now complete.
 
-### インターセプト
-
-#### Added
-
-- 承認記録に **詳細と実行監査** を追加しました。ツールリクエストのコンテキスト、モデルとルールの初期判定、実行出力、パラメータの指紋を見られます。
-
-### 資産
+### Tasks
 
 #### Added
 
-- タスクのテスト資産が **DSL 検索** に対応しました。
+- **Session-level finding retest**: a retest runs in its own Agent session, with the run status shown in the list and detail views.
+
+### Intercept
+
+#### Added
+
+- Approval records gain **details and execution audit**: view the tool request context, the initial model/rule verdict, the execution output and the argument fingerprint.
+
+### Assets
+
+#### Added
+
+- Task test assets support **DSL search**.
 
 ### LLM
 
 #### Fixed
 
-- 接続テストがカスタムのセッションヘッダを再送せず、opencode zen が 400 を返す問題を直しました。
+- Fixed the connection test not sending the custom session header, which made opencode zen return 400.
 
-### ネットワーク
+### Network
 
 #### Added
 
-- MCP の HTTP 転送が **TLS 証明書の検証を飛ばす** ことに対応し、自己署名証明書のサービスへ接続しやすくしました。
+- MCP's HTTP transport supports **skipping TLS certificate verification**, making it easier to connect to services with self-signed certificates.
 
 ### UI
 
 #### Added
 
-- セッション一覧を Agent でグループし、展開と折りたたみ、独立したピン留めに対応しました。対話は Agent で絞れます。
-- 攻撃経路図が圧縮（digest）ノードを描画し、そのメンバーを縮めます。
+- The session list is grouped by Agent, with expand/collapse and independent pinning; conversations can be filtered by Agent.
+- The attack chain graph renders compaction (digest) nodes and collapses their members.
 
 #### Fixed
 
-- ログイン資格情報が同期せず白い画面になる問題を直しました。
-- インターセプトの案内文を、明確に「プラットフォームの統制」と示すように変え、目標側の防御と誤読されるのを避けます。
+- Fixed a blank screen caused by login credentials getting out of sync.
+- The intercept notice wording now clearly says "platform control", so it is not misread as a defense on the target side.
 
-### デプロイとアップデート
+### Deployment and updates
 
 #### Added
 
-- **ページのワンクリックアップデート** に対応しました。システム設定ページに「バージョンとアップデート」カードを追加し、新しい版があるときトップバーが知らせます。流れは、リリースパッケージのダウンロード、`SHA256SUMS` の検証、スモークテスト、仮置き、終了、常駐スクリプトが再起動して入れ替えを終える、ページの自動再読み込みです。
-- 常駐起動スクリプト `start.sh` と `start.bat` を、正式な起動入口として追加しました（リリースパッケージと Docker イメージのどちらにも入り、`install.sh` は変えません）。終了コードで再起動するかを決め、SIGTERM を artex へ転送します。検証と入れ替えの論理はどちらも Go の中にあり、スクリプトは単純なままです。
-- 失敗時の自動フォールバックです。検証かスモークが通らなければ捨て、現在のバージョンを動かし続けます。新版が 3 回連続で起動に失敗すると、前のバージョンへロールバックします。設定ページには手動ロールバックもあります（データベース構造は戻らないことに注意してください）。
-- 更新は GitHub のドメインだけを認め、HTTPS を強制します。公開元は設定できません。開発ビルドではワンクリックアップデートを無効にします。GitHub の照会結果は 30 分キャッシュし、トップバーの案内が API 枠を使い切るのを避けます。
+- **One-click update from the page**: the system config page gains a "Version and updates" card, and the top bar lights up a notice when a new version is available. The flow is: download the release package → verify `SHA256SUMS` → smoke test → stage → exit and let the supervisor script relaunch to complete the swap, after which the page refreshes automatically.
+- New supervisor launch scripts `start.sh` / `start.bat` as the official entry point (included in both the release packages and the Docker image; `install.sh` is unchanged); they decide by exit code whether to relaunch, and forward SIGTERM to artex. The verification and swap logic all lives in Go, keeping the scripts dumb.
+- Automatic fallback on failure: if verification or the smoke test fails, the update is discarded and the current version keeps running; if the new version fails to start 3 times in a row, it rolls back to the previous version. The settings page also offers manual rollback (note that the database schema is not rolled back).
+- Updates accept only GitHub domains with HTTPS enforced, and the release source is not configurable; one-click update is disabled in development builds. GitHub query results are cached for 30 minutes so the top-bar notice does not exhaust the API quota.
 
-#### 既知の制限
+#### Known limitations
 
-- Docker ではプログラムだけを替え、イメージは替えません。ツールチェーンは一緒に上がらず、コンテナを作り直すとイメージ同梱のバージョンへ戻ります。必要なときは `docker compose pull artex` を使います。
-- リリースパッケージの `skills/` は同期しません。新版が追加した組み込み skill は自動では有効になりません。
-- アップデートは再起動であり、実行中のタスクを中断します。
+- Under Docker only the program is swapped, not the image: the toolchain is not upgraded along with it, and recreating the container reverts to the version bundled in the image; use `docker compose pull artex` when needed.
+- `skills/` in the release package is not synced, so built-in skills added in a new version do not take effect automatically.
+- Updating means restarting, which interrupts running tasks.
 
-### 依存関係
+### Dependencies
 
 #### Changed
 
-- norma を v0.3.7 へアップデートしました。
+- Upgraded norma to v0.3.7.
 
-### 貢献者
+### Contributors
 
 - [@Autumn-27](https://github.com/Autumn-27)
 - [@RuoJi6](https://github.com/RuoJi6)
@@ -445,69 +528,69 @@
 
 #### Added
 
-- LLM ページに「再試行とバックオフ」タブを追加しました。5 層の再試行の **回数** と **間隔** をどちらも設定できます。1 回のモデル呼び出しの失敗は、内側から外側へ、接続の再試行（SDK。ストリーム開始前の接続リセット、タイムアウト、429、5xx）、空応答の再試行（SDK。正常に終わったのに内容が何も無い。openai 形式だけ）、同じ provider の安全窓の再試行（呼び出し側へ何も出力を渡す前の、切れたストリームの再送）、ポーリングのサーキットブレーカ（連続失敗が閾値に達すると冷却して飛ばす）、インテントの再実行（worker が model_error で終わったあと、インテント全体を再実行する）の 5 層を通り、内側を使い切ってから外側の番になります。各層に 2 つのつまみがあり、意味は統一しています。空のままは、元の既定回数と指数バックオフを使います。回数を入れるとその回数を使います。間隔を入れると指数バックオフを固定間隔へ替えます。`-1` を入れるとその層の再試行を閉じます。前の 3 層はエンドポイントに従い、各モデル設定でフィールドごとに全体の既定を上書きできます（間隔だけを固定したものは、全体の回数を継承します）。サーキットブレーカとインテントの再実行はプロセス単位の意味で、全体に 1 つだけです。保存後は再起動なしで効きます。すべて空のままなら現在の振る舞いです。古い庫のアップデート後はバイト単位で変わりません（新しい列の既定は 0、settings のキーが無ければすべて既定です）。接続テストは意図的にこれらのパラメータを付けません。30 秒の硬いタイムアウトがあり、ユーザーが設定した再試行を重ねると、使えるエンドポイントをタイムアウト失敗として測ってしまうからです。設計は `docs/LLM重试设计.md` です。
-- 各 LLM 設定がカスタムの **セッションヘッダ**（`session_header_key`）に対応しました。空でないとき、毎回の LLM リクエストにその HTTP ヘッダを付け、ヘッダ値は現在の実行の session id です（chat セッションは `conv-<id>`、worker は `exp<x>-worker-i<intent>` など）。session-id ヘッダでプロンプトキャッシュや粘着ルーティングをするゲートウェイのためです。実装はリクエスト context から session id を読んで注入し、norma を変える必要はありません。同じ共有 provider でも、セッションごとに違うヘッダ値を出せます。古い庫には移行が付き、フロントエンドの LLM 設定ダイアログに入力欄を足しました。
+- The LLM page gains a "Retry and backoff" tab: both the **count** and the **interval** of all five retry layers are configurable. A failed model call passes, from the inside out, through five layers: connection retry (SDK; connection reset / timeout / 429 / 5xx before the stream starts), empty-response retry (SDK; finished normally but with no content at all, openai format only), same-provider safe-window retry (replay after a stream break before any output has been delivered to the caller), failover circuit breaker (cool down and skip once consecutive failures reach the threshold) and intent rerun (the whole intent is rerun after a worker ends with model_error); an outer layer takes over only when the inner one is exhausted. Each layer has two knobs with uniform semantics: empty = use the original default count and exponential backoff; a count uses that count; an interval replaces exponential backoff with a fixed interval; -1 = turn this retry layer off. The first three layers follow the endpoint and can override the global default field by field in each model config (a config that pins only the interval still inherits the global count); the circuit breaker and intent rerun have process-level semantics and exist only once, globally. Changes take effect hot on save, with no restart needed. Leaving everything empty is the current behavior, and old databases are byte-for-byte unchanged after upgrade (new columns default to 0, and a missing settings key means all defaults). The connection test deliberately omits these parameters - it has a hard 30s timeout, and stacking user-configured retries on top would only make a working endpoint test as a timeout failure. See `docs/LLM重试设计.md` for the design.
+- Each LLM config supports a custom **session header** (`session_header_key`): when non-empty, every LLM request carries that HTTP header with the current run's session id as its value (`conv-<id>` for chat sessions, `exp<x>-worker-i<intent>` for workers, and so on), for gateways that do prompt caching / sticky routing by a session-id header. It is implemented by reading the session id from the request context and injecting it, with no change to norma, and the same shared provider can send different header values per session. Old databases get a migration, and the frontend LLM config dialog gains an input field.
 
 #### Fixed
 
-- LLM 設定の保存時に、セッションヘッダのフィールドが空だとすぐ `23502` になる問題を直しました。その列は `NOT NULL DEFAULT ''` で、それまで誤って `NULLIF($n,'')` をかぶせ、未入力のセッションヘッダを NULL にして非 NULL 制約を起こしていました。今は空文字の意味のまま引数を渡します。
+- Fixed saving an LLM config failing outright with `23502` when the session header field is empty: the column is `NOT NULL DEFAULT ''`, and `NULLIF($n,'')` was wrongly applied, writing an unfilled session header as NULL and tripping the not-null constraint; the parameter is now passed directly with empty-string semantics.
 
 ### Agent
 
 #### Added
 
-- ウォールクロックのタイムアウトを **その場での締め** に変えました。norma v0.3.6 に依存します。`MaxDuration` の時点で、走っているツールを中断し、生きている ctx の上で締めのラウンド数だけ続けます（識別済みの内容の書き戻しと要約。終態は timeout）。worker と planner がそれぞれ持つ `maxDur+90s` の外側の硬い ctx に頼って、止まった run を直接 `aborted_tools` として殺すことはしません。chat は同じ harness を通るので同じ振る舞いを自動で得ます。mainagent に `MaxDuration` は無く、影響を受けません。
-- 停滞時のフォールバックです。planner がハートビート、または変化の無い起床で、グラフ全体にもう open も running のインテントも無いとき、冒頭を停滞の警告へ変え、worker が走っておらず、並んでいる方向も無いことを明示し、このラウンドは互いに重複しない新しいインテントを 1 つ以上出さなければならない（インテント 0 は出せない）と知らせます。
+- Wall-clock timeout now **wraps up in place**: relying on norma v0.3.6, when `MaxDuration` is reached the running tool is interrupted and the run continues on the live ctx for the wrap-up rounds (writing back what has been identified + a summary, with final state timeout), instead of relying on the worker's/planner's own external hard ctx of `maxDur+90s` to kill a stuck run straight into `aborted_tools`. chat goes through the same harness and gets the same behavior automatically; mainagent has no `MaxDuration` and is unaffected.
+- Stall fallback: when the planner is woken by a heartbeat / no-change wakeup and the whole graph has no open or running intent, its opening changes to a stall alert, stating clearly that no worker is running and no direction is queued, and that this round must produce one or more new, non-duplicate intents (producing 0 intents is not allowed).
 
 #### Changed
 
-- worker のプロンプトを組み直しました。インテント、起動指示、留めた資産の生 JSON を system prompt へ移し、ラウンドごとに組み直し、compaction で絶対に潰されません。続行も transcript の最初のメッセージが残ることに依存しません。起動の user メッセージは、全体状況の overview だけに痩せました（下げられ、stale を許容します）。代償は、system にインテントごとのデータが混ざり、インテントをまたぐキャッシュの再利用を失うことです。「インテントを失わない」ための意図的な取捨です。
-- planner と worker の既定本文を絞り、実戦上の問題をいくつか直しました。planner は `recent_done` を状態で分けます（blocked と exhausted は先に trace を見てから決め、行き止まりともみなさず、無思慮に再実行もしません）。否定の結論は「観察、疑いがあり、定論ではない」へ変え、採用する前に evidence を見ます。目標が未達で、open も running のインテントも無いときは必ず出します（硬い下限）。深さはカバレッジより優先します。worker の否定系の結論は「観察と、試しの読み」だけを書き、判決権は planner にあります。インテントをまたぐ手がかりは fact の summary へ書いて計画者へ渡し、自分では追いません。reseed は新しい既定を新しいバージョンとして追加して切り替え、ユーザーのカスタムと古いバージョンは履歴に残り、ロールバックできます。
-- work agent の既定ツールセットと、資産の書き戻し案内を収束しました。worker は 1 件のインテントの実行と書き戻しだけを担当し、コンテキストを読むことと work をまたぐ振り返りは計画の職責なので、既定ツールから `list_facts`、`node_detail`、`list_companies`、および work をまたぐ検索（`search_all_worker_traces`、`list_worker_traces`、`get_worker_trace`）を外し、`list_findings`（脆弱性を報告する前の重複確認）、`add_finding`、`record_fact`、`insert_assets`、`list_assets` だけを残します。プロンプトから、`insert_assets` の schema と衝突する古いフィールド説明（`type=tech`、`on_url`、`props`）を消しました。古い庫は一度きりの移行で対応する関連付けを剥がし、planner と main の同名の関連付けは動かしません。
+- Worker prompt restructured: the intent / launch instruction / raw JSON of anchored assets move into the system prompt, rebuilt every round and never squeezed out by compaction, and resuming no longer depends on the first transcript message surviving; the launch user message is slimmed down to just the global situation overview (degradable, tolerates stale). The cost is that system mixes in per-intent data and loses cross-intent cache reuse - a deliberate trade-off for "never lose the intent".
+- Trimmed the planner / worker default prompt bodies and fixed several real-world issues: the planner distinguishes `recent_done` by status (for blocked/exhausted, check the trace before deciding - neither treat it as a dead end nor rerun blindly), negative conclusions become "observation / in doubt, not final" with evidence checked before accepting them, intents must be produced when the goal is unmet and there is no open/running intent (hard floor), and depth takes priority over coverage; for negative conclusions the worker writes only "observation + tentative reading" and the verdict belongs to the planner, and cross-intent leads go into the fact's summary for the Planner rather than being chased by the worker itself. reseed appends the new default as a new version and switches to it, while user customizations / old versions stay in history and can be rolled back.
+- Narrowed the work agent default toolset and the asset write-back prompt: a worker only executes a single intent and writes back, while reading context / cross-work review are planning duties, so `list_facts` / `node_detail` / `list_companies` and cross-work search (`search_all_worker_traces` / `list_worker_traces` / `get_worker_trace`) are removed from its default tools, leaving only `list_findings` (duplicate check before reporting a finding) + `add_finding` / `record_fact` + `insert_assets` / `list_assets`; the prompt drops stale field descriptions that conflicted with the `insert_assets` schema (`type=tech`/`on_url`/`props`). Old databases get a one-off migration that strips the corresponding bindings; the same-named bindings of planner/main are untouched.
 
-### 探索グラフ
+### Exploration graph
 
 #### Added
 
-- **探索グラフのコールドノード圧縮（cold-digest）です。** 古く、長く非活性なインテントと事実を digest ノードへ折り、`graph_overview` で出します。元のノードは永久に残り、id で完全に復元できます（保存は無損失で、出すものだけを圧縮し、折りたたみは可逆です）。コールドとホットの判定は、逆向きの到達可能性と、生きた枝が 1 つでもあればホット、で行い、R=6 ラウンドのデバウンスと連結成分のグループを付けます。バックグラウンド圧縮（minor は未被覆のコールド塊を折り、major は元へ戻って再圧縮し断片をマージする）には活性の再確認と冷却の相互排他があり、ホット経路には絶対に乗らず、復活したノードを絶対に上書きしません。概要側は `cold_digests` と、資産で索引した `cold_index` を出し、`expand_digest` と `expand_index` が復元を担当します。関連タスクと継承タスクの概要も、自身の折りたたみビューを再利用し、`expand_digest` はタスクをまたぐ読み取り専用の復元に対応します。`expand_digest` と `expand_index` は planner と main agent にだけ渡し、worker には渡しません。どれも古い庫の移行が付きます。
-- `graph_overview` が `finding_list` を全量出します。findings はタスクで最も価値の高い成果で、1 タスクでは通常多くないため、概要で全量を出すように変えました（facts のように直近の窓だけではありません）。planner と worker は各ラウンドで、確認済み脆弱性をすべて一目で見られ、`list_findings` を再び呼ぶ必要はありません。各件は `{id, summary, evidence?, from_intent?, assets?}` に絞り、影響を受けた資産は裸の id ではなく、読める内容（url、ドメイン、ip:port）を直接出します。
+- **Exploration graph cold-node compaction (cold-digest)**: folds old, long-inactive intents / facts into digest nodes shown in `graph_overview`, while the original nodes are kept forever and can be fully restored by id (storage is lossless, only presentation is compacted, and folding is reversible). Hot/cold is decided by reverse reachability + any live branch means hot, with R=6 rounds of debounce and grouping by connected component; background compaction (minor folds uncovered cold blocks, major re-compacts from source to merge fragments) has an activity recheck and cooldown mutual exclusion, never runs on the hot path and never overwrites revived nodes. The overview side provides `cold_digests` and the asset-indexed `cold_index`, with `expand_digest` / `expand_index` doing the restoring. Overviews of linked / inherited tasks likewise reuse their own folded view, and `expand_digest` supports cross-task read-only restore. `expand_digest` / `expand_index` are given only to planner and main agent, not to worker. All come with migrations for old databases.
+- `graph_overview` outputs the full `finding_list`: findings are a task's highest-value output and a single task usually has few of them, so they are now carried in full in the overview (unlike facts, which get only a recent window), letting planner/worker see every confirmed finding each round without calling `list_findings`. Each entry is trimmed to `{id, summary, evidence?, from_intent?, assets?}`, where affected assets are given as readable content (url / domain / ip:port) rather than bare ids.
 
 #### Changed
 
-- `graph_overview` は `hosts` を平らに並べなくなりました。coverage 塊から host 一覧を外しました（広いタスクでは各ラウンドに最大 500 個の host 文字列を運び、計画の判断への価値は限られます）。`host_count` だけを残し、具体的なホストは必要に応じて `list_assets` で調べます。最上位に `done_intents_total`（終わったインテントの総数）を追加し、15 件以下に切った `recent_done_intents` と並置し、planner が重複を除くときに、切られたものがあるかを知れるようにしました。
+- `graph_overview` no longer flattens `hosts`: the coverage block drops the host list (in large-scope tasks each round carried up to 500 host strings, of limited value for planning decisions), keeping only `host_count`; specific hosts are looked up via `list_assets` as needed. A new top-level `done_intents_total` (total number of finished intents) sits alongside `recent_done_intents`, which is truncated to ≤15, so the planner knows when deduplicating whether anything was cut.
 
-### ツール
+### Tools
 
 #### Changed
 
-- `add_company_scope` の既定の関連付けを worker から planner へ変えました。企業の資産範囲を定義するのは計画、主制御、Auto の職責で、worker は探索を実行するだけです。新しい庫の seed の既定の関連付けは mainagent、planner、auto で、古い庫には一度きりの移行が付きます。
-- planner が既定で `list_assets` に関連付きます。今は `list_assets`（DSL で庫全体を検索）と `list_untested_assets`（範囲内の未テスト）を同時に持ちます。古い庫は一度だけ埋め戻し、ユーザーが外した関連付けは上書きしません。
+- `add_company_scope` default binding moves from worker to planner: defining a company's asset scope is a duty of planning / main control / Auto, and worker only executes exploration. New databases seed the default binding as mainagent/planner/auto, and old databases get a one-off migration.
+- planner binds `list_assets` by default: it now has both `list_assets` (DSL search over the whole store) and `list_untested_assets` (untested within scope); old databases are backfilled once without overriding user unbinds.
 
-### タスク
-
-#### Added
-
-- タスク一覧に「実行中の Worker」列を追加しました。そのタスクの `state='running'` のインテントノード数を数えます。口径はタスク詳細ページの総覧の「実行中の Worker」と完全に一致し、実行中の Worker が無いときは 0 を出します。
-
-### ネットワーク
+### Tasks
 
 #### Added
 
-- **全体の出口プロキシ** の設定を追加しました。すべての目標トラフィックを、統一した全体プロキシから出せます（http、https、socks5。`user:pass` に対応します）。トラフィックキャプチャをオンにすると、MITM 記録プロキシの上流になります（トラフィックは記録したままプロキシから出て、インターセプトと透過の 2 経路とも上流を通り、送信元 IP は漏らしません）。キャプチャをオフにすると、agent の bash 環境と WebFetch へ直接注入します（`proxyEnv` が socks5 の `ALL_PROXY` に対応しました）。設定は settings の KV 表にあり（移行は不要）、フロントエンドのシステム設定ページに「全体プロキシ」カードを追加しました。ネットワーク検索のプロキシ、LLM のプロキシとは互いに独立です。
+- Task list gains a "Running Workers" column: counts the intent nodes with `state='running'` under the task, using exactly the same definition as "Running Workers" in the task detail overview, and shows 0 when no Worker is running.
+
+### Network
+
+#### Added
+
+- New **global egress proxy** setting: all target traffic can leave through a single global proxy (http/https/socks5, with `user:pass` support). With traffic capture on, it acts as the upstream of the MITM recording proxy (traffic is recorded as usual and then leaves through the proxy; both the intercept and passthrough paths go upstream without leaking the source IP); with capture off, it is injected directly into the agent's bash environment and WebFetch (`proxyEnv` adds `ALL_PROXY` for socks5 support). The setting is stored in the settings KV table (no migration needed), and the frontend system config page gains a "Global proxy" card, independent of the web search proxy and the LLM proxy.
 
 ### UI
 
 #### Fixed
 
-- インテント状態ラベルの意味の誤りを直しました。`exhausted` の「探り尽くした」を「予算切れ」へ変えました（実際はステップ数または時間予算に達して途中で切られ、一部の結果だけを書き戻したもので、その方向を探り尽くしたのではありません）。`blocked` の「インターセプトされた」を「実行エラー」へ変えました（実際はモデル、API、ネットワーク障害の再試行を使い切り、インテントはほぼ本当には探れておらず、目標や WAF のインターセプトではありません）。それまで欠けていた `stopped` の「停止済み」（ユーザーが手で止めた work）も足しました。
+- Corrected semantic errors in the intent status labels: `exhausted` "已穷尽" (exhausted) → "预算耗尽" (budget exhausted) (it actually means the step / time budget was hit and the work was cut off midway with only partial results written back, not that the direction has been fully explored), `blocked` "被拦截" (intercepted) → "执行出错" (execution error) (it actually means model / API / network failures ran out of retries and the intent was barely explored at all, not that the target / WAF blocked it), and added the previously missing `stopped` "已停止" (stopped) (a work stopped manually by the user).
 
-### 依存関係
+### Dependencies
 
 #### Changed
 
-- norma を v0.3.4 へアップデートしました。MCP ツール出力に切断とディスクへの保存を追加しました（`651b961` を参照）。そのあとの v0.3.6 が、ウォールクロックのその場での締めを支えます。
+- Upgraded norma to v0.3.4: MCP tool output gains truncation and spill-to-disk (see `651b961`); the later v0.3.6 underpins the wall-clock in-place wrap-up.
 
-### 貢献者
+### Contributors
 
 - [@Autumn-27](https://github.com/Autumn-27)
 
@@ -517,59 +600,59 @@
 
 #### Added
 
-- モデル設定に「出力上限」を追加し、上限にどのリクエストフィールド名を使うかを選べます。上限は 1 回の応答が生成できる token の最大を制限し、リクエストのたびに送ります。0（既定）は、そのフィールドを送らず、サーバーの既定値に任せます。「コンテキストウィンドウ」とは別物です。後者はモデルの総容量で、ローカルで圧縮の閾値を計算するだけに使い、リクエストには出ません。フィールド名のスイッチが意味を持つのは `openai`（Chat Completions）形式だけです。空（既定）は `max_tokens` を送り、ほとんどの互換ゲートウェイはそれだけを認めます。OpenAI 公式の推論モデル（o 系列、GPT-5）は逆に `max_completion_tokens` だけを認め、`max_tokens` を受け取るとすぐ `unsupported_parameter` を返します。この種のエンドポイントは、手で新しいフィールドへ切り替える必要があります。2 つの形式はそれぞれフィールド名を固定しています（Anthropic は `max_tokens`、Responses API は `max_output_tokens`）。そのため openai 以外の形式では、このスイッチはグレーになり、保存時に空にします。同時に、それまで一度もつながっていなかった経路を足しました。planner、worker、chat、主 Agent、目標分解の 5 か所は出力上限を設定したことが無く、openai 系はそもそも送らず、Anthropic は SDK の 8192 のフォールバックを通っていました。設定項目だけ足してこの線をつなげないと、数字を入れても効きません。今は値を「ストリーム出力」と同じく、設定に沿ってラウンドごとに解決し、フェイルオーバーで切り替えたあとの次のラウンドから効きます。古い庫のアップデート後の振る舞いは完全に変わりません（新しい列の既定は 0 と空のフィールド名です）。
-- バックグラウンドで「テスト」を押したとき、各 HTTP 試行のステータスコードとゲートウェイの生のレスポンス本文をサーバーログへ出します（レスポンス本文は 4K まで切ります）。401、枠の文言、空フレーム、HTML ページが返ることの診断に使い、UI が折りたたんだあとの ok と err だけを見る状態ではなくなります。このログは「LLM 記録」スイッチに依存しません。
+- Model configs gain an "Output limit", with a choice of which request field name the limit uses: the limit caps how many tokens a single reply may generate and is sent with every request; 0 (default) = do not send the field and let the server default decide. It is a different thing from the "Context window" - the latter is the model's total capacity, used only locally to compute the compaction threshold, and never appears in requests. The field-name switch only matters for the `openai` (Chat Completions) format: empty (default) sends `max_tokens`, the only one the vast majority of compatible gateways accept; OpenAI's official reasoning models (o-series / GPT-5) conversely accept only `max_completion_tokens` and return `unsupported_parameter` outright on `max_tokens`, so such endpoints must be switched to the new field manually. The other two formats each hardwire their field name (`max_tokens` for Anthropic, `max_output_tokens` for the Responses API), so for non-openai formats the switch is grayed out and cleared on save. This also connects a path that had never been wired up: none of planner / worker / chat / main agent / goal decomposition ever set an output limit - the openai family sent nothing at all and Anthropic fell back to the SDK's 8192 - so adding the config option without wiring this up would have left the number without any effect; the value is now resolved from the config every round, like "Streaming output", and takes effect on the next round after a failover switch. Behavior is completely unchanged for old databases after upgrade (the new columns default to 0 and an empty field name).
+- Clicking "Test" in the admin console now writes the status code and the gateway's raw response body of every HTTP attempt to the server log (body trimmed to 4K), making it easier to diagnose 401s, quota messages, empty frames, HTML pages being returned and the like, instead of seeing only the ok / err collapsed by the UI. This log does not depend on the "LLM records" switch.
 
 #### Changed
 
-- タスクの LLM 設定連鎖は、どの状態でも変更できるようにし、「実行中、一時停止、設定連鎖の枯渇」の制限を外しました。タスクが終わったあと（done、failed、timeout）も主 Agent の対話はこの連鎖を通り、連鎖上のモデルに問題が出たとき、以前は変えられず対話も続けられませんでした。バックエンドの HTTP と DB トランザクションの 2 か所の終態での遮断を一緒に外し、フロントエンドのダイアログも終態のタスクで編集と保存を開きます。終態のタスクを保存しても、枠で止まっていたインテントは再開しません（それらのインテントは open へ移され、worker が実行することも、「インテントを再実行」の条件を満たすこともありません）。続けて走らせたいときは、これまでどおりインテントの再実行か目標の追加で、タスクを再び実行状態へ戻します。
+- A task's LLM config chain can now be modified in any state, no longer limited to "running / paused / config chain exhausted": after a task ends (done / failed / timeout) the main agent conversation still uses this chain, and when a model on the chain had problems it previously could not be changed, so interaction could not continue. The terminal-state blocks in both the backend HTTP layer and the DB transaction are removed, and the frontend dialog also allows editing and saving for terminal-state tasks. Saving for a terminal-state task no longer reopens quota-blocked intents (those intents would be moved to open, with no worker to execute them and no longer meeting the conditions for "rerun intent"); to keep running, still use rerun intent / add goal, which pull the task back into the running state.
 
 ### Agent
 
 #### Changed
 
-- 「実行中の Worker へメッセージを送って方向を調整する」を、既存の一時停止と再開、および transcript resume の仕組みの再利用へ変えました。振る舞いは主 Agent の対話と一致します。それまでは自前の介入永続化プロトコルを通り、スケジュールの障壁、復元の流れ、十数か所のアクティビティ照会の絞り込みを動かしていました。今はメッセージを次のラウンドの入力へ注入し、インテントは専用 goroutine で直接走り、3 スロットの worker プールに制限されず、送るとすぐ走ります。フロントエンドはメッセージ欄を残し、「そのまま続ける」ボタンを戻し、送信は SSE が運びます。DB schema の変更はありません。取捨です。メッセージはメモリにだけ置き、クラッシュからの復元はせず、メッセージを送るときそのタスクは瞬間的に worker を 1 つ超過することがあります（頻度の低い場面で、受け入れます）。
+- "Message a running Worker to redirect it" now reuses the existing pause / resume + transcript resume mechanism, behaving the same as the main agent conversation: it previously used a home-grown intervention persistence protocol that touched the scheduling barrier, the recovery flow and more than ten activity query filters. Messages are now injected via the next round's input, and the intent runs directly in a dedicated goroutine, not limited by the 3-slot worker pool and running as soon as the message is sent; the frontend keeps the message box and restores the "Continue directly" button, and sending is now carried over SSE. No DB schema change. Trade-offs: messages live only in memory with no crash recovery, and when a message is sent the task may momentarily exceed its concurrency by one worker (a low-frequency case, acceptable).
 
-### タスク
+### Tasks
 
 #### Fixed
 
-- 大きいタスクのアーカイブでメモリを使い切り（OOM）落ちる問題を直しました。アーカイブはスナップショットをストリームで書くようにし、タスク全体を一度にメモリへ読みません。同時に、コールドアーカイブ経路の復元の欠落を 3 か所埋めました。現代のインストールのトラフィックは SQLite にだけあり、それまで PostgreSQL のコミットと SQLite のコミットのあいだで落ちると、アーカイブ済みタスクのトラフィックがホットストレージに滞留し、戻す手段がありませんでした。今は履歴ディレクトリの有無にかかわらず仮置きログを書き、欠けている `journal.json` も捨ててよいものとして扱います。
-- タスクが多いときにシステムがもたつく問題を直しました。対話の読み込みと画面の読み込みに明らかな遅延がありました。タスク一覧、タスクコンテキスト、探索記録の照会を一緒に最適化し、フロントエンドのダッシュボード、対話ページ、タスク詳細ページも重複リクエストを減らしました。
+- Fixed an out-of-memory (OOM) crash when archiving large tasks: archiving now writes the snapshot as a stream instead of reading the whole task into memory at once; three recovery gaps on the cold-archive path are closed as well - in modern installs traffic lives only in SQLite, and a crash between the PostgreSQL commit and the SQLite commit used to leave an archived task's traffic stranded in hot storage with no way to recover it; a staging journal is now written whether or not a legacy directory exists, and a missing `journal.json` is treated as discardable.
+- Fixed the system becoming sluggish with many tasks: loading conversations and loading the UI had noticeable delays. Queries for the task list, task context and exploration records were optimized together, and the frontend dashboard, conversation page and task detail page now make fewer duplicate requests.
 
-### 資産
+### Assets
 
 #### Changed
 
-- 企業の資産範囲の「最大 256 件のルール」制限を外しました。IP やドメインを 1 件ずつ範囲へ入れる企業は、この上限に当たりやすく、当たったあとは複数の企業へ分けるしかありませんでした。範囲そのものは件数が多いから遅くなるわけではありません。フロントエンド、バックエンド、demo mock の 3 か所の上限を一緒に外しました。1 件のルールは引き続き 1024 文字までで、リクエスト本文 2 MiB の上限は最後の歯止めとして残します（およそ 4 万から 5 万件のルールです）。
+- Removed the "at most 256 rules" limit on company asset scope: companies whose scope is entered IP by IP / domain by domain easily hit this cap, after which the only option was to split into several companies, while scope itself does not get slower with more entries. The cap is removed in all three places - frontend, backend and demo mock; a single rule is still limited to 1024 characters, and the 2 MiB request body limit remains as a backstop (roughly forty to fifty thousand rules).
 
-### スキル
+### Skills
 
 #### Fixed
 
-- スキルの圧縮パッケージのアップロードが「アップロード失敗: zip: unsupported compression」になる問題を直しました。Go 標準庫は Store と Deflate の 2 つの展開器しか組み込んでおらず、圧縮ソフトが既定以外の段で書いた bzip2 と Zstandard のパッケージは一律に展開できませんでした。今はこの 2 つの展開器を足しました（純粋な Go 実装で、新しい外部依存は引きません）。Deflate64、LZMA、XZ、PPMd など本当に展開できない方式と、暗号化された圧縮パッケージは、展開前に案内を出し、どのファイルがどの圧縮方式を使い、どう再梱包するかを直接名指しし、下層の英語エラーをユーザーへ投げなくなりました。
-- スキル内のファイル名検証が、中国語のファイル名を不正と判定する問題を直しました。パス検証は以前 `[A-Za-z0-9-_./]` の ASCII ホワイトリストで、圧縮パッケージに中国語名のファイルが 1 つでもあると（`参考/说明.md` など）、パッケージ全体のアップロードが「圧縮パッケージに不正なパスがある」で失敗していました。Unicode のブラックリストへ変えました。各言語のファイル名と空白を許し、制御文字、不正な UTF-8、ゼロ幅と双方向制御文字（RLO のファイル名偽装）、`\ % # ? * : " < > |`、および `..`、絶対パス、空のパス区間は引き続き拒否します。ディレクトリトラバーサルを防ぐ振る舞いは変わりません。スキル名も開きました。ASCII は引き続き小文字、数字、ハイフンに限ります（agentskills.io の仕様）。中国語などの非 ASCII 文字はスキル名に直接使え、空白、ドット、パス区切りは受け付けません。
-- Windows の圧縮ソフトが作った中国語パッケージが、展開後にファイル名が文字化けするか、パッケージ全体が拒否される問題を直しました。この種の zip は UTF-8 フラグを立てず、GBK でファイル名を書きます。今は GBK へフォールバックしてデコードしてからパス検証をします。同時に、`name: "中文技能"` のような引用符付き frontmatter からも、スキル名を正しく取れます。
+- Fixed uploading a skill archive failing with "Upload failed: zip: unsupported compression": the Go standard library ships only the Store / Deflate decompressors, so bzip2 and Zstandard archives written by archivers at non-default levels could not be extracted at all. These two decompressors are now added (pure Go implementations, no new external dependency); methods that truly cannot be extracted, such as Deflate64 / LZMA / XZ / PPMd, as well as encrypted archives, now produce a Chinese-language message before extraction that names which file uses which compression method and how to repackage it, instead of throwing the low-level English error at the user.
+- Fixed filename validation inside skills rejecting Chinese filenames as illegal: path validation used to be an ASCII allowlist of `[A-Za-z0-9-_./]`, so a single Chinese-named file in the archive (such as `参考/说明.md`) made the whole upload fail with "archive contains an illegal path". It is now a Unicode blocklist: filenames in any language and spaces are allowed, while control characters, invalid UTF-8, zero-width and bidirectional control characters (RLO filename spoofing), `\ % # ? * : " < > |` and `..` / absolute paths / empty path segments are still rejected, and directory traversal protection is unchanged. Skill names are relaxed likewise - ASCII is still limited to lowercase letters, digits and hyphens (the agentskills.io spec), and non-ASCII letters such as Chinese can be used directly as skill names, but spaces, dots and path separators are not accepted.
+- Fixed Chinese archives produced by Windows archivers extracting with garbled filenames or being rejected wholesale: such zips do not set the UTF-8 flag and write filenames in GBK; they are now decoded as GBK as a fallback before path validation. Quoted frontmatter such as `name: "中文技能"` now also yields the skill name correctly.
 
 ### UI
 
 #### Added
 
-- 検出事項ページに「すべての検出事項」のフラットビューを追加し、既定にしました。元の「タスクでグループ」ビューとは、ページヘッダの Tab で切り替えます。グループビューはタスクを 1 つずつ展開しないと脆弱性が見えず、タスクをまたいで一覧をざっと見たいときには回り道でした。フラットビューはタスクをまたぐ大きい表です（1 ページ 10、20、50、100 件）。振る舞いはグループビューと完全に一致します。チェックしてエクスポート、行内で展開して証拠と詳細レポートを見る、行内で名称、カテゴリ、重大度を変える、対応状態を変える、深掘り、削除です。2 つのビューは統計カードと絞り込みバーを共有し、切り替えても絞り込みは失わず、現在のビューと絞り込み項目は一緒にローカルへ残します。ポーリングは現在のビューだけを打ち、行内の変更は両方のキャッシュへ同時に書き、切り替えても古いデータは見えません。
-- 検出事項ページに「資産別」ビューを追加しました。左は資産ツリー（企業、ルートドメインまたは IP、サブドメイン、サービス、インターフェース。企業層は、資産に本当に帰属があるときだけ出ます）、右は選んだノードのサブツリー全体の下の検出事項です。ほかの 2 つのビューと同じ表と同じ絞り込み条件を使います。ツリーは検出事項がある資産だけを受け、祖先の連鎖は必要に応じて補います（検出事項が最も深いインターフェースにだけ付いているときも、上の数層は組み立てられます）。ノード上の件数は、サブツリーを集約し、検出事項で重複を除いたものです。資産が削除された、またはそもそも資産に関連していない検出事項は「未関連の資産」の桶へ入ります。ほかの 2 つのビューと違い、資産ビューはポーリングしません。ビューへ入る、絞り込みを変える、ページ内で検出事項を追加、削除、変更する、またはツリーの更新ボタンを押したときだけ照会します。左のツリーはナビゲーション構造で、5 秒ごとに再計算する必要はありません。ツリーの各層は、直前の層からの増分だけを出します（サブドメインはルートドメインの接尾辞を除き、サービスは `https :443` を出し、インターフェースはパスだけを出します）。完全な値はホバーの案内とパンくずにあります。ノードが多すぎるときは、層全体でインターフェースとサービスの階層を捨てて案内を出し、件数は上層へ引き続き数えます。
+- The Findings page gains an "All findings" flat view, set as the default and switchable with the original "Grouped by task" view via page-header tabs: the grouped view requires expanding tasks one by one to see findings, which is a detour when you just want to scan the list across tasks. The flat view is one large cross-task table (10/20/50/100 per page) that behaves exactly like the grouped view - select to export, expand a row inline for evidence and the detailed report, edit name/category/severity inline, change triage status, dig deeper, delete. The two views share the stat cards and filter bar, switching does not lose filters, and the current view and filters are stored locally; polling hits only the current view, and inline edits are written to both caches, so switching over never shows stale data.
+- The Findings page gains a "By asset" view: an asset tree on the left (company → root domain / IP → subdomain → service → endpoint; the company level appears only when an asset really has an owner) and, on the right, the findings under the entire subtree of the selected node, sharing the same table and the same filters as the other two views. The tree includes only assets that have findings, with ancestor chains filled in as needed (when a finding hangs only on the deepest endpoint, the levels above are still assembled), and node counts are subtree aggregates deduplicated by finding; findings whose asset was deleted or that never had a linked asset go into an "Unlinked assets" bucket. Unlike the other two views, the asset view does not poll - it queries only on entering the view, changing filters, adding/editing/deleting findings in the page, or clicking the refresh button on the tree; the left tree is a navigation structure and need not be recomputed every 5 seconds. Each tree level shows only the delta relative to the level above (subdomains drop the root-domain suffix, services show `https :443`, endpoints show only the path), with the full value in the hover tooltip and breadcrumb; when there are too many nodes, the endpoint/service levels are dropped wholesale with a notice, and their counts still roll up into the upper levels.
 
 #### Fixed
 
-- 携帯のセッション詳細で、セッション記録が押しつぶされて見切れない問題を直しました。狭い画面ではセッション一覧を折り、幅を記録そのものへ譲ります。
+- Fixed session records being squeezed and not fully visible in session details on mobile: on narrow screens the session list collapses, giving the width to the records themselves.
 
-### 依存関係
+### Dependencies
 
 #### Changed
 
-- norma を v0.3.2 から v0.3.3 へアップデートしました。`Config.MaxTokensField` を追加し、OpenAI Chat Completions の出力上限を `max_completion_tokens` へ変えて送れるようにしました（推論モデルはこのキーだけを認めます）。2 つのキーは互いに排他で、どちらか 1 つだけを送り、既定は引き続き `max_tokens` です。
-- `golang.org/x/mod` を v0.37.0 から v0.40.0 へアップデートし、依存のセキュリティ警告を 2 件直しました。
+- Upgraded norma v0.3.2 → v0.3.3: adds `Config.MaxTokensField`, letting the OpenAI Chat Completions output limit be sent as `max_completion_tokens` instead (the only key reasoning models accept). The two keys are mutually exclusive and only one is sent; the default is still `max_tokens`.
+- Upgraded `golang.org/x/mod` v0.37.0 → v0.40.0, fixing two dependency security alerts.
 
-### 貢献者
+### Contributors
 
 - [@Autumn-27](https://github.com/Autumn-27)
 - [@neouks](https://github.com/neouks)
@@ -581,28 +664,28 @@
 
 #### Fixed
 
-- 「非ストリーム」スイッチを保存して開き直すと「ストリーム」へ戻る問題を直しました（#69）。設定一覧インターフェースの DTO が `streaming` フィールドを漏らしており、応答はそれを一度も返さず、フロントエンドは `undefined` を読んで一律に既定のストリームへ落ちていました。実際の書き込みと DB の保存には問題が無く、読み戻せないだけでした。DTO へそのフィールドを戻しました（`omitempty` は付けず、`false` も応答に出なければなりません）。
-- 接続テストを、モデルが確かに応答したことの検証へ変え、その設定の本物の送受信モードで測るようにしました（#65）。それまでは HTTP が成功したかだけを判定し、リクエストは通ってもモデルの応答がゼロ（思考が予算を使い切る、本文が安全方針に飲み込まれる、互換層が `content` を落とす）でも「接続成功」と出て、セッションでの「返事が無い」と割れていました。テストは常にストリームを通り、非ストリーム設定が測っているのは実は別の通路でした。今は空の応答をすぐ失敗と判定し、成功時は案内にモデルの応答を出し、現在のストリームスイッチをテストへ一緒に入れ、「テスト通過」と「セッションが走れる」を一致させます。
+- Fixed the "non-streaming" switch reverting to "streaming" when reopened after saving (#69): the DTO of the config list endpoint was missing the `streaming` field, so the response never returned it and the frontend, reading `undefined`, always fell back to the streaming default; the actual write and DB storage were fine, the value just could not be read back. The field is restored in the DTO (without `omitempty`; `false` must also appear in the response).
+- The connection test now verifies that the model actually replies, and tests in the config's real send/receive mode (#65): previously it only checked whether HTTP succeeded, so a request that went through but got zero reply from the model (thinking burned the budget / the body was swallowed by a safety policy / the compatibility layer dropped `content`) still reported "Connection successful", at odds with the "no reply" behavior seen in sessions; and the test always used streaming, so a non-streaming config was really testing a different path. An empty reply now fails outright, a success shows the model's reply in the notice, and the current streaming switch is carried into the test, so "test passed" and "sessions work" stay consistent.
 
 ### Agent
 
 #### Changed
 
-- `list_facts` をページングとキーワード絞り込みへ変え、事実が多いときに 1 回の呼び出しがコンテキストを溢れさせるのを避けました（#74）。既定は最新 20 件を返し、`limit`（上限 100）、`before` カーソル、`q` の要約キーワードに対応し、`{facts, total, has_more, next_before}` を返します。1 件の summary が長すぎるときは文字数で切断します（全文は引き続き `node_detail` です）。worker と planner のプロンプトをページングの意味へ同期しました。古い庫は一度きりの移行で、新しいパラメータ schema をツールカタログ表へ流し込みます（`SeedTool` は初回挿入だけなので、そうしないとツール管理ページが「パラメータ無し」と出します）。
+- `list_facts` now paginates with keyword filtering, so a single call no longer blows up the context when there are many facts (#74): it returns the latest 20 by default and supports `limit` (max 100) / a `before` cursor / a `q` summary keyword, returning `{facts, total, has_more, next_before}`; an overlong summary is truncated by character count (the full text is still available via `node_detail`). The worker / planner prompts are updated to pagination semantics. Old databases get a one-off migration that flushes the new parameter schema into the tool catalog table (`SeedTool` is first-insert only, otherwise the tool management page shows "No parameters").
 
-### ツール
+### Tools
 
 #### Added
 
-- 「ツール実行」ページに、ツール呼び出し回数の統計を追加しました（#72）。ツールバーの「統計」ボタンがダイアログを開き、ツールごとに呼び出し回数、割合、失敗回数を出します（回数の降順）。一覧のタスクとキーワードの絞り込みを使い、現在のページではなく結果集合全体を統計し、ダイアログを開いたときだけ取得します。
+- The "Tool executions" page gains tool call count statistics (#72): the toolbar "Statistics" button opens a dialog showing call count, share and failure count per tool (sorted by count, descending); it reuses the list's task / keyword filters, covers the whole result set rather than the current page, and fetches only when the dialog opens.
 
-### 依存関係
+### Dependencies
 
 #### Changed
 
-- norma を v0.3.1 から v0.3.2 へアップデートしました。OpenAI 系の応答で静かに捨てられていた reasoning と refusal を直し（Responses は `reasoning_text` を補う）、reasoning フィールドの 3 つの名前の重複を除き、空応答（内容ブロックがゼロ）を上限付きで再試行し、圧縮の境界がツールのペアを切ってゲートウェイが 400 になる問題を直しました（transcript に焼き付いた既存の孤児も同時に直します）。
+- Upgraded norma v0.3.1 → v0.3.2: fixes reasoning/refusal being silently dropped from OpenAI-family responses (Responses adds `reasoning_text`), deduplication across the three reasoning field names, bounded retry on empty responses (zero content blocks), and gateway 400s caused by compaction boundaries cutting tool pairs apart (also repairing existing orphans already baked into transcripts).
 
-### 貢献者
+### Contributors
 
 - [@Autumn-27](https://github.com/Autumn-27)
 
@@ -612,45 +695,45 @@
 
 #### Added
 
-- 各 LLM 設定がストリームと非ストリームの切り替えに対応しました（既定はストリーム）。オンはストリーム SSE です。オフは本当の非ストリームです（`stream:false`、完全な JSON を一度に返す）。一部のゲートウェイの悪い SSE 実装（空フレーム、思考フィールドのフレーム落ち）を避けられ、代償は実行中のリアルタイム進捗とリアルタイムの Token カウントを失うことです。worker、planner、mainagent、chat、goals は、どれも現在有効な設定から動的に値を取ります。`llmpool`、`llmrec`、タスク実行時の 3 層の Provider 包みは、どれも非ストリームに対応します。`llm_profiles` に `streaming` 列を追加し、`ALTER` で古い庫を補います（既定 `true`。古い設定は感じません）。
-- OpenAI Responses API 形式の LLM 設定に対応しました。各設定に 3 つ目の形式 `openai-responses` を追加しました（`POST /v1/responses` を打つ）。Chat Completions と Anthropic と並びます。`BaseURL` の正規化、既定モデル `gpt-5`。`llm_profiles` の `format` 制約へ `openai-responses` を入れ、冪等な移行で古い庫を補います。フロントエンドの形式ドロップダウンに「OpenAI (Responses API)」を追加しました。依存は norma v0.3.1 へアップデートしました（`reasoning_content` の書き戻し修正を含む）。
-- LLM のリクエストとレスポンスの HTTP 原文を記録します。HTTP transport 層で本物の wire body を捕捉し、正規化したビューでは見えないツール schema、`tool_use` ブロック、生の SSE フレームを残します。norma 内部の再試行の複数回の試行は、回ごとに残します。`llm_records` に `raw_request` と `raw_response` の 2 列を追加し、`ALTER` で古い庫を補います。記録ページの詳細パネルに「原文」ビューの切り替えと、リクエストおよびレスポンスのコピーボタンを追加しました（安全でないコンテキストでの `execCommand` へのフォールバックに対応します）。
+- Each LLM config supports switching between streaming and non-streaming (streaming by default): on uses streaming SSE; off uses true non-streaming (`stream:false`, returning the complete JSON in one shot), which sidesteps some gateways' poor SSE implementations (empty frames, dropped thinking-field frames) at the cost of losing live progress and live token counts during a run. worker / planner / mainagent / chat / goals all read the value dynamically from the currently active config; the three Provider wrapper layers `llmpool` / `llmrec` / task runtime are all compatible with non-streaming; `llm_profiles` gains a `streaming` column, with `ALTER` backfilling old databases (default `true`, transparent to old configs).
+- Support for LLM configs in the OpenAI Responses API format: each config gains a third format, `openai-responses` (calling `POST /v1/responses`), alongside Chat Completions / Anthropic; `BaseURL` is normalized and the default model is `gpt-5`; the `format` constraint on `llm_profiles` adds `openai-responses`, with an idempotent migration for old databases; the frontend format dropdown gains "OpenAI (Responses API)". Dependency upgraded to norma v0.3.1 (including the `reasoning_content` round-trip fix).
+- Recording of raw LLM request/response HTTP: the real wire body is captured at the HTTP transport layer, preserving the tool schemas, `tool_use` blocks and raw SSE frames that the normalized view cannot show; the multiple attempts of norma's internal retries are kept one by one; `llm_records` gains `raw_request` / `raw_response` columns, with `ALTER` backfilling old databases; the recording page's detail panel adds a "Raw" view toggle and request/response copy buttons (with an `execCommand` fallback for non-secure contexts).
 
-### 対話
+### Conversations
 
 #### Changed
 
-- セッション一覧の複数選択を、「複数選択」モードのスイッチへ変えました。既定の一覧は、各行のチェックボックスを常駐させません（見た目がすっきりします）。ヘッダは「合計 N 個と、複数選択」ボタンへ変えました。「複数選択」を押すと選択モードへ入り（チェックボックス、全選択、一括削除）、「完了」で出て選択を空にします。一括削除がすべて成功すると自動で出ます（失敗があれば選択モードに残り、再試行しやすくします）。1 件の名前変更、ピン留め、削除は、引き続き各行の ⋯ メニューです。
+- Session list multi-select becomes a "Multi-select" mode toggle: the default list no longer shows a permanent checkbox on every row (a cleaner look), and the header becomes an "N total + Multi-select" button; clicking "Multi-select" enters selection mode (checkboxes, select all, batch delete), "Done" exits and clears the selection, and the mode exits automatically once a batch delete fully succeeds (staying in selection mode if anything failed, for easy retry); single-item rename / pin / delete still go through each row's ⋯ menu.
 
 ### UI
 
 #### Changed
 
-- タスク管理、セッション操作、トラフィック閲覧の体験を強めました（#57）。タスク一覧の列の並びの好みを永続化して覚え、行内の名前変更はアイコンで直接起動し（メニューを通りません）、ドロワー（sheet）の操作とトラフィック閲覧の細部を最適化しました。
+- Improved the task management, session operations and traffic viewing experience (#57): the task list's column sort preference is persisted, inline rename is triggered directly by an icon (no longer via the menu), and drawer (sheet) interactions and traffic viewing details were polished.
 
 #### Fixed
 
-- Worker の資産ラベルはドメインと IP だけを出し、空のラベルの場面を正しく扱います。
+- Worker asset tags show only domains and IPs, and the empty-tag case is handled correctly.
 
 ### Agent
 
 #### Added
 
-- planner が目標を判定するとき、「定量の受け入れ照合」を追加しました。目標に定量の受け入れ条件があるとき（資産テストのカバレッジが X% に達する、flag を N 個取る、ある権限を得る）、`prove_goal` の前に `graph_overview` の実測値（`coverage.pct`、findings の件数など）を照合しなければなりません。実測が基準に達していなければ `prove_goal` を禁じ、インテントを出して差を埋めます。「主要な部分は終わった、おおむね達した」を理由に早く met にしてはなりません。目標がカバレッジ 100% を求め、実測が 40% だけなのに完了と判定されていた問題を直しました。
+- The planner gains a "quantitative acceptance check" when judging goals: when a goal contains quantifiable acceptance criteria (asset test coverage reaches X%, N flags captured, a certain privilege obtained), the measured values in `graph_overview` (`coverage.pct`, findings count, etc.) must be checked before `prove_goal`; if the measured value falls short, `prove_goal` is forbidden and intents are dispatched to close the gap instead, and the goal may not be marked met early on the grounds that "the main part is done / it is broadly achieved". This fixes a goal requiring 100% coverage being judged complete with only 40% measured.
 
 #### Changed
 
-- planner プロンプトの「このラウンドはインテント 0」の判定根拠を書き直しました。原文はインテント 0 を「最もよくあり、最も重要な原則」と書いており、目標が未達で、範囲内にまだ測っていない面があるときに、計画者が早く手を引かせていました。今は、具体的な 2 つの場合にだけインテント 0 を出すべきだと変えました。① 考えた方向が、どれも open、running、recent_done のインテントに覆われている。② 次のステップが、現在走っている work の成果に依存し、成果がまだ出ていない（走り終わるのを待ち、グラフが更新された次の起床で計画する）。逆の制約も足しました。覆われておらず、走っている work に依存しない新しい方向が確かにあるとき、または目標が未達でまだ測っていない面があるときは、「インテント 0 はよくある」を理由に手を引かないでください。
-- worker プロンプトの「否定の結論の証拠の閾値」を強めました。「注入できない、ポートが閉じている、ログイン入口が無い」など、計画者に方向全体を捨てさせうる否定の結論について、結論の前にそのインテント内の合理的な手段を歩き切ることを求めます（エンコード、パラメータ、パス、メソッドを替える）。手段が歩き切れていない、または証拠が弱いときは、一律に `confidence=inferred` とし、軽い `observed` の否定で経路全体を溶接して閉じるのを避けます（タスク初期の誤った否定は、特に方向をずらし、自分では治りにくいです）。
-- 上の planner と worker の既定プロンプトの変更は、一度きりの移行（`reseedPlannerPrompt` と `reseedWorkerPrompt`。それぞれ settings の flag で守る）で新しいバージョンとして追加し、現在のバージョンへ切り替えます。古いバージョンはバージョン履歴に残り、プロンプトをカスタムしたユーザーはバージョン記録から戻せます。
+- Rewrote the criteria for "0 intents this round" in the planner prompt: the original text described 0 intents as "the most common and most important principle", which made the Planner stop too early while the goal was unmet and untested surface remained in scope. It now says 0 intents should be produced only in two specific cases - ① every direction that comes to mind is already covered by open/running/recent_done intents; ② the next step depends on the output of a currently running work and that output has not appeared yet (wait for it to finish and plan on the next wakeup after the graph updates). A reverse constraint is added as well: when there really is a new direction that is uncovered and does not depend on a running work, or the goal is unmet and untested surface remains, do not stop just because "0 intents is common".
+- Strengthened the "evidence threshold for negative conclusions" in the worker prompt: for negative conclusions such as "not injectable / port closed / no login entry" that could make the Planner abandon a whole direction, the reasonable techniques within the intent (other encodings/parameters/paths/methods) must be exhausted before concluding; if they are not exhausted or the evidence is weak, the conclusion must be marked `confidence=inferred`, so that a careless `observed` negative does not weld an entire route shut (a wrong negative early in a task is especially likely to lead the direction astray and is hard to self-heal).
+- The planner / worker default prompt changes above are appended as a new version and made current via one-off migrations (`reseedPlannerPrompt` / `reseedWorkerPrompt`, each guarded by a settings flag); old versions stay in the version history, and users who customized their prompts can restore them from the version records.
 
-### 運用
+### Operations
 
 #### Added
 
-- `reset-password.sh` を追加し、管理者（ユーザー名は `ARTEX` で固定）のパスワードをリセットします。local と docker の 2 つのデプロイに対応し、接続情報は明示するか、`--dsn`、`$ARTEX_PG_DSN`、`config.json` から自動で読めます。庫の中で `pgcrypto` を使い、バックエンドのログインと互換の bcrypt ハッシュを作り、`settings.auth.password_hash` へ書き戻します。リセット後にサービスの再起動は不要です。パスワードは環境変数で渡し、プロセスの argv には入らず、エスケープして注入を防ぎます。
+- New `reset-password.sh` to reset the administrator password (username fixed as `ARTEX`): supports both local and docker deployments, with connection info specified explicitly or read automatically from `--dsn`/`$ARTEX_PG_DSN`/`config.json`; it generates a bcrypt hash compatible with backend login inside the database using `pgcrypto` and writes it back to `settings.auth.password_hash`, with no service restart needed after the reset. The password is passed via an environment variable, never enters the process argv, and is escaped to prevent injection.
 
-### 貢献者
+### Contributors
 
 - [@Autumn-27](https://github.com/Autumn-27)
 - [@neouks](https://github.com/neouks)
@@ -661,46 +744,46 @@
 
 #### Added
 
-- タスク一覧で複数のタスクを選んだあと、分類を一括で変更できます。行き先の分類は「未分類」に対応し、タスクを現在の分類から出せます。バッチ全体の書き込みは 1 つのトランザクションで終わり、失敗する項目は、選んだあとに削除されたタスクだけです。
+- After selecting multiple tasks in the task list, their category can be changed in bulk; the target category supports "Uncategorized" to move tasks out of their current category; the whole batch is written in one transaction, and the only possible failures are tasks deleted after being selected.
 
 #### Changed
 
-- 新規タスクの「タスク分類」を、ドロップダウン選択から検索できる入力欄へ変えました。入力すると既存の分類を絞り、庫に無い名前は Enter（またはドロップダウンの「作成」）でその場で作って選択します。選択した項目は外せる tag で出します。分類は引き続き 1 つだけです。
+- "Task category" for new tasks changes from a dropdown to a searchable input: typing filters existing categories, pressing Enter on a name not in the database (or clicking "Create" in the dropdown) creates and selects it instantly, and the selection is shown as a removable tag; still limited to a single category.
 
-### 対話
+### Conversations
 
 #### Fixed
 
-- セッションが LLM 設定を選んでいるのに、全体に有効な設定が無いとき、メッセージ送信が「LLM が未設定で、対話できない」で止まる問題を直しました。送信前の検査は、もともと全体の有効な設定だけを見ていましたが、実際の実行はセッションが選んだ設定を優先し、2 か所の解決論理が一致していませんでした。今は同じ一式へ統一しました（セッションと Agent の関連付けが優先し、全体がフォールバックです）。
-- 対話できないときの案内を、状態で分けました。設定がまったく無いときは「設定を追加」、設定はあるが有効でないときは「有効にするか、このセッションに設定を 1 つ指定」と出し、一律に「未設定」とは出さず、場所を特定しやすくしました。
+- Fixed sending a message being blocked by "LLM not configured, cannot chat" when the session has an LLM config selected but there is no globally active config. The pre-send check looked only at the globally active config, while actual execution prefers the session's selected config, so the two resolution paths were inconsistent; they are now unified into one (session/Agent binding first, global as fallback).
+- The cannot-chat notice is now broken down by state: with no config at all it says "Add a config", with configs but none active it says "Activate one or assign a config to this session", instead of always showing "Not configured", making the cause easier to locate.
 
 ### Agent
 
 #### Added
 
-- 目標がすべて達成されたタスクでは、主 Agent が `add_intent` で出したインテントを Worker が直接受け取って実行し、走り終わると止まります。このとき Planner はもう走りません（タスクに open の目標が無いと計画へ入らない）。目標達成を再判定して、出したばかりのインテントを取り消すのを避けます。frontier を汲み干したあと、タスクは完了へ戻ります。主 Agent はインテントを出す前に、インテントの内容に基づいて、それを正式な目標として登録するかをユーザーへ問い返し、登録すればタスクは通常の自律計画へ戻ります。
+- For tasks whose goals are all met, intents issued by the main agent via `add_intent` can be claimed and executed directly by a Worker and stop when done: the Planner no longer runs at this point (a task with no open goal does not enter planning), which avoids it re-judging the goals as met and canceling the intent just issued; once the frontier drains, the task returns to completed. Before issuing an intent, the main agent asks the user, based on the intent's content, whether to register it as a formal goal; if registered, the task resumes regular autonomous planning.
 
 #### Changed
 
-- `get_worker_trace` と `get_task_worker_trace` の `step_ids` が 1 回の上限（5 個）を超えても、すぐエラーにはせず、先頭 5 ステップの完全な内容を返し、結果の `returned_step_ids`、`omitted_step_ids`、`notice` で、今回取ったものとまだ取っていないものを知らせ、「十分なら再び取る必要は無い」と案内します。渡された重複と不正な id は、先に重複を除き、除いてから数えます。
+- When `step_ids` for `get_worker_trace` / `get_task_worker_trace` exceeds the per-call limit (5), it no longer errors out but returns the full content of the first 5 steps, with `returned_step_ids` / `omitted_step_ids` / `notice` in the result stating which were fetched and which remain, plus a hint that "if this is enough, there is no need to fetch more". Duplicate and invalid ids passed in are deduplicated and dropped before counting.
 
 #### Fixed
 
-- タスク一覧をタスク id の降順へ変えました（最新に作ったものが先頭）。以前の作成時刻での並びを置き換えます。同じ時刻に作った複数のタスクはタイムスタンプが同じで並びが不安定で、10 秒ごとのポーリングとメモリ map の無作為な巡回と合わさり、一覧の中で頻繁に位置を入れ替えていました。
+- The task list is now sorted by task id descending (newest first), replacing the former sort by creation time. Tasks created at the same instant share a timestamp and sort unstably; combined with the 10-second polling and random iteration of the in-memory map, they kept swapping positions in the list.
 
-### 資産
+### Assets
 
 #### Fixed
 
-- 企業の帰属の再計算が、1 行の汚れたデータで落ちる問題を直しました。`assets.ip` にホスト名が入っているとき（Agent または資産 API が書いた）、`a.ip::inet` が `22P02` を投げ、企業の資産範囲の追加と変更、および企業の削除がすべて失敗してロールバックしていました。安全な変換 `try_inet()` を使い、不正な値は文全体を中断せず飛ばします。
-- 解析できない `ip` を静かに飛ばさなくなりました。企業範囲の保存後、`ip` が合法な IP ではない資産が何件あるか（具体的な id と値を含む）を明示し、これらの資産は IP と CIDR のルールで帰属しないことを知らせます。同じ情報はサーバーログにも書き、フロントエンドの応答が無い経路（企業の削除、scopesentry の同期、Agent の書き込み）も覆います。
-- タスクのテスト範囲の IP と CIDR の一致も `try_inet()` へ同期して変え、以前の文字集合だけを見る正規表現のガードを置き換えました（`abc.def` のようなすべて hex の文字のホスト名は、それまで漏れ、同じエラーを起こしていました）。
+- Fixed company attribution recalculation being brought down by a single dirty row: when `assets.ip` held a hostname (written by an Agent or the asset API), `a.ip::inet` threw `22P02`, so adding/editing a company asset scope and deleting a company all failed and rolled back. The safe conversion `try_inet()` is now used, skipping invalid values instead of aborting the whole statement.
+- An unparseable `ip` is no longer skipped silently: after a company scope is saved, a clear notice states how many assets have an `ip` that is not a valid IP (with the specific ids and values), warning that these assets will not be attributed by IP/CIDR rules; the same information is written to the server log to cover paths with no frontend response (deleting a company, scopesentry sync, Agent writes).
+- IP/CIDR matching for task test scope also switches to `try_inet()`, replacing the former regex guard that only checked the character set (hostnames made up entirely of hex letters, such as `abc.def`, still slipped through and triggered the same error).
 
 #### Changed
 
-- `ip`、`service`、`endpoint` 資産の `ip` フィールドは、ホスト名を受け付けなくなりました。`insert_assets` と資産 API は、`index` 付きのエラーを 1 件ずつ返し、直し方を直接出します（`type=subdomain` を使い `domain` を入れるか、先に A と AAAA レコードを解決する）。Agent はそれに従って自分で直して入れ直せます。同じバッチのほかの資産は影響を受けず、通常どおり庫へ入ります。
+- The `ip` field of `ip`, `service` and `endpoint` assets no longer accepts hostnames: `insert_assets` and the asset API return per-item errors with an `index` and state the fix directly (use `type=subdomain` with `domain`, or resolve the A/AAAA records first), so an Agent can correct itself and re-insert. Other assets in the same batch are unaffected and are stored as usual.
 
-### 貢献者
+### Contributors
 
 - [@neouks](https://github.com/neouks)
 
@@ -710,146 +793,146 @@
 
 #### Added
 
-- 実行中の Worker は、個別の一時停止、再開、キャンセルに対応します。一時停止はインテント、事実、脆弱性を残し、キャンセルは実行が抜けたあと、現在のインテントとその直接の成果をトランザクションで掃除します。
-- `paused` のインテント状態、実行の柵、名前付きの終了理由を追加し、一時停止、キャンセル、タスク削除のあとに遅れてブラックボードへ書くのを防ぎます。
-- 任意のタスク同時実行上限を追加しました。新規、再開、脆弱性の深掘り、キューの穴埋めは、永続化した FIFO の入場経路で統一します。
+- A running Worker can be paused, resumed and canceled individually; pausing keeps intents, facts and findings, while canceling transactionally cleans up the current intent and its direct outputs after execution exits.
+- Added the `paused` intent state, an execution fence and named termination reasons to prevent late blackboard writes after a pause, cancel or task deletion.
+- Added an optional task concurrency limit; new tasks, resumes, finding deep-dives and queue backfill all go through a single persistent FIFO admission path.
 
 #### Changed
 
-- Worker の 1 回の実行のウォールクロック既定時間を 600 秒から 1200 秒へ調整しました。タイムアウトしたタスクは、復活したあとの次の本物の実行で計時をやり直します。
-- Worker、Planner、主 Agent の本物の実行状態が、タスク状態のバッジを統一して駆動し、Worker の実行中にまだ「アイドル」と出る問題を直しました。
-- Worker セッションは個別の制御と、現在のセッションの Token 集計を残し、モデル名は現在のセッションタイトルの右側へ移して出します。
+- The default wall-clock duration of a single Worker run changes from 600 to 1200 seconds; a timed-out task that is revived restarts its timer on the next real execution.
+- The real execution state of the Worker, Planner and main agent now uniformly drives the task status badge, fixing "Idle" still being shown while a Worker is running.
+- Worker sessions keep per-item controls and the current session's token summary, and the model name moves to the right of the current session title.
 
 #### Removed
 
-- Worker の複数選択、全選択、一括の一時停止と続行の画面を削除し、同時に Worker の一括制御 API と Mock 契約を外しました。
-- Worker 一覧の行から Token のバッジと Tooltip を削除しました。下層の完全な Token 台帳と、タスクの集約インターフェースは引き続き残します。
+- Removed the Worker multi-select, select-all and batch pause/resume UI, along with the Worker batch control API and mock contract.
+- Removed the token badge and tooltip from Worker list rows; the underlying full token ledger and task aggregation endpoint remain.
 
 ### LLM
 
 #### Added
 
-- タスクが順序付きの LLM 設定連鎖に対応しました。供給者の枠不足を明確に識別すると、次の設定へ自動で切り替え、現在の設定、枯渇状態、エラー要約を永続化します。
-- 実行中と一時停止のタスクは、完全な設定連鎖の編集、順序の調整、現在の設定の手動切り替えに対応し、次の LLM 呼び出しから効きます。
-- 自動切り替え、手動切り替え、連鎖全体の枯渇は、構造化したシステムアクティビティへ書き、タスクのアクティビティストリームで重複を除ける通知を出します。
-- タスクの役割のモデル解決インターフェースを追加し、Main Agent、Planner、Worker の次の呼び出しが使う設定とモデルを統一して解決します。
-- 任意の全体 LLM Pool を追加し、呼び出し順、指定モデルが失敗したときのフォールバック、健康状態、冷却からの回復、手動リセットを設定できます。
-- 常にオンの LLM 用量台帳を追加し、タスク、セッション、モデル、設定で、入力、出力、キャッシュ Token を集約します。
+- Tasks support an ordered LLM config chain; when a provider quota shortfall is clearly identified, the next config is switched to automatically, and the current config, exhaustion state and error summary are persisted.
+- Running and paused tasks support editing the full config chain, reordering it and manually switching the current config, effective from the next LLM call.
+- Automatic switches, manual switches and whole-chain exhaustion are written as structured system activity and pop up deduplicable alerts via the task activity stream.
+- Added a task role model resolution endpoint that uniformly resolves the config and model the Main Agent, Planner and Worker will use on their next call.
+- Added an optional global LLM Pool supporting a configurable call order, fallback on failure for a specified model, health status, cooldown recovery and manual reset.
+- Added an always-on LLM usage ledger aggregating input, output and cache tokens by task, session, model and config.
 
 #### Changed
 
-- 目標分解、Planner、Worker、主 Agent は、タスク単位の LLM runtime を共有します（解決の優先順位は下を参照）。
-- フェイルオーバーは、明確な枠、残高、請求のエラーにだけ応答します。通常のレート制限、認証、ネットワーク、サーバー、コンテキストのエラーでは、誤って切り替えません。
-- LLM 設定ページを、設定カードの一覧と右側ドロワーの編集へ変え、Pool のポーリング順、優先度、除外、健康状態、回復の操作を出します。
-- 設定連鎖の枯渇情報は、狭い画面での折り返しに対応します。現在のモデルは、セッション一覧のアイコンから、現在のセッションタイトルの横の文字ラベルと完全な Tooltip へ変えました。
-- タスク内の各役割が LLM を解決する順序を、「Agent の関連付け、タスクの設定連鎖、全体」へ調整しました。モデルを明示的に関連付けた役割は常にそのモデルで走り、関連付けの無い役割だけがタスク連鎖へ落ち、タスク連鎖が空のとき全体へ落ちます。
-- 外向きプロキシを空にすると直結し、`HTTP_PROXY` と `HTTPS_PROXY` の環境変数へは戻りません（明示的な `ARTEX_LLM_PROXY` は影響を受けません）。プロキシ入力は、アカウントとパスワード付きの `socks5://user:pass@host:port` に対応します。
+- Goal decomposition, Planner, Worker and main agent share a task-level LLM runtime (see below for the resolution priority).
+- Failover responds only to explicit quota, balance or billing errors; ordinary rate limiting, auth, network, server-side and context errors do not trigger a wrong switch.
+- The LLM config page becomes a list of config cards with a right-side drawer for editing, and offers the Pool failover order, priority, exclusions, health status and recovery actions.
+- Config chain exhaustion info wraps on narrow screens; the current model changes from an icon in the session list to a text label next to the current session title with a full tooltip.
+- The order in which roles within a task resolve their LLM changes to "Agent binding → task config chain → global": roles with an explicitly bound model always run on that model, unbound roles fall to the task chain, and only when the task chain is empty do they fall to global.
+- An empty outbound proxy means a direct connection, no longer falling back to the `HTTP_PROXY`/`HTTPS_PROXY` environment variables (an explicit `ARTEX_LLM_PROXY` is unaffected); the proxy input supports `socks5://user:pass@host:port` with credentials.
 
 #### Fixed
 
-- 送信前（まだ何も出力を出していない）の瞬間的なストリーム失敗を、同じ provider の上で安全にバックオフして再試行し、「ツールを 1 つか 2 つ走らせただけで中断し、要約が無く、終態が `model_error`」の場合を明らかに減らしました。枠の枯渇、コンテキスト過長、4xx の確定的なエラーは再試行せず、これまでどおりフェイルオーバーと圧縮の回復へ渡します。
+- Transient streaming failures before commit (before any output has been produced) are retried on the same provider with safe backoff, significantly reducing cases of "interrupted after only one or two tools, no summary, final state `model_error`"; quota exhaustion, overlong context and deterministic 4xx errors are not retried and are still handled by failover and compaction recovery respectively.
 
 #### Removed
 
-- セッション一覧の LLM のアイコン式の標識を削除し、Worker の状態アイコンと混ざるのを避けます。
+- Removed the LLM icon marker from the session list to avoid confusion with the Worker status icon.
 
 ### UI
 
 #### Added
 
-- タスクが、全体の分類の作成、名前変更、削除、絞り込みに対応しました。新規タスクは分類を直接選べます。
-- 全体のタスクテンプレートの CRUD と、右側の管理ドロワーを追加しました。新規タスクはプリセットの説明と目標を読み込め、現在の内容をテンプレートとして別名保存することもできます。
-- 新規タスクは、複数の出所タスクと複数の企業資産範囲を関連付けられます。企業範囲は、1 つの複数行テキスト欄がドメイン、URL、IP、CIDR、ICP、企業キーワードを自動で識別します。
-- タスクのテスト資産は、リアルタイムの追加と削除に対応し、人手、企業、継承、Agent の検出などの出所を記録します。Worker セッションのタイトルの横に、現在のテスト資産と出所の要約を出します。
-- 検出事項ページをタスクでグループし、グループ内の独立したページングを出します。脆弱性へ説明を書いて、優先度の高い深掘りインテントを作れます。
-- 対話は名前変更、ピン留め、ピン留め解除、削除に対応します。タスク一覧は現在のページの一括一時停止と続行に対応します。
-- トラフィック詳細とツール実行詳細を右側ドロワーへ変えました。HTTP メッセージに `Host` を足し、リクエスト行、ステータスコード、Header、JSON、マークアップ言語の本文を強調します。
-- タスク一覧の操作列に「詳細」と「一時停止または続行」ボタンを追加しました。セッションの送信キーはシステム設定で設定できます（`Enter`、`Cmd+Enter` など）。Web 検索の区域にプロキシ入力欄を追加しました。
-- セッションタイトル右側のバッジは LLM 設定名を出すようにし、モデル ID は hover の Tooltip へ移しました。タスクは任意の名前を設定でき、タスク一覧に名前の列と検索を追加しました（空なら説明へ戻します）。
-- スキルページに、使用回数、最近の使用時刻、欠けている依存の統計を追加し、効いていない、またはインストールしていないスキルを探しやすくしました。
+- Tasks support creating, renaming, deleting and filtering by global categories; a category can be chosen directly when creating a task.
+- Added global task template CRUD and a right-side management drawer; a new task can load a preset description and goal, and the current content can be saved as a template.
+- A new task can link multiple source tasks and multiple company asset scopes; company scope is entered in a single multi-line text box that automatically recognizes domains, URLs, IPs, CIDRs, ICP filings and company keywords.
+- Task test assets can be added and removed in real time, recording sources such as manual, company, inherited or Agent-discovered; the current test assets and a source summary are shown next to the Worker session title.
+- The Findings page groups by task with independent pagination within each group, and supports writing a description for a finding and creating a high-priority deep-dive intent.
+- Conversations support rename, pin, unpin and delete; the task list supports batch pause and resume for the current page.
+- Traffic details and tool execution details move to a right-side drawer; HTTP messages get a completed `Host` and highlighting for the request line, status code, headers, JSON and markup-language bodies.
+- The task list's actions column gains "Details" and "Pause/Resume" buttons; the session send key is configurable in system settings (`Enter` / `Cmd+Enter`, etc.), and the Web search section gains a proxy input.
+- The badge to the right of the session title now shows the LLM config name, with the model ID moved to a hover tooltip; tasks can be given an optional name, and the task list gains a name column and search (falling back to the description when empty).
+- The Skills page adds usage count, last-used time and missing-dependency stats, making it easier to spot skills that are not taking effect or not installed.
 
 #### Changed
 
-- タスクタイトルを、詳細へフォーカスできるリンクへ変えました。タスク資産、企業資産、検出事項のタスクグループ、グループ内の脆弱性は、サーバー側の本物のページング、安定した並び、正確な総数を使います。
-- 新規企業を右側ドロワーへ変え、範囲の入力を複数行テキストへ統一し、リアルタイムの識別、検証、種類のプレビューを出します。
-- 主 Agent の入力欄は自動で伸び、`Enter` で送信、`Shift+Enter` で改行し、中国語入力の変換中の誤送信を避けます。
-- Agent のプレビュー、タスクレポート、関係する詳細は、共有の Markdown 描画へ統一しました。削除確認、長いエラー、モバイルのドロワー幅を統一して直しました。
-- タスクテンプレートの選択欄は、テンプレート名で表示と検索をし、テンプレート ID で送信します。システムの元のフォントサイズを戻し、アプリのバージョン表示を `0.3.3` へ統一しました。
-- タスク合計と現在のセッションの Token は、入力、キャッシュ読み取り、出力の数値だけを強調します。送信ボタンは、より単純な上向き矢印のアイコンを使います。
-- タスク総覧のテスト範囲は、ID ではなく企業名を出します。
+- Task titles become focusable detail links; task assets, company assets, finding task groups and findings within groups use real server-side pagination, stable sorting and exact totals.
+- Adding a company now uses a right-side drawer, with scope entry unified as multi-line text offering live recognition, validation and type preview.
+- The main agent input box supports auto-grow, `Enter` to send and `Shift+Enter` for a newline, and avoids accidental sends while a Chinese IME is composing.
+- Agent preview, task reports and related details uniformly use shared Markdown rendering; delete confirmations, long errors and mobile drawer width were fixed together.
+- The task template selector displays and searches by template name and submits the template ID; the system's original font size is restored, and the application version is uniformly shown as `0.3.3`.
+- Task totals and current-session tokens highlight only the input, cache read and output values; the send button uses a simpler up-arrow icon.
+- The test scope in the task overview shows company names instead of IDs.
 
 #### Fixed
 
-- ドットを含む普通のテキストを、ICP 届出番号と誤判定しなくなりました。
-- 変数カタログが全体の実行時変数（例: `{{.Now}}`）と名前が衝突し、Agent エディタの変数一覧が重複 key を描画する問題を直しました。
+- Plain text containing dots is no longer misidentified as an ICP filing number.
+- Fixed duplicate keys being rendered in the Agent editor's variable list when a name in the variable catalog collided with a global runtime variable (such as `{{.Now}}`).
 
 #### Removed
 
-- タスクカードの独立した「入る」ボタンを削除し、タスクタイトルのクリックで詳細へ入ることに統一しました。
-- ダッシュボードの「新規タスク」ボタン、新規企業の Logo URL 入力、検出事項ページの上部とタスクグループの脆弱性件数 Badge を削除しました。
-- 全体のフォントを 10% 大きくしたスタイルを取り消し、セッション一覧の Worker 選択欄、モデルアイコン、行単位の Token 統計を削除しました。
+- Removed the standalone "Enter" button on task cards; clicking the task title is now the single way into details.
+- Removed the dashboard "New task" button, the Logo URL input when adding a company, and the finding count badges at the top of the Findings page and in task groups.
+- Reverted the style that enlarged the global font by 10%, and removed the Worker checkbox, model icon and row-level token stats from the session list.
 
 ### Agent
 
 #### Added
 
-- 新しいタスクは、既存の複数のタスクを直接関連付け、直接の出所タスクの目標、事実、脆弱性、完了したインテント、資産範囲、ブラックボードのコンテキストを、リアルタイムで読み取り専用に継承できます。
-- ブラックボードの読み取りツールは、必要に応じて出所タスクのノード、事実、脆弱性、実行軌跡を照会できます。継承ノードは出所の印を付け、すべての書き込みツールは変更を拒否します。
-- 企業範囲ツールは、ドメイン、URL、IP、CIDR、ICP、企業キーワードに対応します。キーワードは Agent への範囲のヒントだけで、資産の自動帰属には参加しません。
-- 脆弱性の深掘り操作は、元のタスクに、資産アンカーと `derived_from` 辺を付けた、優先度の高い人手の Worker インテントを作ります。
-- 総覧に「目標管理」カードを追加し、人手での閲覧、追加、変更、削除に対応しました。追加または変更は Planner へ通知してタスクを復活させ、削除は目標ノードを硬く削除し（辺とアンカーをカスケード削除）、復活はしません。
-- 主 Agent は既定で `steer_work` ツールを得て、実行中の Worker へリアルタイムに修正指示を注入でき、中断せず、進捗を失いません（インテントがこのタスクに属することは引き続き検証します）。
+- A new task can link directly to multiple existing tasks, inheriting live and read-only the goals, facts, findings, completed intents, asset scope and blackboard context of its direct source tasks.
+- Blackboard read tools support on-demand queries of source task nodes, facts, findings and execution traces; inherited nodes carry a source marker and all write tools refuse to modify them.
+- Company scope tools support domains, URLs, IPs, CIDRs, ICP filings and company keywords; keywords serve only as scope hints for the Agent and take no part in automatic asset attribution.
+- The finding deep-dive action creates, in the original task, a high-priority manual Worker intent with asset anchors and a `derived_from` edge.
+- The overview gains a "Goal management" card for manually viewing, adding, editing and deleting goals; adding or editing notifies the Planner and revives the task, while deleting hard-deletes the goal node (cascading to its edges and anchors) without reviving the task.
+- The main agent gets the `steer_work` tool by default, which injects corrective instructions into a running Worker in real time without interrupting it or losing progress (the intent's ownership by this task is still verified).
 
 #### Changed
 
-- 出所タスクのインテントは新しいタスクの frontier へ入らず、新しいタスクは独立した exploration、実行キュー、作業ディレクトリ、対話履歴を使い続けます。
-- 実行中のインテントの削除は、データを壊さなくなりました。`stopped` で止め、削除理由の記入を求め、理由を事実としてそのインテントへ掛けて payload へ書き、計画者は `cancelled` の起動として感知します（インテントの内容と理由は残します）。
-- 主 Agent の対話を、サーバー側のアクティビティストリーム駆動へ変え、送信失敗時に入力を戻せます。セッションを開くと自動で底へ付き、詳細の遅延読み込みのあとも最後の応答が見えるように保ちます。
-- タスクの一時停止は、現在の Main Agent、Planner、Worker の呼び出しを終了しますが、一時停止中にユーザーが自分から新しい主 Agent のオーケストレーションセッションを始めることは止めません。
-- キャンセル、閉じる、ストリーム中断は、本物の終了理由、生成済みの内容、実行ラウンド数、所要時間、Token、戻っていないツール呼び出しを統一して残します。
+- Source task intents do not enter the new task's frontier; the new task keeps using its own exploration, execution queue, working directory and conversation history.
+- Deleting a running intent no longer destroys data: it is stopped into `stopped`, a deletion reason is required, the reason is attached to the intent as a fact and written into the payload, and the Planner is made aware via a `cancelled` trigger (the intent content and reason are kept).
+- The main agent conversation is now driven by the server-side activity stream, and the input can be recovered when sending fails; opening a session sticks to the bottom automatically and keeps the last reply visible after details lazy-load.
+- Pausing a task terminates the current Main Agent, Planner and Worker calls, but does not prevent the user from starting a new main agent orchestration session during the pause.
+- Cancel, close and stream interruption uniformly preserve the real termination reason, generated content, rounds run, elapsed time, tokens and unreturned tool calls.
 
 #### Removed
 
-- 主 Agent のクライアント側の楽観的なメッセージ表示を削除し、一時停止、失敗、同時のアクティビティで、重複メッセージとセッションをまたぐ混線が出るのを避けます。
+- Removed the main agent's client-side optimistic message echo to avoid duplicate messages and cross-session stream bleed under pause, failure or concurrent activity.
 
-### 制約
-
-#### Added
-
-- 目標分解の段階で、先に操作制約（allow と deny）を取り出し、そのあと目標を分解します。主 Agent の実行中にも補えます。制約は最高優先で Planner と Worker のシステムプロンプトへ注入し、偏りを除いたあとの多様性と面を広げる探索は、明示的に制約に従います。
-- 総覧に「制約管理」カードと、追加、削除、変更のインターフェースを追加しました。制約の注入範囲は Planner と Worker で別々にオンオフできます（既定はどちらもオン。ラウンドごとに読み、すぐ効きます）。新しい表 `task_constraints` は `CREATE TABLE IF NOT EXISTS` を使い、古い庫は自動で補って作ります。
-
-### インターセプト
+### Constraints
 
 #### Added
 
-- コマンドインターセプトは、正規表現と文字列のルールのほかに、モデルのフォールバック承認を追加しました。どのルールにも当たらないとき、モデルが `ALLOW`、`ASK`、`DENY` の意味判定をし、失敗時の戻り動作と承認タイムアウトの動作を設定できます。インターセプトページは「インターセプトルール」と「モデル設定」の 2 つの Tab に分け、モデル判定の結果には `[モデル]` の接頭辞と理由を付けます。
+- The goal decomposition stage extracts operating constraints (allow/deny) before decomposing goals, and the main agent can add more at runtime; constraints are injected into the Planner and Worker system prompts at the highest priority, and post-debiasing diversity and surface-expanding exploration explicitly yield to the constraints.
+- The overview gains a "Constraint management" card and create/update/delete endpoints; the constraint injection scope can be toggled separately for Planner / Worker (both on by default, read every round, effective immediately). The new table `task_constraints` uses `CREATE TABLE IF NOT EXISTS`, so old databases get it created automatically.
+
+### Intercept
+
+#### Added
+
+- Command intercept gains model fallback approval on top of regex/string rules: when no rule matches at all, the model makes an `ALLOW`/`ASK`/`DENY` semantic decision, with a configurable failure fallback action and approval timeout action; the intercept page is split into two tabs, "Intercept rules / Model config", and model verdicts are labeled with the `[模型]` (model) prefix and a rationale.
 
 #### Fixed
 
-- 審判の出力解析を固め、正しい `DENY` 判定を通過と誤らないようにしました。
+- Hardened judge output parsing so that a correct `DENY` verdict is no longer mistaken for a pass.
 
-### トラフィック
+### Traffic
 
 #### Changed
 
-- トラフィック記録を、exchange 全体の SQLite への保存へ変えました（大きい本文は hash で重複を除く blob 桶へ溢します）。テキスト本文に trigram の全文インデックスを作り、任意の部分文字列と中国語検索に対応します。削除は 1 本の SQL トランザクションへ退化し、数時間からミリ秒へ下がり、そのあいだ記録は止まりません。大きい body のストリームダウンロードと、`traffic_search` の全文パラメータを追加しました。古いファイルツリーのデータは移行不要で、引き続き読め、検索でき、削除できます。
+- Traffic recording now stores each whole exchange in SQLite (large bodies overflow into a blob bucket deduplicated by hash), with a trigram full-text index on text bodies supporting arbitrary substring and Chinese search; deletion reduces to a single SQL transaction, dropping from hours to milliseconds without stalling recording in the meantime. Added streaming download of large bodies and a full-text parameter for `traffic_search`; legacy file-tree data needs no migration and remains readable, searchable and deletable.
 
-### タスクと資産
+### Tasks and assets
 
 #### Added
 
-- タスク作成に「資産カバレッジ機能」スイッチを追加しました（既定はオン）。閉じるとカバレッジを計算も表示もせず、状況図は資産だけを出し、`task_scope` を自動では蓄積せず、関係するツールを Planner と主 Agent から外します。企業の関連付けはこのスイッチの影響を受けません。
-- `insert_assets` の各資産に `related` 印を追加しました（既定 `true`）。カバレッジがオンのときだけ効き、`false` は共有資産庫へ入れるだけで、このタスクのカバレッジには数えません（ついでに見つけた隣のサイトや、無関係な資産など）。
-- 企業範囲とタスクのテスト資産は、ドメイン、URL、IP、CIDR、ICP、キーワードのテキスト識別を統一して対応します。ドメインと IP は全体の資産を作るか再利用でき、CIDR、ICP、キーワードはタスク範囲のコンテキストとして残します。
+- Task creation gains an "Asset coverage feature" switch (on by default): when off, coverage is not computed or displayed, the situation graph shows only assets, `task_scope` is not accumulated automatically, and the related tools are removed from the Planner / main agent; company linking is unaffected by this switch.
+- `insert_assets` gains a per-asset `related` flag (default `true`): it takes effect only when coverage is on, and `false` adds the asset only to the shared asset store without counting it toward this task's coverage (e.g. sibling sites or unrelated assets found in passing).
+- Company scope and task test assets uniformly support text recognition of domains, URLs, IPs, CIDRs, ICP filings and keywords; domains/IPs can create or reuse global assets, while CIDRs/ICP filings/keywords are kept as task scope context.
 
-### ビルド
+### Build
 
-- `build.sh --release` は、Linux amd64 と arm64、macOS amd64 と arm64、Windows amd64 を一度にビルドし、`skills/`、設定例、README を付けた zip のリリースパッケージを作ります。
-- Go linker でデバッグ情報を除き、zip のリリースパッケージを作ります。UPX は明示的な任意へ変え、自己展開 ELF が一部の Linux 環境の起動時にセグメンテーションフォルトを起こすのを避けます。
-- Release Workflow は Linux amd64 バイナリの起動スモークテストを行い、リリースパッケージと一緒に `SHA256SUMS` を出します。
+- `build.sh --release` builds Linux amd64/arm64, macOS amd64/arm64 and Windows amd64 in one go and produces zip release packages containing `skills/`, config examples and the README.
+- Debug info is stripped with the Go linker and zip release packages are generated; UPX becomes explicitly opt-in, because its self-extracting ELF segfaults at startup in some Linux environments.
+- The Release Workflow runs a startup smoke test on the Linux amd64 binary and ships `SHA256SUMS` with the release packages.
 
-### 貢献者
+### Contributors
 
 - [@neouks](https://github.com/neouks)
 
@@ -857,39 +940,39 @@
 
 ### Added
 
-- 新規タスクは複数の既存タスクを関連付け、直接の出所タスクの事実、脆弱性、完了したインテント、資産範囲、ブラックボードのコンテキストを、リアルタイムかつ読み取り専用で継承できます。新しいタスクは、独立した実行キュー、作業ディレクトリ、セッション履歴を引き続き使います。
-- タスクが順序付きの LLM 設定連鎖に対応しました。供給者の枠不足を明確に識別すると次の設定へ自動で切り替え、現在の設定、枯渇状態、構造化した監査アクティビティを永続化します。
-- 実行中と一時停止のタスクは、LLM 設定連鎖の編集、順序の調整、現在の設定の手動切り替えに対応します。自動切り替え、手動切り替え、連鎖全体の枯渇は、タスク詳細ページで知らせます。
-- 実行中の Worker は一時停止、再開、キャンセルに対応します。一時停止はブラックボードのデータを残し、キャンセルは Worker が書き込みを止めたあと、そのインテントと、それが直接出した事実、脆弱性、実行記録をトランザクションで掃除します。
-- タスクの削除は、関連する資産、トラフィック、脆弱性、タスクの着地ファイルを同時に掃除するかを選べ、削除の障壁、同時実行の保護、監査できる削除統計を追加しました。
-- 任意のタスク同時実行上限を追加しました。上限に達した新しいタスクは FIFO で並び、実行スロットが空いたあと自動で起動します。
-- タスク資産のページング、企業資産のページング、タスク分類の統計、ページングしたインテントの Mock 契約を追加しました。
-- `build.sh` の単一バイナリビルドスクリプトを追加し、静的フロントエンドのエクスポート、リソースの埋め込み、クロスプラットフォームの対象、ビルドバージョンの注入に対応します。
+- A new task can link to multiple existing tasks, inheriting live and read-only the facts, findings, completed intents, asset scope and blackboard context of its direct source tasks; the new task still uses its own execution queue, working directory and session history.
+- Tasks support an ordered LLM config chain. When a provider quota shortfall is clearly identified, the next config is switched to automatically, and the current config, exhaustion state and structured audit activity are persisted.
+- Running and paused tasks support editing the LLM config chain, reordering it and manually switching the current config; automatic switches, manual switches and whole-chain exhaustion are announced on the task detail page.
+- A running Worker can be paused, resumed and canceled. Pausing keeps the blackboard data, while canceling transactionally cleans up the intent and the facts, findings and execution records it directly produced once the Worker has stopped writing.
+- Deleting a task can optionally also clean up linked assets, traffic, findings and the task's on-disk files, with a deletion barrier, concurrency protection and auditable deletion stats added.
+- Added an optional task concurrency limit; new tasks beyond the limit queue FIFO and start automatically once a run slot is released.
+- Added task asset pagination, company asset pagination, task category stats and a paginated intent mock contract.
+- Added the `build.sh` single-binary build script, supporting static frontend export, resource embedding, cross-platform targets and build version injection.
 
 ### Changed
 
-- タスク単位の明示的な LLM 設定連鎖は、既存の全体 LLM Pool と並存します。明示的な連鎖は厳密な枠のフェイルオーバーの意味を続け、明示的な連鎖が無いときは Agent の関連付けと全体設定の規則を使います。
-- 主 Agent の入力欄は、自動で伸びる複数行入力に対応し、`Enter` で送信、`Shift+Enter` で改行し、中国語入力の変換中の誤送信を避けます。
-- Planner、Worker、主 Agent はタスク単位の LLM runtime を共有します。タスク連鎖は、候補モデルの中の最小コンテキストウィンドウを、安全な圧縮の閾値として使います。
-- タスク詳細ページは、本物の LLM 呼び出しの状態で、実行、アイドル、一時停止を出します。出所タスクの事実、脆弱性、インテント、資産参照、グラフノードは、出所を統一して印付けし、読み取り専用を保ちます。
-- Agent のプレビュー、タスクレポート、関係する詳細ビューは、共有の Markdown 描画コンポーネントへ統一しました。
-- LLM のモデル設定はカードとドロワーの操作を使い、モデル一覧はドロワー内で独立してスクロールできます。
-- タスクの一時停止は、主 Agent の対話を止めなくなりました。主 Agent のオーケストレーションセッションはタスクの一時停止から独立し、一時停止中も新しいメッセージを送れます（一時停止が終了するのは、現在進行中のその 1 ラウンドだけです）。
-- Worker の 1 回の run のウォールクロック既定時間を 600 秒から 1200 秒へ調整しました。
+- The task-level explicit LLM config chain coexists with the existing global LLM Pool; an explicit chain keeps strict quota-failover semantics, and without one the Agent binding and global config rules apply as before.
+- The main agent input box supports auto-growing multi-line input, `Enter` to send and `Shift+Enter` for a newline, and avoids accidental sends while a Chinese IME is composing.
+- Planner, Worker and main agent share a task-level LLM runtime; a task chain uses the smallest context window among its candidate models as the safe compaction threshold.
+- The task detail page shows running, idle and paused states according to the real LLM call state; facts, findings, intents, asset references and graph nodes from source tasks are uniformly marked with their source and kept read-only.
+- Agent preview, task reports and related detail views uniformly use the shared Markdown rendering component.
+- LLM model configuration uses card and drawer interactions, and the model list scrolls independently inside the drawer.
+- Pausing a task no longer blocks the main agent conversation: main agent orchestration sessions are independent of task pause, and new messages can still be sent while paused (pausing only terminates the round currently in progress).
+- The default wall-clock duration of a single Worker run changes from 600 to 1200 seconds.
 
 ### Fixed
 
-- 主 Agent コンソールの楽観的な表示を外し、純粋なサーバー側データの描画へ変え、一時停止や送信失敗などの場面でメッセージが乱れ、ほかのセッションの内容が混入する問題を直しました。
-- 主 Agent のセッションを開くと既定で底までスクロールし、最後の応答を完全に出します。最後の応答の完全な内容を遅延読み込みで展開したあと、自動で底へ付き、画面の外へ押し出されません。
-- タスクを一時停止したあとも主 Agent のセッションが走り続ける問題と、オーケストレーション Agent がタスクを一時停止するときに主 Agent を同時に止めていなかった問題を直しました。
-- タスク完了、Planner、Worker、主 Agent が実際に走っているとき、タスク状態のバッジと操作ボタンの状態が同期しない問題を直しました。
-- Worker のキャンセル、タスク削除、同時の書き込みのあいだで、遅れてブラックボードへ書くことや、ファイルが残ることがあった問題を直しました。
-- Markdown プレビューが効かない、削除確認の長いテキストがあふれる、モバイルの幅、一部のタスク詳細ボタンが揃わない問題を直しました。
-- すべての Agent のキャンセル経路へ名前付きの終了理由を追加し、アクティビティ詳細が、キャンセルした側、終態、実行ラウンド数、所要時間、Token 使用量、戻っていないツール呼び出しを出せます。
-- バックエンドを閉じるとき、親 context が名前付きの `shutdown` 理由を先に上書きすることがあった競合と、中国語のアクティビティ要約をバイトで切って文字化けする問題を直しました。
-- 部分的なストリーム出力のあるキャンセルイベントが、本物の終了理由を失う問題を直し、同時にキャンセル前に生成済みの内容を残します。
+- Removed optimistic echo from the main agent console in favor of rendering purely from server data, fixing garbled messages and content from other sessions bleeding in after a pause, a failed send and similar cases.
+- Opening a main agent session scrolls to the bottom by default and shows the last reply in full: once the last reply's full content lazy-loads and expands, the view sticks to the bottom automatically instead of being pushed off screen.
+- Fixed the main agent session continuing to run after a task was paused, and the main agent not being stopped in sync when the orchestration Agent paused a task.
+- Fixed the task status badge and action button states being out of sync when a task completes or while the Planner, Worker or main agent is actually running.
+- Fixed late blackboard writes or leftover files that could arise between Worker cancellation, task deletion and concurrent writes.
+- Fixed broken Markdown preview, long-text overflow in delete confirmations, mobile width, and misaligned buttons on parts of the task detail page.
+- Added named termination reasons to all Agent cancellation paths; activity details can show who canceled, the final state, rounds run, elapsed time, token usage and unreturned tool calls.
+- Fixed a race at backend shutdown where the parent context could preempt and overwrite the named `shutdown` reason, and garbled text caused by truncating Chinese activity summaries by bytes.
+- Fixed cancellation events with partial streaming output losing the real termination reason, while keeping the content generated before the cancel.
 
-### 貢献者
+### Contributors
 
 - [@Autumn-27](https://github.com/Autumn-27)
 - [@neouks](https://github.com/neouks)

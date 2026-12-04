@@ -180,7 +180,7 @@ func TestCompanyScopeLimitsAndCheckedErrors(t *testing.T) {
 	if err := ValidateCompanyScopeInputBounds([]ScopeInput{{Kind: "keyword", Value: boundary + "界"}}); !errors.As(err, &validationErr) {
 		t.Fatalf("oversized raw value error=%v want CompanyScopeValidationError", err)
 	}
-	// 件数の上限はもう置かない。1 件の長さだけを検証する。
+	// The number of rules is no longer capped; only the length of a single rule is validated.
 	if err := ValidateCompanyScopeInputBounds(make([]ScopeInput, 1000)); err != nil {
 		t.Fatalf("rule count should be unbounded, got %v", err)
 	}
@@ -193,7 +193,7 @@ func TestCompanyScopeLimitsAndCheckedErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cleanupCompany(d, companyID)
-	// 以前は 256 件で頭打ちになり、IP やドメインを 1 件ずつ入れた企業はすぐ当たった。今は件数を限らない。
+	// It used to be capped at 256 rules, which companies entering scope one IP / domain at a time hit easily; the count is now unlimited.
 	const bulk = 300
 	rules := make([]ScopeInput, bulk)
 	for i := range rules {

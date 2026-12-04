@@ -15,9 +15,9 @@ import (
 )
 
 var (
-	ErrEvidenceConflict = errors.New("トラフィック証拠が変更されました。更新してから再試行してください")
-	ErrFindingNotFound  = errors.New("脆弱性が存在しません")
-	ErrEvidenceNotFound = errors.New("トラフィック証拠が存在しません")
+	ErrEvidenceConflict = errors.New("traffic evidence has changed; refresh and try again")
+	ErrFindingNotFound  = errors.New("finding not found")
+	ErrEvidenceNotFound = errors.New("traffic evidence not found")
 )
 
 // This lock covers the evidence filesystem as well as its SQL references. All
@@ -51,13 +51,13 @@ func NormalizeTrafficRefs(refs []TrafficRef) ([]TrafficRef, error) {
 	for _, ref := range refs {
 		ref.TrafficID = strings.TrimSpace(ref.TrafficID)
 		if ref.TrafficID == "" {
-			return nil, errors.New("traffic_id は空にできません")
+			return nil, errors.New("traffic_id must not be empty")
 		}
 		if ref.Role == "" {
 			ref.Role = "supporting"
 		}
 		if !ValidTrafficRole(ref.Role) {
-			return nil, fmt.Errorf("無効なトラフィックの用途 %q", ref.Role)
+			return nil, fmt.Errorf("invalid traffic role %q", ref.Role)
 		}
 		if !seen[ref.TrafficID] {
 			out = append(out, ref)
@@ -186,7 +186,7 @@ func LockFindingEvidenceTx(tx *sql.Tx, findingID int64, version *int64) error {
 
 func InsertEvidenceSnapshotTx(tx *sql.Tx, s TrafficEvidenceSnapshot) error {
 	if s.ID != TrafficSnapshotID(s) {
-		return errors.New("証拠スナップショットのメタデータのハッシュが一致しません")
+		return errors.New("evidence snapshot metadata hash mismatch")
 	}
 	// The ID was computed over the normalized form; store those same bytes.
 	id := s.ID
@@ -275,7 +275,7 @@ func (d *DB) GetFindingTraffic(ctx context.Context, findingID int64) (out *Findi
 
 func (d *DB) EditFindingTraffic(ctx context.Context, findingID, bindingID, version int64, role, note *string, remove bool, order []int64) error {
 	if role != nil && !ValidTrafficRole(*role) {
-		return errors.New("無効なトラフィックの用途")
+		return errors.New("invalid traffic role")
 	}
 	return d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		if err := LockFindingEvidenceTx(tx, findingID, &version); err != nil {
@@ -337,8 +337,8 @@ type RecordedFinding struct {
 	Traffic   *FindingTraffic `json:"traffic"`
 }
 
-// ctx は呼び出し側が、このトランザクションに使うコンテキストを渡す（内部で context.Background は取らない）。
-// トランザクション内で足す配信イベントの書き込みも、呼び出し側のキャンセルとタイムアウトに従う。
+// ctx is the context of this transaction, passed in by the caller (rather than taking context.Background internally):
+// the push-event write newly added inside the transaction should likewise obey the caller's cancellation and timeout.
 func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, prepared []PreparedTrafficEvidence) (*RecordedFinding, error) {
 	if err := LockTaskEvidenceTx(tx, in.TaskID); err != nil {
 		return nil, err
@@ -349,7 +349,7 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 			return nil, err
 		}
 		if expID != in.ExplorationID {
-			return nil, errors.New("脆弱性の所属タスクと探索記録が一致しません")
+			return nil, errors.New("the finding's task does not match the exploration record")
 		}
 	}
 	if in.IntentID > 0 {
@@ -358,7 +358,7 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 			return nil, err
 		}
 		if !ok {
-			return nil, errors.New("intent_id はこのタスクのインテントである必要があります（関連タスクのインテントは読み取り専用です）")
+			return nil, errors.New("intent_id must be an intent of this task (linked-task intents are read-only)")
 		}
 	}
 	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})
@@ -386,9 +386,9 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw)).Scan(&out.FindingID); err != nil {
 		return nil, err
 	}
-	// 同じトランザクションで配信イベントを 1 件登録する。コミットすれば「脆弱性の保存」と「配信タスクの存在」が
-	// 原子的に揃い、コミットは成功したのにキューへ入らず、メッセージが永久に失われる窓は無い。
-	// ここの失敗はセーブポイントで隔離され、脆弱性の書き込みには影響しない（関数コメントを参照）。そのため戻り値は無視する。
+	// Record a push event in the **same transaction**: the commit guarantees that "finding persisted" and "push job exists"
+	// are atomic; there is no window where the commit succeeds yet nothing is enqueued and the message is lost forever.
+	// A failure here is isolated at the savepoint and does not affect the finding write (see the function comment), so the return value is ignored.
 	RecordNotificationEventTx(ctx, tx, notify.EventFindingCreated, out.FindingID, notify.Snapshot{
 		Kind:      notify.EventFindingCreated,
 		FindingID: out.FindingID,

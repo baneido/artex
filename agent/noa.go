@@ -14,18 +14,18 @@ func noaWarn(session string) func(string) {
 	return func(msg string) { log.Printf("[noa] %s: %s", session, msg) }
 }
 
-// noa は norma v0.4.0 が導入した「モデル駆動のコンテキスト圧縮」である。プラットフォームの実験機能として、ユーザーが
-// システム設定で切り替える。組み込み compaction とは排他である。noaadapter.Enable が唯一の入口で、一度に
-// コンテキストの接管器（Compactor）、Compress ツール、常駐プロンプト 3 つを載せる。Enable を呼ばなければオフで、
-// 組み込み compaction はそのまま動く。スイッチは各 agent が注入する noaEnabledFn が解決し、run ごとに 1 回読む。
-// そのため切り替えは、その後に起動する run にだけ効き、agent の再構築は要らない。
+// noa is the "model-driven context compression" mechanism introduced in norma v0.4.0; as an experimental platform feature the user toggles it
+// in the system settings. It is mutually exclusive with the built-in compaction: noaadapter.Enable is the only entry point and attaches, in one go,
+// the context manager (Compactor), the Compress tool and three resident prompt sections; not calling Enable means it is off
+// (the built-in compaction works as usual). The toggle is resolved by the noaEnabledFn injected into each agent and read once per
+// run, so switching only affects runs started afterwards and no agent needs to be rebuilt.
 
-// enableNoa は、解決器が有効と報告したときに noa を opts へ接続する。archiveRoot は圧縮原文を永続化する基準ディレクトリである
-// （グローバルな workDir を取る。各 agent は一律に <workDir>/noa へ置き、タスクやインテントのディレクトリには散らさない）。sessionID
-// がその下のアーカイブ子ディレクトリ名になる（グローバルに一意なので、同じ基準ディレクトリ内では衝突しない）。
+// enableNoa wires noa into opts when the resolver reports it enabled. archiveRoot is the persistent base directory for the compressed originals
+// (the global workDir; every agent lands under <workDir>/noa instead of being scattered across task/intent directories), and sessionID
+// names the archive subdirectory beneath it (globally unique, so there are no clashes within the same base directory).
 //
-// noa は実験機能である。接続に失敗しても、実際のタスクを中断してはならない。エラー時は onWarn で報告し、組み込み圧縮へ戻す。
-// 有効化に成功したら opts.Compaction を消し、agentcore が「コンテキスト管理器が 2 つ同時に設定されている」と警告しないようにする。
+// noa is experimental: a failure to wire it in must not interrupt a real task. On error it reports via onWarn and falls back to the built-in compaction.
+// On success it clears opts.Compaction, so that agentcore does not warn that "two context managers are set at the same time".
 func enableNoa(opts *agentcore.Options, enabled func() bool, archiveRoot, sessionID string, onWarn func(string)) {
 	if enabled == nil || !enabled() {
 		return
@@ -39,10 +39,10 @@ func enableNoa(opts *agentcore.Options, enabled func() bool, archiveRoot, sessio
 		OnWarn:         onWarn,
 	}); err != nil {
 		if onWarn != nil {
-			onWarn("noa 圧縮の有効化に失敗したため、組み込み圧縮へ戻します:" + err.Error())
+			onWarn("failed to enable noa compression, falling back to built-in compaction: " + err.Error())
 		}
 		return
 	}
-	// Compactor は Compaction を覆う。ただし両方が残ると agentcore が毎回警告するので、明示的に消す。
+	// Compactor overrides Compaction, but agentcore warns every time both are set; clear it explicitly.
 	opts.Compaction = nil
 }

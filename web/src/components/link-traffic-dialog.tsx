@@ -1,5 +1,4 @@
 "use client";
-
 import * as React from "react";
 
 import { toast } from "sonner";
@@ -16,6 +15,7 @@ import {
 } from "@/components/ui/dialog";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { useUITranslation } from "@/i18n/use-ui-translation";
 import { api } from "@/lib/api";
 import type { Finding, FindingsPage } from "@/lib/types";
 
@@ -28,6 +28,8 @@ export function LinkTrafficDialog({
   onClose: () => void;
   onBound: () => void;
 }) {
+  const { ui } = useUITranslation();
+
   const [query, setQuery] = React.useState("");
   const [page, setPage] = React.useState(1);
   const [data, setData] = React.useState<FindingsPage | null>(null);
@@ -66,7 +68,7 @@ export function LinkTrafficDialog({
         selected.finding_id,
         trafficIds.map((traffic_id) => ({ traffic_id })),
       );
-      toast.success(`${trafficIds.length} 件のトラフィックを脆弱性 #${selected.finding_id} に関連付けました`);
+      toast.success(ui("screen.183020f5fa4d3a", { v0: trafficIds.length, v1: selected.finding_id }));
       onBound();
       onClose();
     } catch (e) {
@@ -84,17 +86,18 @@ export function LinkTrafficDialog({
     >
       <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
-          <DialogTitle>脆弱性に関連付け</DialogTitle>
+          <DialogTitle>{ui("screen.ab5bc41d5f9382")}</DialogTitle>
           <DialogDescription>
-            選択した {trafficIds.length} 件のトラフィックを既存の脆弱性の証拠として保存します。
+            {ui("screen.e305ee7bd591fb")}
+            {trafficIds.length} {ui("screen.d95a8e2256293c")}
           </DialogDescription>
         </DialogHeader>
         <FieldGroup>
           <Field>
-            <FieldLabel htmlFor="link-finding-query">脆弱性を検索</FieldLabel>
+            <FieldLabel htmlFor="link-finding-query">{ui("screen.a22ab222d53d8a")}</FieldLabel>
             <Input
               id="link-finding-query"
-              placeholder="名称 / 概要 / 脆弱性カテゴリ"
+              placeholder={ui("screen.ea638f066222c2")}
               value={query}
               onChange={(e) => {
                 setQuery(e.target.value);
@@ -128,16 +131,18 @@ export function LinkTrafficDialog({
           ))}
           {!data?.items.length ? (
             <p className="py-6 text-center text-sm text-muted-foreground">
-              {loading ? "読み込み中…" : "一致する脆弱性がありません。先に脆弱性を登録してください"}
+              {loading ? ui("screen.4927a53bcc886a") : ui("screen.94d173e977ae14")}
             </p>
           ) : null}
         </div>
         <div className="flex items-center justify-between gap-2">
           <Button variant="outline" size="sm" disabled={loading || page <= 1} onClick={() => setPage((p) => p - 1)}>
-            前のページ
+            {ui("screen.c9b9ae7a61444a")}
           </Button>
           <span className="text-xs">
-            {page} ページ目 · 全 {data?.total ?? 0} 件
+            {ui("screen.af50a0fe2a50a3")}
+            {page} {ui("screen.edf75360e0ef6a")}
+            {data?.total ?? 0} {ui("screen.f004f1d84cf962")}
           </span>
           <Button
             variant="outline"
@@ -145,20 +150,20 @@ export function LinkTrafficDialog({
             disabled={loading || page * 20 >= (data?.total ?? 0)}
             onClick={() => setPage((p) => p + 1)}
           >
-            次のページ
+            {ui("screen.8a8542f6964852")}
           </Button>
         </div>
         <p className="text-sm">
           {selected
-            ? `選択中の脆弱性：#${selected.finding_id} ${selected.name || selected.vulnclass}`
-            : "脆弱性を 1 つ選択してください"}
+            ? ui("screen.7705a5c746fb41", { v0: selected.finding_id, v1: selected.name || selected.vulnclass })
+            : ui("screen.7caaf780458dd1")}
         </p>
         <DialogFooter>
           <Button variant="outline" disabled={busy} onClick={onClose}>
-            キャンセル
+            {ui("screen.2cd0f3be8738a8")}
           </Button>
           <Button disabled={busy || !selected} onClick={() => void save()}>
-            {busy ? "保存中…" : "関連付けを確定"}
+            {busy ? ui("screen.ff509c9ba052a2") : ui("screen.09b3921a4f98ce")}
           </Button>
         </DialogFooter>
       </DialogContent>

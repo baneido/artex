@@ -1,6 +1,6 @@
-// Mock のルート。 (method, path) を lib/mock/data の静的データへ対応付ける。
-// 当たらないものは安全な既定（[] / {} / {ok:true}）を返し、どのページも落ちないようにする。
-// NEXT_PUBLIC_MOCK=1 のときだけ、api.ts の http() がここで短絡する。
+// Mock routes: map (method, path) to the static data in lib/mock/data.
+// Anything unmatched returns a safe default ([] / {} / {ok:true}) so no page crashes.
+// Entered here only when NEXT_PUBLIC_MOCK=1, via the http() short-circuit in api.ts.
 
 import {
   classifyCompanyScopeLine,
@@ -8,6 +8,7 @@ import {
   isCompanyScopeKind,
   normalizeCompanyScopeValue,
 } from "../company-scope";
+import { filterAndSortFindings } from "../finding-severity";
 import type {
   Activity,
   ArchiveBatchItem,
@@ -33,7 +34,11 @@ import type {
   TrafficEvidenceRole,
   TrafficEvidenceSnapshot,
 } from "../types";
+import { MAX_TASK_REMARK_RUNES, MAX_TASK_WORKER_COUNT } from "../types";
 import * as D from "./data";
+import { createMockNotifications } from "./notifications";
+import { createMockSchedules } from "./schedules";
+import { mockTaskFileRead, mockTaskFiles } from "./task-files";
 
 const delay = (ms = 120) => new Promise((r) => setTimeout(r, ms));
 
@@ -43,18 +48,21 @@ const mockInterceptHistory = structuredClone(D.interceptHistory);
 const mockInterceptPending = structuredClone(D.interceptPending);
 const mockInterceptDetails = structuredClone(D.interceptDetails);
 const mockTasks = structuredClone(D.tasks);
+const mockWorkerDrainUntil = new Map<string, number>();
 const mockFindings = structuredClone(D.findings);
 const mockLLMRecords = structuredClone(D.llmRecords);
 const mockTaskTemplates = structuredClone(D.taskTemplates);
 const mockTaskCategories = structuredClone(D.taskCategories);
 const mockConversations = structuredClone(D.conversations);
+const mockNotifications = createMockNotifications();
+const mockSchedules = createMockSchedules();
 const mockRetests: FindingRetest[] = [];
 const mockRetestMessages: Record<number, Activity[]> = {};
 
-// ── 関連トラフィック証拠 (finding traffic) ─────────────────────────────────────────────
-// バックエンドはリクエストとレスポンスのスナップショットを evidence 表へ別に保存し、フロントの詳細ページは FindingTrafficPanel で出す。
-// demo では一部の脆弱性に関連付けをあらかじめ置き、スナップショットは mock のキャプチャ（data.traffic.exchanges）を直接参照する。
-// 残りの脆弱性は空の関連付けを返す。このルートが無いと、詳細ページは空オブジェクトを読み、bindings.length でページ全体が落ちる。
+// ── related traffic evidence (finding traffic) ───────────────────────────────
+// The backend stores request/response snapshots in the evidence table; the finding detail page renders them with FindingTrafficPanel.
+// Some findings have preset bindings in the demo; snapshots reference mock captures directly (data.traffic.exchanges),
+// and other findings return empty bindings. Without these routes the detail page crashes when it reads an empty object and accesses bindings.length.
 const mockExchangeById = new Map((D.traffic.exchanges ?? []).map((exchange) => [exchange.id, exchange]));
 
 interface MockBindingSeed {
@@ -63,26 +71,28 @@ interface MockBindingSeed {
   note?: string;
 }
 
-// 脆弱性ごとの事前設定のトラフィック証拠（finding id から関連付けたキャプチャ）。脆弱性の意味に合うリクエストを選ぶ。
-// demo の詳細ページの「関連トラフィック」が本物らしく見えるようにする。
+// Preset traffic evidence per finding (finding id → bound captures). Requests are chosen to match each finding's semantics,
+// so the "related traffic" section on the demo detail page looks realistic.
 const mockFindingTrafficSeeds: Record<string, MockBindingSeed[]> = {
-  "f-1": [{ traffic_id: "x-2", role: "proof", note: "q パラメータ注入の payload で、レスポンスに MSSQL のエラーが返ります。" }],
+  "f-1": [
+    { traffic_id: "x-2", role: "proof", note: "q parameter injection payload; the response echoes an MSSQL error." },
+  ],
   "f-2": [
-    { traffic_id: "x-8", role: "baseline", note: "本人の注文 id=1001 で、正常時の比較対象です。" },
-    { traffic_id: "x-9", role: "proof", note: "id=1002 に変えると、権限を超えて他人の注文を読めました。" },
+    { traffic_id: "x-8", role: "baseline", note: "My own order id=1001, used as a normal baseline." },
+    { traffic_id: "x-9", role: "proof", note: "Changed id=1002 to read another user's order without authorization." },
   ],
   "f-12": [
-    { traffic_id: "x-15", role: "proof", note: "Fastjson の @type JNDI payload で、コールバックを起こします。" },
-    { traffic_id: "x-16", role: "verification", note: "2回目のリクエストで、コマンド実行が定着したことを確認します。" },
+    { traffic_id: "x-15", role: "proof", note: "Fastjson @type JNDI payload, triggers an outbound callback." },
+    { traffic_id: "x-16", role: "verification", note: "A second request confirms command execution landed." },
   ],
   "f-15": [
-    { traffic_id: "x-17", role: "baseline", note: "Jenkins Script Console は未認可のまま到達できます。" },
-    { traffic_id: "x-18", role: "proof", note: "scriptText で Groovy コマンドを実行すると SYSTEM が返ります。" },
+    { traffic_id: "x-17", role: "baseline", note: "Jenkins Script Console reachable without authentication." },
+    { traffic_id: "x-18", role: "proof", note: "scriptText runs a Groovy command and returns SYSTEM." },
   ],
-  "f-17": [{ traffic_id: "x-19", role: "proof", note: "psexec で svc_deploy として域コントローラー DC01 にログインしました。" }],
+  "f-17": [{ traffic_id: "x-19", role: "proof", note: "psexec logs into domain controller DC01 as svc_deploy." }],
 };
 
-// demo は固定のメッセージ本文を使い、詳細ページの Request/Response が空白にならないようにする。
+// The demo uses fixed request bodies so the detail page's Request/Response are not blank.
 const mockEvidenceBodies: Record<string, { req: string; resp: string }> = {
   "x-2": {
     req: "q=1' AND 1=CONVERT(int,@@version)--",
@@ -91,7 +101,7 @@ const mockEvidenceBodies: Record<string, { req: string; resp: string }> = {
   "x-8": { req: "", resp: '{"order_id":1001,"user_id":42,"amount":199.00}' },
   "x-9": {
     req: "",
-    resp: '{"order_id":1002,"user_id":77,"amount":1299.00,"address":"北京市朝阳区 ****","phone":"138****6021"}',
+    resp: '{"order_id":1002,"user_id":77,"amount":1299.00,"address":"Chaoyang District, Beijing ****","phone":"138****6021"}',
   },
   "x-15": {
     req: '{"@type":"com.sun.rowset.JdbcRowSetImpl","dataSourceName":"ldap://attacker/Exploit","autoCommit":true}',
@@ -103,7 +113,7 @@ const mockEvidenceBodies: Record<string, { req: string; resp: string }> = {
   "x-19": { req: "[psexec] acme/svc_deploy@10.10.10.10", resp: "[*] Got SYSTEM on DC01" },
 };
 
-// 実行時の状態。finding id から関連付け一覧（追加、削除、順序変更ができる。demo のメモリ上）。初回アクセスで種から初期化する。
+// Runtime state: finding id → binding list (add/remove/reorder, in-memory for the demo). Initialized from seeds on first access.
 const mockFindingTraffic: Record<string, FindingTrafficBinding[]> = {};
 const mockFindingTrafficVersion: Record<string, number> = {};
 let mockBindingSeq = 900;
@@ -115,7 +125,7 @@ function mockBuildSnapshot(trafficId: string): TrafficEvidenceSnapshot {
   try {
     if (exchange) pathAndQuery = new URL(exchange.url).pathname + new URL(exchange.url).search;
   } catch {
-    // 保底用根路径。
+    // Fall back to the root path.
   }
   const body = mockEvidenceBodies[trafficId];
   return {
@@ -157,7 +167,7 @@ function mockTrafficSummary(findingID: string): FindingTraffic {
   const bindings = mockTrafficBindings(findingID).map((binding, index) => ({
     ...binding,
     position: index,
-    // 一覧と要約の API はメッセージヘッダを外す。バックエンドの trafficSummary と同じ。
+    // The list/summary endpoint strips message headers, matching the backend's trafficSummary.
     snapshot: { ...binding.snapshot, req_head: "", resp_head: "" },
   }));
   const version = mockFindingTrafficVersion[findingID] ?? 1;
@@ -178,9 +188,10 @@ function advanceMockRetests() {
     if (Date.now() - Date.parse(retest.created_at) < 15000) continue;
     retest.status = "completed";
     retest.verdict = "inconclusive";
-    retest.summary = "デモ環境では実際の検証を行っていないため、脆弱性の現在の状態を確認できません";
+    retest.summary =
+      "The demo environment did not perform real verification, so the finding's current state cannot be confirmed.";
     retest.evidence =
-      "### デモ記録\n\n元の脆弱性を関連付けました。この環境は本物の Agent につながっておらず、対象へリクエストも送っていません。実際のデプロイで再テストを実行してください。";
+      "### Demo record\n\nLinked to the original finding. This environment is not connected to a real Agent and sent no requests to the target; run the retest in an actual deployment.";
     retest.finished_at = new Date().toISOString();
     mockRetestMessages[retest.conversation_id].push({
       seq: 3,
@@ -198,7 +209,7 @@ function stopMockRetest(conversationID: number) {
     if (retest.conversation_id !== conversationID || !["pending", "running"].includes(retest.status)) continue;
     retest.status = "stopped";
     retest.finished_at = new Date().toISOString();
-    retest.error = "デモの再テストを停止しました";
+    retest.error = "Demo retest stopped";
   }
 }
 const mockIntents = structuredClone(D.intents);
@@ -249,8 +260,36 @@ function mockTaskArchiveBlocker(taskID: string): string | undefined {
   )?.id;
 }
 
+function reconcileMockWorkers(task: Task): void {
+  const target = task.worker_count || D.settings.workers || 3;
+  const previousTarget = task.worker_target_count;
+  task.worker_target_count = target;
+  if (task.status !== "running" && task.status !== "paused") {
+    task.worker_actual_count = 0;
+    mockWorkerDrainUntil.delete(task.id);
+    return;
+  }
+  const actual = task.worker_actual_count ?? target;
+  if (actual <= target) {
+    task.worker_actual_count = target;
+    mockWorkerDrainUntil.delete(task.id);
+  } else {
+    // Demo loops drain independently of in_flight; retain them across polls briefly.
+    if (!mockWorkerDrainUntil.has(task.id) || previousTarget !== target) {
+      mockWorkerDrainUntil.set(task.id, Date.now() + 10_000);
+    }
+    if (Date.now() >= (mockWorkerDrainUntil.get(task.id) ?? 0)) {
+      task.worker_actual_count = target;
+      mockWorkerDrainUntil.delete(task.id);
+    }
+  }
+}
+
 function publicMockTask(task: Task): Task {
+  reconcileMockWorkers(task);
   const item = structuredClone(task);
+  item.numeric_id = mockTaskAssetIDs.get(task.id);
+  item.share_global_assets = task.share_global_assets ?? false;
   const blocker = mockTaskArchiveBlocker(task.id);
   if (blocker) item.archive_blocked_by_task_id = blocker;
   else delete item.archive_blocked_by_task_id;
@@ -259,14 +298,12 @@ function publicMockTask(task: Task): Task {
 
 function mockArchiveTask(taskID: string): MockTaskArchive {
   const task = mockTasks.find((item) => item.id === taskID);
-  if (!task) throw new Error("タスクが存在しません");
+  if (!task) throw new Error("Task not found");
   if (!["paused", "done", "failed", "timeout"].includes(task.status) && !task.paused) {
-    throw new Error(
-      task.queued ? "キュー待ちのタスクは先に一時停止してください" : "実行中のタスクは先に一時停止してください",
-    );
+    throw new Error(task.queued ? "Queued tasks must be paused first" : "Running tasks must be paused first");
   }
   const existing = mockTaskArchives.find((item) => item.task_id === mockArchiveTaskID(taskID));
-  if (existing) throw new Error("タスクはすでにアーカイブキューにあります");
+  if (existing) throw new Error("Task is already in the archive queue");
   const dependent = mockTasks.find(
     (candidate) =>
       candidate.id !== taskID &&
@@ -278,9 +315,7 @@ function mockArchiveTask(taskID: string): MockTaskArchive {
       ),
   );
   if (dependent)
-    throw new Error(
-      `このタスクは未アーカイブのタスク #${dependent.id} に直接継承されているため、まだアーカイブできません`,
-    );
+    throw new Error(`Task is directly inherited by unarchived task #${dependent.id} and cannot be archived yet`);
 
   const numericTaskID = mockArchiveTaskID(taskID);
   const assetIDs = mockAssets.filter((asset) => asset.task_ids.includes(numericTaskID)).map((asset) => asset.id);
@@ -297,7 +332,7 @@ function mockArchiveTask(taskID: string): MockTaskArchive {
     id: nextMockTaskArchiveID++,
     task_id: numericTaskID,
     state: "archive_queued",
-    phase: "アーカイブ待ち",
+    phase: "Waiting to archive",
     progress: 0,
     format_version: 1,
     original_size: 0,
@@ -337,14 +372,14 @@ function mockArchiveTask(taskID: string): MockTaskArchive {
   setTimeout(() => {
     if (archive.state !== "archive_queued") return;
     archive.state = "archiving";
-    archive.phase = "タスクデータを圧縮";
+    archive.phase = "Compressing task data";
     archive.progress = 55;
     archive.updated_at = new Date().toISOString();
   }, 100);
   setTimeout(() => {
     if (archive.state !== "archiving" && archive.state !== "archive_queued") return;
     archive.state = "ready";
-    archive.phase = "アーカイブ完了";
+    archive.phase = "Archive complete";
     archive.progress = 100;
     archive.archived_at = new Date().toISOString();
     archive.updated_at = archive.archived_at;
@@ -364,16 +399,16 @@ function mockArchiveTask(taskID: string): MockTaskArchive {
 
 function mockRestoreArchive(archive: MockTaskArchive): void {
   if (archive.state !== "ready" && archive.state !== "restore_failed")
-    throw new Error("現在のアーカイブ状態では復元できません");
+    throw new Error("The current archive state cannot be restored");
   archive.state = "restore_queued";
-  archive.phase = "復元待ち";
+  archive.phase = "Waiting to restore";
   archive.progress = 0;
   archive.error = undefined;
   archive.updated_at = new Date().toISOString();
   setTimeout(() => {
     if (archive.state !== "restore_queued") return;
     archive.state = "restoring";
-    archive.phase = "タスクデータを復元";
+    archive.phase = "Restoring task data";
     archive.progress = 60;
     archive.updated_at = new Date().toISOString();
   }, 100);
@@ -399,20 +434,21 @@ function mockRestoreArchive(archive: MockTaskArchive): void {
 
 function mockDeleteArchive(archive: MockTaskArchive): void {
   if (archive.state !== "ready" && archive.state !== "delete_failed")
-    throw new Error("現在のアーカイブ状態では完全に削除できません");
+    throw new Error("The current archive state cannot be permanently deleted");
   const dependent = mockTaskArchives.find(
     (candidate) => candidate.id !== archive.id && candidate.source_task_ids.includes(archive.task_id),
   );
-  if (dependent) throw new Error(`アーカイブはタスク #${dependent.task_id} に依存されているため、完全に削除できません`);
+  if (dependent)
+    throw new Error(`Archive is still depended on by task #${dependent.task_id} and cannot be permanently deleted`);
   archive.state = "delete_queued";
-  archive.phase = "完全削除待ち";
+  archive.phase = "Waiting for permanent deletion";
   archive.progress = 0;
   archive.error = undefined;
   archive.updated_at = new Date().toISOString();
   setTimeout(() => {
     if (archive.state !== "delete_queued") return;
     archive.state = "deleting";
-    archive.phase = "アーカイブパッケージを削除";
+    archive.phase = "Deleting archive package";
     archive.progress = 70;
   }, 100);
   setTimeout(() => {
@@ -468,8 +504,8 @@ function mockAssetMatchesDSL(asset: Asset, dsl: string): boolean {
   return query.split(/\s+/).every((term) => haystack.includes(term));
 }
 
-// mockFilterFindings は検出事項ページの共通絞り込み（深刻度、状態、種別、タスク、キーワード）を適用する。資産の
-// サブツリー絞り込みは別に mockApplyAssetScope へ行く。バックエンドの FindingFilter.where() の分担と同じ。
+// mockFilterFindings applies the findings page's common filters (severity/status/type/task/keyword); the asset
+// subtree filter goes through mockApplyAssetScope — matching the split of responsibilities in the backend's FindingFilter.where().
 function mockFilterFindings(q: URLSearchParams): (typeof mockFindings)[number][] {
   let list = mockFindings.filter((finding) => mockFindingMatchesQuery(finding, q.get("q")));
   const severity = q.get("severity");
@@ -481,28 +517,33 @@ function mockFilterFindings(q: URLSearchParams): (typeof mockFindings)[number][]
   if (vulnclass) list = list.filter((finding) => finding.vulnclass === vulnclass);
   if (taskID === "__unassigned__") list = list.filter((finding) => !finding.task_id);
   else if (taskID) list = list.filter((finding) => finding.task_id === taskID);
+  const fromTs = q.get("from") ? Date.parse(q.get("from") as string) : Number.NaN;
+  const toTs = q.get("to") ? Date.parse(q.get("to") as string) : Number.NaN;
+  if (Number.isFinite(fromTs)) list = list.filter((finding) => Date.parse(finding.ts) >= fromTs);
+  if (Number.isFinite(toTs)) list = list.filter((finding) => Date.parse(finding.ts) <= toTs);
   return list;
 }
 
 function mockFindingMatchesQuery(finding: (typeof mockFindings)[number], query: string | null): boolean {
   const needle = query?.trim().toLowerCase();
   if (!needle) return true;
-  return [finding.name, finding.vulnclass, finding.summary, finding.evidence, finding.report].some((value) =>
-    String(value ?? "")
-      .toLowerCase()
-      .includes(needle),
+  return [finding.name, finding.vulnclass, finding.summary, finding.evidence, finding.remark, finding.report].some(
+    (value) =>
+      String(value ?? "")
+        .toLowerCase()
+        .includes(needle),
   );
 }
 
-// ── 「資産別」ビュー ────────────────────────────────────────────────────────────
-// バックエンドはツリーを db/finding_assets.go で作る（検出事項がある資産だけを受け、祖先を一段ずつ補い、件数は
-// 祖先鎖に沿って重複排除して足す）。ここでは同じ親子の優先順をメモリで再現し、demo の階層、
-// 件数、サブツリー絞り込みを本物のバックエンドと揃える。
+// ── "by asset" view ──────────────────────────────────────────────────────────
+// The backend builds the tree in db/finding_assets.go (only assets with findings + ancestors filled in level by level, counts
+// deduplicated and accumulated along the ancestor chain). Here we replay the same parent/child priority in memory so the demo mode's hierarchy,
+// counts, and subtree filtering stay consistent with the real backend.
 
 const UNASSIGNED_ASSET = "__none__";
 
 function mockAssetLabel(asset: (typeof mockAssets)[number]): string {
-  // URL の無いサービスにはポートを補う。そうしないとラベルがホストの IP やドメインの行と完全に同じになる（バックエンドと同じ）。
+  // Add a port to services without a URL, otherwise the label would be identical to the host IP/domain row (matches the backend).
   if (asset.type === "service" && !asset.url) {
     const host = asset.domain || asset.ip;
     if (host && asset.port) return `${host}:${asset.port}`;
@@ -510,7 +551,7 @@ function mockAssetLabel(asset: (typeof mockAssets)[number]): string {
   return asset.url || asset.domain || asset.ip || asset.app_name || `#${asset.id}`;
 }
 
-// mockAssetHost はバックエンドの hostPortOf と同じ順。domain を優先し、次に URL の host、最後に ip。
+// mockAssetHost matches the backend's hostPortOf: prefer domain, then the host in the URL, then ip.
 function mockAssetHost(asset: (typeof mockAssets)[number]): { host: string; port: number } {
   let host = asset.domain ?? "";
   let port = asset.port ?? 0;
@@ -520,7 +561,7 @@ function mockAssetHost(asset: (typeof mockAssets)[number]): { host: string; port
       host = url.hostname.replace(/^\[|\]$/g, "");
       if (!port) port = Number(url.port) || (url.protocol === "https:" ? 443 : 80);
     } catch {
-      // 非法 URL 就退回 ip。
+      // Invalid URL: fall back to ip.
     }
   }
   if (!host) host = asset.ip ?? "";
@@ -543,14 +584,14 @@ interface MockAssetTreeNode {
   last_found_at: string;
 }
 
-// mockBuildAssetTree は、ほかの条件で絞った検出事項の集まりから資産ツリーを作る。
+// mockBuildAssetTree builds an asset tree from a batch of findings (already filtered by other conditions).
 function mockBuildAssetTree(list: (typeof mockFindings)[number][]): MockAssetTreeNode[] {
   const hit = new Set<number>();
   for (const finding of list) {
     for (const ref of finding.assets ?? []) hit.add(Number(ref.id));
   }
 
-  // 当たった資産を集め、祖先を一段ずつ補う（ホストの service、サブドメイン、IP、ルートドメイン）。
+  // Collect matching assets + fill in ancestors level by level (host service / subdomain / IP / root domain).
   const picked = new Map<number, (typeof mockAssets)[number]>();
   for (const asset of mockAssets) if (hit.has(asset.id)) picked.set(asset.id, asset);
   for (let round = 0; round < 4; round++) {
@@ -598,7 +639,7 @@ function mockBuildAssetTree(list: (typeof mockFindings)[number][]): MockAssetTre
     });
   }
 
-  // 親子関係。db/finding_assets.go の firstOf の優先順と同じ。
+  // Parent/child relationship: same firstOf priority order as db/finding_assets.go.
   const find = (predicate: (a: (typeof mockAssets)[number]) => boolean) => {
     const asset = [...picked.values()].find(predicate);
     return asset ? key(asset.id) : "";
@@ -632,7 +673,7 @@ function mockBuildAssetTree(list: (typeof mockFindings)[number][]): MockAssetTre
     }
   }
 
-  // 企業の層。所属がある最上位資産（ルートドメイン、IP、アプリ）だけに補う。所属が無ければ自分自身が最上位。
+  // Company layer: only top-level assets that actually have an owner (root domain / IP / app); with no owner the asset is top-level itself.
   for (const node of [...nodes.values()]) {
     if (node.parent || !node.company_id) continue;
     if (!["root_domain", "ip", "app"].includes(node.kind)) continue;
@@ -658,11 +699,11 @@ function mockBuildAssetTree(list: (typeof mockFindings)[number][]): MockAssetTre
     parentOf.set(node.key, companyKey);
   }
 
-  // 件数。1件の検出事項を、その各資産の祖先鎖に沿って上へたどり、重複排除した key の集合を集めてから1つずつ +1 する。
+  // Counts: for each finding, walk up each of its assets' ancestor chains, collect a deduplicated key set, then +1 each.
   const unassigned: MockAssetTreeNode = {
     key: UNASSIGNED_ASSET,
     kind: "none",
-    label: "資産に関連付けなし",
+    label: "Unlinked assets",
     self: 0,
     total: 0,
     critical: 0,
@@ -706,8 +747,8 @@ function mockBuildAssetTree(list: (typeof mockFindings)[number][]): MockAssetTre
   return out;
 }
 
-// mockAssetScopeIds は資産ツリーのノード key を、サブツリー全体の資産 id 集合へ広げる。バックエンドの
-// applyAssetScope と同じ意味。miss=true はそのノードが現在の絞り込みに無いことで、結果は常に空。
+// mockAssetScopeIds expands an asset-tree node key into the asset id set of its whole subtree, equivalent to the backend's
+// applyAssetScope. miss=true means the node does not exist under the current filter → the result is always empty.
 function mockAssetScopeIds(
   scope: string,
   list: (typeof mockFindings)[number][],
@@ -736,8 +777,8 @@ function mockAssetScopeIds(
   return { ids, none: false, miss: ids.size === 0 };
 }
 
-// mockApplyAssetScope は asset_scope で検出事項を狭める。「未関連」は assets が空のものと、
-// 削除済み資産を指す検出事項の両方を受け、ツリー上のその桶と同じ基準にする。
+// mockApplyAssetScope narrows a batch of findings by asset_scope. "Unlinked" covers both findings with empty assets
+// and findings pointing at deleted assets, matching the definition of that bucket in the tree.
 function mockApplyAssetScope(
   list: (typeof mockFindings)[number][],
   scope: string | null,
@@ -809,7 +850,7 @@ function mockScopeRows(
 function mockProfileResolution(profileID: number | undefined, source: TaskLLMResolution["source"]): TaskLLMResolution {
   const profile = D.llmProfiles.find((item) => Number(item.id) === profileID);
   if (!profile) {
-    return { name: "", format: "", model: "", source, available: false, reason: "LLM 設定が存在しません" };
+    return { name: "", format: "", model: "", source, available: false, reason: "LLM profile not found" };
   }
   return {
     profile_id: Number(profile.id),
@@ -818,12 +859,12 @@ function mockProfileResolution(profileID: number | undefined, source: TaskLLMRes
     model: profile.model,
     source,
     available: Boolean(profile.api_key_hint),
-    reason: profile.api_key_hint ? undefined : "LLM 設定に API Key が設定されていません",
+    reason: profile.api_key_hint ? undefined : "LLM profile has no API key set",
   };
 }
 
 // Mirrors the backend precedence in server/task_resolution.go:
-// Agent の関連付け、タスクの LLM 設定鎖、グローバル設定、環境設定の順。
+// Agent binding → task LLM profile chain → global profile → environment config.
 function mockRoleResolution(task: Task, agentKey: "mainagent" | "planner" | "worker"): TaskLLMResolution {
   const agent = D.agents.find((item) => item.key === agentKey);
   if (agent?.llm_profile_id) {
@@ -838,7 +879,7 @@ function mockRoleResolution(task: Task, agentKey: "mainagent" | "planner" | "wor
         model: "",
         source: "task_chain",
         available: false,
-        reason: "タスクの LLM 設定チェーンのクォータを使い切りました",
+        reason: "Task LLM profile chain quota exhausted",
       };
     }
     return mockProfileResolution(task.active_llm_profile_id, "task_chain");
@@ -846,7 +887,7 @@ function mockRoleResolution(task: Task, agentKey: "mainagent" | "planner" | "wor
   const globalProfile = D.llmProfiles.find((item) => item.is_default);
   if (globalProfile) return mockProfileResolution(Number(globalProfile.id), "global_profile");
   return {
-    name: "グローバル設定",
+    name: "Global profile",
     format: D.llmConfig.provider,
     model: D.llmConfig.model,
     source: "environment",
@@ -857,7 +898,7 @@ function mockRoleResolution(task: Task, agentKey: "mainagent" | "planner" | "wor
 function bodyIDs(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   const ids = [...new Set(value.map((item) => String(item)).filter(Boolean))];
-  if (ids.length > 100) throw new Error("一括操作は最大 100 個の ID までです");
+  if (ids.length > 100) throw new Error("Batch operations support at most 100 IDs");
   return ids;
 }
 
@@ -874,10 +915,10 @@ let nextMockWorkerMessageActivitySeq = mockActivity.reduce((maximum, item) => Ma
 
 function controlMockIntent(id: string, action: "pause" | "resume"): MockIntentControlResult {
   const intent = mockIntents.find((item) => item.id === id);
-  if (!intent) return { ok: false, error: "インテントが存在しません" };
+  if (!intent) return { ok: false, error: "Intent not found" };
   const requiredState = action === "pause" ? "running" : "paused";
   if (intent.inherited || intent.state !== requiredState) {
-    return { ok: false, state: intent.state, error: "Worker の状態が変わりました" };
+    return { ok: false, state: intent.state, error: "Worker state has changed" };
   }
   intent.state = action === "pause" ? "paused" : "open";
   return { ok: true, state: intent.state };
@@ -890,11 +931,11 @@ function sendMockWorkerMessage(
 ): MockIntentControlResult & { activitySeq?: number; requestId?: string } {
   const normalizedMessage = message.trim();
   const normalizedRequestId = requestId.trim();
-  if (!normalizedRequestId) return { ok: false, error: "request_id は空にできません" };
+  if (!normalizedRequestId) return { ok: false, error: "request_id cannot be empty" };
   const previous = mockWorkerMessages.get(normalizedRequestId);
   if (previous) {
     if (previous.intentId !== id || previous.message !== normalizedMessage) {
-      return { ok: false, error: "request_id は別の Worker メッセージですでに使われています" };
+      return { ok: false, error: "request_id is already used by another Worker message" };
     }
     return {
       ok: true,
@@ -904,17 +945,13 @@ function sendMockWorkerMessage(
     };
   }
   const intent = mockIntents.find((item) => item.id === id);
-  if (!intent) return { ok: false, error: "インテントが存在しません" };
+  if (!intent) return { ok: false, error: "Intent not found" };
   if (intent.inherited || intent.state !== "paused") {
-    return {
-      ok: false,
-      state: intent.state,
-      error: "一時停止中の Worker にだけメッセージを送れます。先に一時停止してください",
-    };
+    return { ok: false, state: intent.state, error: "Only paused Workers can receive messages; pause first" };
   }
-  if (!normalizedMessage) return { ok: false, state: intent.state, error: "メッセージは空にできません" };
+  if (!normalizedMessage) return { ok: false, state: intent.state, error: "Message cannot be empty" };
   if (Array.from(normalizedMessage).length > 4000) {
-    return { ok: false, state: intent.state, error: "メッセージは 4000 文字以内で入力してください" };
+    return { ok: false, state: intent.state, error: "Message cannot exceed 4000 characters" };
   }
 
   // The real endpoint transitions the intent paused->running, records the user turn,
@@ -948,26 +985,33 @@ function sendMockWorkerMessage(
 
 function controlMockTask(id: string, action: "pause" | "resume"): BatchControlItem {
   const task = mockTasks.find((item) => item.id === id);
-  if (!task) return { id, ok: false, error: "タスクが存在しません" };
+  if (!task) return { id, ok: false, error: "Task not found" };
   if (task.status === "done" || task.status === "failed" || task.status === "timeout") {
-    return { id, ok: false, status: task.status, error: "終了状態のタスクは操作できません" };
+    return { id, ok: false, status: task.status, error: "Finished tasks cannot be controlled" };
   }
   if (action === "pause") {
     if (task.paused || task.status === "paused") {
-      return { id, ok: false, status: task.status, error: "タスクはすでに一時停止しています" };
+      return { id, ok: false, status: task.status, error: "Task is already paused" };
     }
     task.paused = true;
     task.queued = false;
     task.status = "paused";
     task.engine_mode = "paused";
+    if (task.run_segment_started_unix && task.run_segment_started_unix > 0) {
+      task.active_run_seconds =
+        (task.active_run_seconds ?? 0) + Math.max(0, Math.floor(Date.now() / 1000) - task.run_segment_started_unix);
+      task.run_seconds = task.active_run_seconds;
+    }
+    task.run_segment_started_unix = 0;
   } else {
     if (!task.paused && task.status !== "paused") {
-      return { id, ok: false, status: task.status, error: "タスクは一時停止していません" };
+      return { id, ok: false, status: task.status, error: "Task is not paused" };
     }
     task.paused = false;
     task.queued = false;
     task.status = "running";
     task.engine_mode = "exploring";
+    task.run_segment_started_unix = Math.floor(Date.now() / 1000);
   }
   return { id, ok: true, status: task.status, queued: false };
 }
@@ -1009,6 +1053,40 @@ function parseBody(body?: BodyInit | null): Record<string, unknown> {
   }
 }
 
+function mockRemark(value: unknown): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "string") throw new Error("Notes must be a string");
+  const remark = value.trim();
+  if (Array.from(remark).length > MAX_TASK_REMARK_RUNES) {
+    throw new Error(`Notes must be ${MAX_TASK_REMARK_RUNES} characters or fewer`);
+  }
+  return remark;
+}
+
+function mockWorkerCount(value: unknown): number {
+  if (value === undefined || value === null) return 0;
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    throw new Error("Worker count must be an integer");
+  }
+  if (value < 0) throw new Error("Worker count cannot be negative");
+  if (value > MAX_TASK_WORKER_COUNT) throw new Error(`Worker count must be ${MAX_TASK_WORKER_COUNT} or fewer`);
+  return value;
+}
+
+function mockStringField(value: unknown, label: string): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "string") throw new Error(`${label} must be a string`);
+  return value;
+}
+
+function mockIntegerField(value: unknown, label: string): number | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    throw new Error(`${label} must be an integer`);
+  }
+  return value;
+}
+
 export async function mockHandle<T>(method: string, rawPath: string, body?: BodyInit | null): Promise<T> {
   advanceMockRetests();
   await delay();
@@ -1022,6 +1100,56 @@ export async function mockHandle<T>(method: string, rawPath: string, body?: Body
 
 function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Record<string, unknown>): unknown {
   const task = q.get("task") ?? undefined;
+  if (seg[0] === "tasks" && seg[2] === "files") {
+    if (!mockTasks.some((item) => item.id === seg[1] || mockTaskAssetID(item.id) === Number(seg[1])))
+      throw new Error("taskFiles.unavailable");
+    return seg[3] === "read"
+      ? mockTaskFileRead(q.get("path") ?? "")
+      : mockTaskFiles(q.get("path") ?? "", seg[3] === "all");
+  }
+
+  if (seg[0] === "schedules") return mockSchedules(m, path, b, new Set(mockTaskAssetIDs.values()));
+
+  if (seg[0] === "notify") return mockNotifications(m, path, q, b, D.settings);
+
+  // No intelligence is generated in the preview. Return the real list contract
+  // for both entry points instead of falling through to the generic {} reply.
+  if ((seg[0] === "tasks" || seg[0] === "assets") && seg[2] === "intelligence") {
+    const exists =
+      seg[0] === "tasks"
+        ? mockTasks.some((item) => item.id === seg[1] || mockTaskAssetID(item.id) === Number(seg[1]))
+        : mockAssets.some((item) => item.id === Number(seg[1]));
+    if (!exists) throw new Error("Task or asset not found");
+    if (m === "GET" && seg.length === 3) {
+      return {
+        items: [],
+        total: 0,
+        counts: { credential: 0, lead: 0, sensitive_data: 0 },
+        enabled: D.settings.task_intelligence_enabled,
+        credential_agent_enabled: D.settings.credential_agent_enabled,
+        credential_traffic_binding: D.settings.credential_agent_enabled && D.settings.credential_traffic_binding,
+      };
+    }
+    throw new Error("The intelligence item does not exist or is outside the current scope");
+  }
+
+  // The demo client still expects the complete repeater response shape. No
+  // network request is made in mock mode, but returning the shape keeps the
+  // dialog's status/body counters safe for every method.
+  if (path === "/repeater/send" && m === "POST") {
+    const responseBody = "(Demo mode) No real request was sent.";
+    return {
+      status: 200,
+      status_text: "200 OK",
+      proto: "HTTP/1.1",
+      headers: { "Content-Type": ["text/plain; charset=utf-8"] },
+      body: responseBody,
+      body_truncated: false,
+      body_bytes: new TextEncoder().encode(responseBody).length,
+      elapsed_ms: 0,
+      url: String(b.url ?? ""),
+    };
+  }
 
   if (path === "/chat/mentions" && m === "GET") {
     const kind = q.get("kind") ?? "";
@@ -1033,14 +1161,19 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         label: finding.name || finding.vulnclass,
         description: `${finding.severity} · ${finding.summary}`,
       })),
-      ...D.companies.map((company) => ({ kind: "company", id: company.id, label: company.name, description: "企業" })),
+      ...D.companies.map((company) => ({
+        kind: "company",
+        id: company.id,
+        label: company.name,
+        description: "Company",
+      })),
       ...D.assets.map((asset) => ({
         kind: asset.type,
         id: asset.id,
         label:
           asset.type === "endpoint"
             ? `${asset.method || "GET"} ${asset.url}`
-            : asset.app_name || asset.url || asset.domain || asset.ip || asset.bundle_id || `資産 #${asset.id}`,
+            : asset.app_name || asset.url || asset.domain || asset.ip || asset.bundle_id || `Asset #${asset.id}`,
         description: [asset.type, asset.page_title, asset.service_name, asset.bundle_id, asset.ip]
           .filter(Boolean)
           .join(" · "),
@@ -1065,7 +1198,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     };
   }
 
-  // ── auth。demo をそのままメイン画面へ入れる ──
+  // ── auth: let the demo go straight to the main UI ──
   if (path === "/auth/status") return { initialized: true };
   if (path === "/auth/login" || path === "/auth/init") return { token: "mock-demo" };
   if (path === "/auth/change-password") return { ok: true };
@@ -1095,18 +1228,18 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
   if (seg[0] === "task-archives" && seg.length === 2 && m === "GET") {
     const archive = mockTaskArchives.find((item) => item.id === Number(seg[1]));
-    if (!archive) throw new Error("アーカイブが存在しません");
+    if (!archive) throw new Error("Archive not found");
     return publicMockTaskArchive(archive);
   }
   if (seg[0] === "task-archives" && seg[2] === "restore" && seg.length === 3 && m === "POST") {
     const archive = mockTaskArchives.find((item) => item.id === Number(seg[1]));
-    if (!archive) throw new Error("アーカイブが存在しません");
+    if (!archive) throw new Error("Archive not found");
     mockRestoreArchive(archive);
     return publicMockTaskArchive(archive);
   }
   if (seg[0] === "task-archives" && seg.length === 2 && m === "DELETE") {
     const archive = mockTaskArchives.find((item) => item.id === Number(seg[1]));
-    if (!archive) throw new Error("アーカイブが存在しません");
+    if (!archive) throw new Error("Archive not found");
     mockDeleteArchive(archive);
     return publicMockTaskArchive(archive);
   }
@@ -1114,7 +1247,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const ids = bodyIDs(b.archive_ids).map(Number);
     const items = ids.map<ArchiveBatchItem>((id) => {
       const archive = mockTaskArchives.find((item) => item.id === id);
-      if (!archive) return { id: String(id), archive_id: id, ok: false, queued: false, error: "アーカイブが存在しません" };
+      if (!archive) return { id: String(id), archive_id: id, ok: false, queued: false, error: "Archive not found" };
       try {
         mockRestoreArchive(archive);
         return { id: String(id), archive_id: id, ok: true, queued: true };
@@ -1128,7 +1261,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const ids = bodyIDs(b.archive_ids).map(Number);
     const items = ids.map<ArchiveBatchItem>((id) => {
       const archive = mockTaskArchives.find((item) => item.id === id);
-      if (!archive) return { id: String(id), archive_id: id, ok: false, queued: false, error: "アーカイブが存在しません" };
+      if (!archive) return { id: String(id), archive_id: id, ok: false, queued: false, error: "Archive not found" };
       try {
         mockDeleteArchive(archive);
         return { id: String(id), archive_id: id, ok: true, queued: true };
@@ -1165,9 +1298,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         byID.set(id, { id, ok: false, queued: false, error: (error as Error).message });
       }
     }
-    return {
-      items: requested.map((id) => byID.get(id) ?? { id, ok: false, queued: false, error: "タスクが存在しません" }),
-    };
+    return { items: requested.map((id) => byID.get(id) ?? { id, ok: false, queued: false, error: "Task not found" }) };
   }
   if (seg[0] === "tasks" && seg[2] === "archive" && seg.length === 3 && m === "POST") {
     return publicMockTaskArchive(mockArchiveTask(seg[1]));
@@ -1186,22 +1317,39 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const profileIDs = [...((b.llm_profile_ids as number[] | undefined) ?? [])];
     const sourceTaskIDs = [...((b.source_task_ids as string[] | undefined) ?? [])];
     const companyIDs = [...new Set((b.company_ids as number[] | undefined) ?? [])];
+    const name = mockStringField(b.name, "Task name");
+    const description = mockStringField(b.description, "Task description");
+    const goal = mockStringField(b.goal, "Task goal");
     if (companyIDs.some((companyID) => !mockCompanies.some((company) => company.id === companyID))) {
-      throw new Error("関連付ける企業が存在しないか、無効です");
+      throw new Error("The linked company does not exist or is invalid");
     }
-    const categoryID = typeof b.category_id === "number" ? b.category_id : undefined;
+    const categoryID = mockIntegerField(b.category_id, "category_id") ?? undefined;
     const category = categoryID === undefined ? undefined : mockTaskCategories.find((item) => item.id === categoryID);
-    if (categoryID !== undefined && !category) throw new Error("タスクカテゴリが存在しません");
+    if (categoryID !== undefined && !category) throw new Error("Task category not found");
+    const noResultSeconds = Math.max(0, mockIntegerField(b.no_result_seconds, "no_result_seconds") ?? 0);
+    const noResultSeverity = String(b.no_result_min_severity ?? "");
+    if (!["", "low", "medium", "high", "critical"].includes(noResultSeverity)) {
+      throw new Error("invalid no_result_min_severity");
+    }
     const created: Task = {
       id,
-      name: String(b.name ?? ""),
+      name,
+      remark: mockRemark(b.remark),
       category_id: category?.id,
       category_name: category?.name,
-      description: String(b.description ?? "新しいタスク"),
-      goal: String(b.goal ?? ""),
+      description: description || "New task",
+      goal,
+      no_result_seconds: noResultSeconds > 0 ? Math.max(60, noResultSeconds) : 0,
+      no_result_min_findings: Math.max(1, mockIntegerField(b.no_result_min_findings, "no_result_min_findings") ?? 1),
+      no_result_min_severity: noResultSeverity as Task["no_result_min_severity"],
+      stop_reason: "",
+      worker_count: mockWorkerCount(b.worker_count),
       status: "created",
       created_at: now.toISOString(),
       created_unix: Math.floor(now.getTime() / 1000),
+      active_run_seconds: 0,
+      run_segment_started_unix: 0,
+      run_seconds: 0,
       paused: false,
       active: true,
       in_flight: 0,
@@ -1217,8 +1365,20 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       llm_failover_state: profileIDs.length ? "ready" : "default",
       source_task_ids: sourceTaskIDs,
       company_ids: companyIDs,
+      share_global_assets: b.share_global_assets === true,
     };
-    const numericTaskID = nextMockTaskAssetID++;
+    reconcileMockWorkers(created);
+    // Validate the attached preview schedule before mutating task state.
+    const numericTaskID = nextMockTaskAssetID;
+    if (b.schedule && typeof b.schedule === "object") {
+      mockSchedules(
+        "POST",
+        "/schedules",
+        { ...b.schedule, task_ids: [numericTaskID] },
+        new Set([...mockTaskAssetIDs.values(), numericTaskID]),
+      );
+    }
+    nextMockTaskAssetID++;
     mockTaskAssetIDs.set(id, numericTaskID);
     const selectedCompanies = new Set(companyIDs);
     for (const asset of mockAssets) {
@@ -1227,7 +1387,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       const company = mockCompanies.find((candidate) => candidate.id === asset.company_id);
       setMockTaskAssetSource(id, asset.id, {
         task_source: "company",
-        task_source_summary: `タスク作成時に関連付けた企業：${company?.name ?? `#${asset.company_id}`}`,
+        task_source_summary: `Company linked when the task was created: ${company?.name ?? `#${asset.company_id}`}`,
         task_source_node_id: undefined,
       });
     }
@@ -1239,9 +1399,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/task-categories" && m === "GET") return { categories: mockTaskCategorySnapshot() };
   if (path === "/task-categories" && m === "POST") {
     const name = normalizedTemplateName(b.name);
-    if (!name) throw new Error("カテゴリ名を入力してください");
+    if (!name) throw new Error("Category name cannot be empty");
     if (mockTaskCategories.some((category) => category.name.toLowerCase() === name.toLowerCase())) {
-      throw new Error("カテゴリ名はすでに存在します");
+      throw new Error("Category name already exists");
     }
     const now = new Date().toISOString();
     const category: TaskCategory = {
@@ -1256,11 +1416,11 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
   if (seg[0] === "task-categories" && seg.length === 2 && m === "PATCH") {
     const category = mockTaskCategories.find((item) => item.id === Number(seg[1]));
-    if (!category) throw new Error("タスクカテゴリが存在しません");
+    if (!category) throw new Error("Task category not found");
     const name = normalizedTemplateName(b.name);
-    if (!name) throw new Error("カテゴリ名を入力してください");
+    if (!name) throw new Error("Category name cannot be empty");
     if (mockTaskCategories.some((item) => item.id !== category.id && item.name.toLowerCase() === name.toLowerCase())) {
-      throw new Error("カテゴリ名はすでに存在します");
+      throw new Error("Category name already exists");
     }
     category.name = name;
     category.updated_at = new Date().toISOString();
@@ -1272,7 +1432,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (seg[0] === "task-categories" && seg.length === 2 && m === "DELETE") {
     const categoryID = Number(seg[1]);
     const index = mockTaskCategories.findIndex((item) => item.id === categoryID);
-    if (index < 0) throw new Error("タスクカテゴリが存在しません");
+    if (index < 0) throw new Error("Task category not found");
     mockTaskCategories.splice(index, 1);
     for (const task of mockTasks) {
       if (task.category_id !== categoryID) continue;
@@ -1284,10 +1444,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/tasks/category/batch" && m === "POST") {
     const requested = Array.isArray(b.task_ids) ? b.task_ids.map(String) : [];
     const taskIDs = [...new Set(requested)];
-    if (taskIDs.length === 0 || taskIDs.length > 100) throw new Error("task_ids の件数は 1〜100 にしてください");
+    if (taskIDs.length === 0 || taskIDs.length > 100) throw new Error("task_ids must contain 1-100 items");
     const categoryID = typeof b.category_id === "number" ? b.category_id : undefined;
     const category = categoryID === undefined ? undefined : mockTaskCategories.find((item) => item.id === categoryID);
-    if (categoryID !== undefined && !category) throw new Error("タスクカテゴリが存在しません");
+    if (categoryID !== undefined && !category) throw new Error("Task category not found");
     const items = taskIDs.map((id) => {
       const task = mockTasks.find((item) => item.id === id);
       if (!task) return { id, ok: false, error: "task not found" };
@@ -1302,10 +1462,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
   if (seg[0] === "tasks" && seg[2] === "category" && seg.length === 3 && m === "PATCH") {
     const task = mockTasks.find((item) => item.id === seg[1]);
-    if (!task) throw new Error("タスクが存在しません");
+    if (!task) throw new Error("Task not found");
     const categoryID = typeof b.category_id === "number" ? b.category_id : undefined;
     const category = categoryID === undefined ? undefined : mockTaskCategories.find((item) => item.id === categoryID);
-    if (categoryID !== undefined && !category) throw new Error("タスクカテゴリが存在しません");
+    if (categoryID !== undefined && !category) throw new Error("Task category not found");
     task.category_id = category?.id;
     task.category_name = category?.name;
     return task;
@@ -1313,21 +1473,29 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/task-templates" && m === "GET") return { templates: mockTaskTemplates };
   if (path === "/task-templates" && m === "POST") {
     const now = new Date().toISOString();
-    const name = normalizedTemplateName(b.name);
-    const description = String(b.description ?? "").trim();
-    const goal = String(b.goal ?? "").trim();
-    if (!name || !description || !goal) throw new Error("テンプレート名、説明、目標を入力してください");
+    const name = normalizedTemplateName(mockStringField(b.name, "Template name"));
+    const description = mockStringField(b.description, "Template description").trim();
+    const goal = mockStringField(b.goal, "Template goal").trim();
+    if (!name || !description || !goal) throw new Error("Please fill in the template name, description, and goal");
     if (
       mockTaskTemplates.some((template) => normalizedTemplateName(template.name).toLowerCase() === name.toLowerCase())
     ) {
-      throw new Error("テンプレート名はすでに存在します");
+      throw new Error("Template name already exists");
     }
     const nextID = mockTaskTemplates.reduce((max, template) => Math.max(max, template.id), 0) + 1;
+    const categoryID = mockIntegerField(b.category_id, "category_id");
+    if (b.intercept_rules !== undefined && b.intercept_rules !== null && !Array.isArray(b.intercept_rules)) {
+      throw new Error("intercept_rules must be an array");
+    }
     const created: TaskTemplate = {
       id: nextID,
       name,
       description,
       goal,
+      remark: mockRemark(b.remark),
+      category_id: categoryID,
+      intercept_rules: Array.isArray(b.intercept_rules) ? b.intercept_rules : [],
+      worker_count: mockWorkerCount(b.worker_count),
       created_at: now,
       updated_at: now,
     };
@@ -1337,20 +1505,47 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (seg[0] === "task-templates" && seg.length === 2 && m === "PATCH") {
     const template = mockTaskTemplates.find((item) => item.id === Number(seg[1]));
     if (!template) return {};
-    const name = typeof b.name === "string" ? normalizedTemplateName(b.name) : template.name;
-    const description = typeof b.description === "string" ? b.description.trim() : template.description;
-    const goal = typeof b.goal === "string" ? b.goal.trim() : template.goal;
-    if (!name || !description || !goal) throw new Error("テンプレート名、説明、目標を入力してください");
+    const has = (key: string) => Object.hasOwn(b, key);
+    const nameValue = has("name") ? mockStringField(b.name, "Template name") : undefined;
+    const descriptionValue = has("description") ? mockStringField(b.description, "Template description") : undefined;
+    const goalValue = has("goal") ? mockStringField(b.goal, "Template goal") : undefined;
+    const categoryID = has("category_id") ? mockIntegerField(b.category_id, "category_id") : template.category_id;
+    if (has("intercept_rules") && b.intercept_rules !== null && !Array.isArray(b.intercept_rules)) {
+      throw new Error("intercept_rules must be an array");
+    }
+    const name = nameValue === undefined || b.name === null ? template.name : normalizedTemplateName(nameValue);
+    const description =
+      descriptionValue === undefined || b.description === null ? template.description : descriptionValue.trim();
+    const goal = goalValue === undefined || b.goal === null ? template.goal : goalValue.trim();
+    if (!name || !description || !goal) throw new Error("Please fill in the template name, description, and goal");
     if (
       mockTaskTemplates.some(
         (item) => item.id !== template.id && normalizedTemplateName(item.name).toLowerCase() === name.toLowerCase(),
       )
     ) {
-      throw new Error("テンプレート名はすでに存在します");
+      throw new Error("Template name already exists");
+    }
+    const remark = has("remark") ? mockRemark(b.remark) : template.remark;
+    const workerCount = has("worker_count") ? mockWorkerCount(b.worker_count) : template.worker_count;
+    const hasName = has("name") && b.name !== null;
+    const hasDescription = has("description") && b.description !== null;
+    const hasGoal = has("goal") && b.goal !== null;
+    const hasCategory = has("category_id");
+    const hasRules = has("intercept_rules");
+    const hasRemark = has("remark");
+    const hasWorkerCount = has("worker_count");
+    if (!hasName && !hasDescription && !hasGoal && !hasCategory && !hasRules && !hasRemark && !hasWorkerCount) {
+      throw new Error(
+        "Provide at least one of name, description, goal, remark, category_id, intercept_rules or worker_count",
+      );
     }
     template.name = name;
     template.description = description;
     template.goal = goal;
+    template.remark = remark;
+    if (hasCategory) template.category_id = categoryID;
+    if (hasRules) template.intercept_rules = Array.isArray(b.intercept_rules) ? b.intercept_rules : [];
+    template.worker_count = workerCount;
     template.updated_at = new Date().toISOString();
     mockTaskTemplates.sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.id - a.id);
     return template;
@@ -1363,19 +1558,51 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
   if (seg[0] === "tasks" && seg.length === 2 && m === "GET") {
     const task = mockTasks.find((item) => item.id === seg[1]);
-    if (!task) throw new Error("タスクが存在しません");
+    if (!task) throw new Error("Task not found");
     return publicMockTask(task);
   }
   if (seg[0] === "tasks" && seg.length === 2 && m === "PATCH") {
     const task = mockTasks.find((item) => item.id === seg[1]);
-    if (!task) throw new Error("タスクが存在しません");
-    if (typeof b.name === "string") task.name = b.name.trim();
-    if (typeof b.pinned === "boolean") {
-      task.pinned = b.pinned;
-      task.pinned_at = b.pinned ? (task.pinned_at ?? new Date().toISOString()) : null;
+    if (!task) throw new Error("Task not found");
+    const has = (key: string) => Object.hasOwn(b, key);
+    if (has("name") && b.name !== null && typeof b.name !== "string") throw new Error("Task name must be a string");
+    if (has("remark") && b.remark !== null && typeof b.remark !== "string") throw new Error("Notes must be a string");
+    if (has("pinned") && b.pinned !== null && typeof b.pinned !== "boolean")
+      throw new Error("pinned must be a boolean");
+    if (has("share_global_assets") && b.share_global_assets !== null && typeof b.share_global_assets !== "boolean")
+      throw new Error("share_global_assets must be a boolean");
+    const sharingPresent = has("share_global_assets") && b.share_global_assets !== null;
+    const namePresent = has("name") && b.name !== null;
+    const remarkPresent = has("remark") && b.remark !== null;
+    const pinnedPresent = has("pinned") && b.pinned !== null;
+    const workerCountPresent = has("worker_count") && b.worker_count !== null;
+    const nextWorkerCount = workerCountPresent ? mockWorkerCount(b.worker_count) : task.worker_count;
+    if (!namePresent && !remarkPresent && !pinnedPresent && !sharingPresent && !workerCountPresent)
+      throw new Error("Provide at least one of name, pinned, remark, share_global_assets or worker_count");
+    let nextName = task.name;
+    let nextRemark = task.remark;
+    let nextPinned = task.pinned;
+    let nextPinnedAt = task.pinned_at;
+    if (namePresent) {
+      const name = (b.name as string).trim();
+      if (!name) throw new Error("Task name is required");
+      if (Array.from(name).length > 200) throw new Error("Task name must be 200 characters or fewer");
+      nextName = name;
     }
+    if (remarkPresent) nextRemark = mockRemark(b.remark);
+    if (pinnedPresent) {
+      const pinned = b.pinned as boolean;
+      nextPinned = pinned;
+      nextPinnedAt = pinned ? (task.pinned_at ?? new Date().toISOString()) : null;
+    }
+    if (sharingPresent) task.share_global_assets = b.share_global_assets as boolean;
+    task.name = nextName;
+    task.remark = nextRemark;
+    task.pinned = nextPinned;
+    task.pinned_at = nextPinnedAt;
+    task.worker_count = nextWorkerCount;
     sortMockTasks();
-    return structuredClone(task);
+    return publicMockTask(task);
   }
   if (seg[0] === "tasks" && seg.length === 2 && m === "DELETE") {
     const id = seg[1];
@@ -1450,7 +1677,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
   if (seg[0] === "tasks" && seg[2] === "llm" && seg[3] === "resolution" && m === "GET") {
     const task = mockTasks.find((item) => item.id === seg[1]);
-    if (!task) throw new Error("タスクが存在しません");
+    if (!task) throw new Error("Task not found");
     return {
       mainagent: mockRoleResolution(task, "mainagent"),
       planner: mockRoleResolution(task, "planner"),
@@ -1471,11 +1698,11 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         intent.inherited ||
         (intent.state !== "running" && intent.state !== "paused" && intent.state !== "open")
       ) {
-        throw new Error("Worker の状態が変わりました");
+        throw new Error("Worker state has changed");
       }
       const numId = Number(id.replace(/\D/g, "")) || 0;
       if (b.mode === "hard") {
-        // 物理削除。一覧から外し、連鎖削除の件数を返す。
+        // Real delete: remove from the list and return cascade-delete counts.
         mockIntents.splice(index, 1);
         return {
           id: numId,
@@ -1488,20 +1715,20 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
           },
         };
       }
-      // 論理削除（既定）。deleted にして削除理由を残し、ノードは残す。
+      // Fake delete (default): mark deleted + record the deletion reason, keep the node.
       intent.state = "deleted";
       intent.delete_reason = String(b.reason ?? "");
       return { id: numId, state: "deleted" };
     }
     const action = b.action === "resume" ? "resume" : "pause";
     const result = controlMockIntent(id, action);
-    if (!result.ok) throw new Error(result.error ?? "Worker の状態が変わりました");
+    if (!result.ok) throw new Error(result.error ?? "Worker state has changed");
     return { id: Number(id.replace(/\D/g, "")) || 0, state: result.state };
   }
   if (seg[0] === "tasks" && seg[2] === "intents" && seg[4] === "messages" && m === "POST") {
     const id = seg[3];
     const result = sendMockWorkerMessage(id, String(b.message ?? ""), String(b.request_id ?? ""));
-    if (!result.ok) throw new Error(result.error ?? "Worker の状態が変わりました");
+    if (!result.ok) throw new Error(result.error ?? "Worker state has changed");
     return {
       id: Number(id.replace(/\D/g, "")) || 0,
       state: result.state ?? "running",
@@ -1512,7 +1739,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (seg[0] === "tasks" && seg.length === 3 && seg[2] === "control" && m === "POST") {
     const action = b.action === "resume" ? "resume" : "pause";
     const result = controlMockTask(seg[1], action);
-    if (!result.ok) throw new Error(result.error ?? "タスクの状態が変わりました");
+    if (!result.ok) throw new Error(result.error ?? "Task state has changed");
     const task = mockTasks.find((item) => item.id === seg[1]);
     return { id: seg[1], paused: Boolean(task?.paused), queued: Boolean(task?.queued), status: task?.status ?? "" };
   }
@@ -1527,12 +1754,12 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return { active: mockActiveTask };
   }
 
-  // ── カバレッジ / カバレッジ図 / 資産の関連（タスク単位）──
+  // ── coverage / coverage graph / asset links (task scope) ──
   if (seg[0] === "tasks" && seg[2] === "coverage" && seg.length === 3) return D.coverage;
   if (seg[0] === "tasks" && seg[2] === "coverage-graph") return D.coverageGraph;
   if (seg[0] === "tasks" && seg[2] === "asset-refs") return D.assetRefsFor(Number(q.get("asset_id") ?? 0));
 
-  // ── タスクのテスト範囲（追加、削除、参照）──
+  // ── task test scope (list/add/delete) ──
   if (seg[0] === "tasks" && seg[2] === "scope" && seg.length === 3 && m === "GET") {
     return { scope: mockTaskScopes.get(seg[1]) ?? [] };
   }
@@ -1561,7 +1788,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return { ok: true };
   }
 
-  // ── llm_usage の全体集計（ダッシュボード新版ビュー、demo）──
+  // ── global llm_usage aggregate (dashboard's new view, demo) ──
   if (path === "/tokens/usage")
     return {
       by_profile: [
@@ -1600,7 +1827,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       ],
     };
 
-  // ── モデル別 token 使用量（demo。サンプル 1 件）──
+  // ── per-model token usage (demo: one sample) ──
   if (path === "/llm/records/by-model")
     return {
       models: [
@@ -1623,9 +1850,25 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       ],
     };
 
-  // ── ワークスペースのファイルマネージャ（demo。静的な例のツリー。書き込み、作成、削除は下の書き込みフォールバック {ok:true} へ行く）──
-  if (path === "/workspace/list") return D.workspaceList(q.get("path") ?? "");
-  if (path === "/workspace/read") return D.workspaceRead(q.get("path") ?? "");
+  // ── workspace file manager (demo: static sample tree; writes/mkdir/delete go to the write fallback {ok:true} below) ──
+  if (path === "/workspace/list") {
+    const value = q.get("path") ?? "";
+    const taskPath = value.match(/^tasks\/[^/]+(?:\/(.*))?$/);
+    if (taskPath) {
+      const result = mockTaskFiles(taskPath[1] ?? "");
+      return {
+        ...result,
+        path: value,
+        entries: result.entries.map((entry) => ({ ...entry, path: `tasks/${value.split("/")[1]}/${entry.path}` })),
+      };
+    }
+    return D.workspaceList(value);
+  }
+  if (path === "/workspace/read") {
+    const value = q.get("path") ?? "";
+    if (value.startsWith("tasks/")) return { ...mockTaskFileRead(value.split("/").slice(2).join("/")), path: value };
+    return D.workspaceRead(value);
+  }
 
   // ── stats ──
   if (path === "/stats") {
@@ -1662,14 +1905,14 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (seg[0] === "tasks" && seg[2] === "assets" && seg.length === 3 && m === "POST") {
     const task = mockTasks.find((item) => item.id === seg[1]);
     const numericTaskID = mockTaskAssetID(seg[1]);
-    if (!task || numericTaskID === undefined) throw new Error("タスクが存在しません");
+    if (!task || numericTaskID === undefined) throw new Error("Task not found");
     if (Array.isArray(b.scope)) {
-      if (b.scope.length === 0) throw new Error("有効なテスト範囲を入力してください");
+      if (b.scope.length === 0) throw new Error("Please enter a valid test scope");
       const rules: CompanyScopeRule[] = b.scope.map((candidate, index) => {
         if (typeof candidate === "string") {
           const issue = classifyCompanyScopeLine(candidate, index + 1);
           if (!issue.rule || issue.error)
-            throw new Error(`範囲の ${index + 1} 件目が無効です：${issue.error ?? "識別できません"}`);
+            throw new Error(`Scope entry ${index + 1} is invalid: ${issue.error ?? "unrecognized"}`);
           return issue.rule;
         }
         const item = candidate as { kind?: unknown; value?: unknown };
@@ -1678,8 +1921,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
           item?.kind && isCompanyScopeKind(item.kind)
             ? { kind: item.kind, value }
             : classifyCompanyScopeLine(value, index + 1).rule;
-        const error = rule ? companyScopeRuleError(rule) : "識別できません";
-        if (!rule || error) throw new Error(`範囲の ${index + 1} 件目が無効です：${error}`);
+        const error = rule ? companyScopeRuleError(rule) : "unrecognized";
+        if (!rule || error) throw new Error(`Scope entry ${index + 1} is invalid: ${error}`);
         return rule;
       });
       const mutation: TaskAssetScopeMutation = {
@@ -1700,7 +1943,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
           task_id: numericTaskID,
           kind: rule.kind === "domain" ? "root_domain" : rule.kind,
           source: "manual",
-          reason: "ユーザーがテスト対象資産ページで手動追加",
+          reason: "Manually added by the user on the test assets page",
         };
         if (rule.kind === "domain") scope.domain = normalized;
         else if (rule.kind === "ip") scope.net = `${normalized}/${normalized.includes(":") ? 128 : 32}`;
@@ -1740,7 +1983,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         }
         setMockTaskAssetSource(seg[1], asset.id, {
           task_source: "manual",
-          task_source_summary: "ユーザーがテスト対象資産ページで手動追加",
+          task_source_summary: "Manually added by the user on the test assets page",
           task_source_node_id: undefined,
         });
       }
@@ -1750,9 +1993,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const ids = [...new Set(Array.isArray(b.asset_ids) ? b.asset_ids.map(Number) : [])];
     const sourceSummary = String(b.source_summary ?? "").trim();
     if (ids.length === 0 || ids.length > 100 || !sourceSummary)
-      throw new Error("資産を選択し、発生元の説明を入力してください");
+      throw new Error("Please select assets and enter a source description");
     const requestedAssets = ids.map((id) => mockAssets.find((asset) => asset.id === id));
-    if (requestedAssets.some((asset) => !asset)) throw new Error("資産が存在しません");
+    if (requestedAssets.some((asset) => !asset)) throw new Error("Asset not found");
     const mutation: TaskAssetMutation = { requested: ids.length, attached: 0, existing: 0 };
     for (const asset of requestedAssets) {
       if (!asset) continue;
@@ -1772,8 +2015,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (seg[0] === "tasks" && seg[2] === "assets" && seg.length === 4 && m === "DELETE") {
     const numericTaskID = mockTaskAssetID(seg[1]);
     const asset = mockAssets.find((item) => item.id === Number(seg[3]));
-    if (numericTaskID === undefined || !asset) throw new Error("タスクまたは資産が存在しません");
-    if (!asset.task_ids.includes(numericTaskID)) throw new Error("資産は現在のタスクに関連付けられていません");
+    if (numericTaskID === undefined || !asset) throw new Error("Task or asset not found");
+    if (!asset.task_ids.includes(numericTaskID)) throw new Error("Asset is not linked to the current task");
     asset.task_ids = asset.task_ids.filter((id) => id !== numericTaskID);
     deleteMockTaskAssetSources(seg[1], asset.id);
     return { detached: asset.id };
@@ -1782,11 +2025,15 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     let mappings: Array<{ intentID: string; assetID: number; summary: string }> = [];
     if (seg[1] === "t-acme-web") {
       mappings = [
-        { intentID: "i3", assetID: 6, summary: "管理画面の機能列挙インテントは、前段のサブドメイン検出から選ばれました" },
-        { intentID: "i5", assetID: 3, summary: "注文エンドポイントのテストインテントは、API タスクの目標から選ばれました" },
+        {
+          intentID: "i3",
+          assetID: 6,
+          summary: "Backend function enumeration intent selected from earlier subdomain findings",
+        },
+        { intentID: "i5", assetID: 3, summary: "Order API test intent selected from the API task goal" },
       ];
     } else if (seg[1] === "t-acme-api") {
-      mappings = [{ intentID: "i5", assetID: 3, summary: "注文エンドポイントのテストインテントは、API タスクの目標から選ばれました" }];
+      mappings = [{ intentID: "i5", assetID: 3, summary: "Order API test intent selected from the API task goal" }];
     }
     const sourceTaskID = mockTaskAssetID(seg[1]) ?? 0;
     const assets: IntentAsset[] = mappings.flatMap((mapping) => {
@@ -1814,9 +2061,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/companies" && m === "GET") return structuredClone(mockCompanies);
   if (path === "/companies" && m === "POST") {
     const name = String(b.name ?? "").trim();
-    if (!name) throw new Error("企業名は空にできません");
+    if (!name) throw new Error("Company name cannot be empty");
     if (mockCompanies.some((company) => company.name.toLowerCase() === name.toLowerCase())) {
-      throw new Error("企業はすでに存在します");
+      throw new Error("Company already exists");
     }
     const id = mockCompanies.reduce((max, company) => Math.max(max, company.id), 0) + 1;
     const scopeResult = mockScopeRows(id, b.scope);
@@ -1832,18 +2079,18 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
   if (seg[0] === "companies" && seg[2] === "scope" && m === "POST") {
     const company = mockCompanies.find((item) => item.id === Number(seg[1]));
-    if (!company) throw new Error("企業が存在しません");
+    if (!company) throw new Error("Company not found");
     const reset = b.reset === true;
     const scopeResult = mockScopeRows(company.id, b.scope, reset ? [] : (company.scope ?? []));
     if (reset && scopeResult.invalid > 0)
-      throw new Error("企業の範囲に無効なルールが含まれているため、元の範囲は上書きされていません");
+      throw new Error("Company scope contains invalid rules; existing scope was not overwritten");
     company.scope = reset ? scopeResult.rows : [...(company.scope ?? []), ...scopeResult.rows];
     return { added: scopeResult.rows.length, skipped: scopeResult.skipped, invalid: scopeResult.invalid };
   }
   if (seg[0] === "companies" && seg.length === 2 && m === "DELETE") {
     const id = Number(seg[1]);
     const index = mockCompanies.findIndex((item) => item.id === id);
-    if (index < 0) throw new Error("企業が存在しません");
+    if (index < 0) throw new Error("Company not found");
     mockCompanies.splice(index, 1);
     let assetsDeleted = 0;
     for (let assetIndex = mockAssets.length - 1; assetIndex >= 0; assetIndex--) {
@@ -1859,11 +2106,39 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return { deleted: 1, assets_deleted: assetsDeleted };
   }
 
+  // Demo mode keeps raw observations as independent findings, without executing a model.
+  if (path === "/exploration/finding-case-suggestions" || (path === "/exploration/finding-case-review" && m === "GET"))
+    return [];
+  if (path === "/exploration/finding-case-review" && m === "POST")
+    throw new Error("Demo mode does not run AI auto-merge. Use it in an instance with a configured model.");
+  if (path === "/exploration/finding-cases" && m === "GET") {
+    const list = filterAndSortFindings(mockApplyAssetScope(mockFilterFindings(q), q.get("asset_scope")), "all", {
+      field: q.get("sort") === "severity" ? "severity" : "time",
+      direction: q.get("time_direction") === "asc" ? "asc" : "desc",
+    });
+    const page = Math.max(1, Number(q.get("page")) || 1);
+    const size = Math.min(100, Math.max(1, Number(q.get("limit")) || 20));
+    const scoped = mockFindings.filter((f) => !q.get("task_id") || f.task_id === q.get("task_id"));
+    const counts = { critical: 0, high: 0, medium: 0, low: 0 };
+    for (const f of scoped) counts[f.severity]++;
+    return {
+      items: list.slice((page - 1) * size, page * size).map((f) => ({
+        finding: { ...f, report: undefined, finding_id: f.id, traffic_count: mockTrafficCount(f.id) },
+        matched_ids: [],
+      })),
+      total: list.length,
+      page,
+      page_size: size,
+      stats: { total: scoped.length, reports: scoped.length, unassessed: 0, ...counts },
+    };
+  }
+
   // ── exploration ──
   if (path === "/exploration/frontier") return D.frontier;
   if (path === "/exploration/findings/stats") {
+    const list = mockApplyAssetScope(mockFilterFindings(q), q.get("asset_scope"));
     const vulnclasses = Array.from(new Set(mockFindings.map((f) => f.vulnclass))).sort();
-    // 「タスク別」プルダウン。脆弱性があるタスク、説明、件数（mock のタスク id は文字列なので、そのまま id にする）。
+    // "By task" dropdown: tasks with findings + description + count (mock task ids are strings, used directly as ids).
     const taskMap = new Map<string, { name: string; description: string; count: number }>();
     for (const f of mockFindings) {
       if (!f.task_id) continue;
@@ -1878,12 +2153,13 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     }
     const tasks = Array.from(taskMap, ([id, v]) => ({ id, name: v.name, description: v.description, count: v.count }));
     return {
-      total: mockFindings.length,
-      pending: mockFindings.filter((f) => f.status === "pending").length,
-      critical: mockFindings.filter((f) => f.severity === "critical").length,
-      high: mockFindings.filter((f) => f.severity === "high").length,
-      medium: mockFindings.filter((f) => f.severity === "medium").length,
-      low: mockFindings.filter((f) => f.severity === "low").length,
+      total: list.length,
+      pending: list.filter((f) => f.status === "pending").length,
+      critical: list.filter((f) => f.severity === "critical").length,
+      high: list.filter((f) => f.severity === "high").length,
+      medium: list.filter((f) => f.severity === "medium").length,
+      low: list.filter((f) => f.severity === "low").length,
+      distinct: { total: list.length, reports: list.length },
       vulnclasses,
       tasks,
     };
@@ -1908,6 +2184,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         task_name: owner?.name ?? "",
         task_description: owner?.description ?? items[0]?.task_description ?? "",
         task_status: owner?.status ?? "",
+        task_stop_reason: owner?.stop_reason ?? "",
         count: items.length,
         critical: items.filter((finding) => finding.severity === "critical").length,
         high: items.filter((finding) => finding.severity === "high").length,
@@ -1917,11 +2194,16 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         max_severity: Math.max(...items.map((finding) => severityOrder[finding.severity])),
       };
     });
-    groups.sort((left, right) =>
-      q.get("sort") === "severity"
-        ? right.max_severity - left.max_severity || right.last_found_at.localeCompare(left.last_found_at)
-        : right.last_found_at.localeCompare(left.last_found_at),
-    );
+    groups.sort((left, right) => {
+      const severityCompared = right.max_severity - left.max_severity;
+      if (q.get("sort") === "severity" && severityCompared !== 0) return severityCompared;
+      const timeCompared = Date.parse(left.last_found_at) - Date.parse(right.last_found_at);
+      if (timeCompared !== 0) return q.get("time_direction") === "asc" ? timeCompared : -timeCompared;
+      // Match the backend's task ID DESC NULLS LAST tie-breaker.
+      if (left.task_id === null) return right.task_id === null ? 0 : 1;
+      if (right.task_id === null) return -1;
+      return right.task_id.localeCompare(left.task_id, undefined, { numeric: true });
+    });
     const rawPage = Number(q.get("page") ?? 1);
     const rawPageSize = Number(q.get("limit") ?? 10);
     const page = Number.isFinite(rawPage) && rawPage > 0 ? Math.floor(rawPage) : 1;
@@ -1948,7 +2230,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
   if (seg[0] === "exploration" && seg[1] === "findings" && seg[3] === "retests") {
     const finding = mockFindings.find((item) => item.id === seg[2]);
-    if (!finding) throw new Error("脆弱性が存在しません");
+    if (!finding) throw new Error("Finding not found");
     const findingID = D.findings.findIndex((item) => item.id === finding.id) + 1;
     if (m === "GET") return { retests: structuredClone(mockRetests.filter((item) => item.finding_id === findingID)) };
     if (m === "POST") {
@@ -1961,7 +2243,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       mockConversations.unshift({
         id: conversationID,
         agent_key: "retester",
-        title: `再テスト #${finding.id} · ${finding.name || finding.vulnclass}`,
+        title: `Retest #${finding.id} · ${finding.name || finding.vulnclass}`,
         pinned: false,
         created_at: now,
         updated_at: now,
@@ -1987,7 +2269,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
           worker: "retester",
           ts: now,
           kind: "user",
-          summary: `脆弱性 #${finding.id} を再テストしてください`,
+          summary: `Please retest finding #${finding.id}`,
           detail: retest.notes,
         },
         {
@@ -1995,8 +2277,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
           worker: "retester",
           ts: now,
           kind: "text",
-          summary: "デモの再テストを実行中です（対象にはリクエストを送信していません）",
-          detail: "デモの再テストを実行中です（対象にはリクエストを送信していません）",
+          summary: "Demo retest in progress (no requests sent to the target)",
+          detail: "Demo retest in progress (no requests sent to the target)",
         },
       ];
       return { retest: structuredClone(retest), created: true };
@@ -2018,20 +2300,20 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       queued: false,
     };
   }
-  // 関連トラフィック証拠。一覧、関連付け、編集、解除、並び替え、1件のメッセージ詳細（demo のメモリ上）。
+  // Related traffic evidence: list / bind / edit / unbind / order / single message detail (in-memory for the demo).
   // seg = ["exploration","findings",<id>,"traffic", ...]
   if (seg[0] === "exploration" && seg[1] === "findings" && seg[3] === "traffic") {
     const findingID = seg[2];
-    if (!mockFindings.some((item) => item.id === findingID)) throw new Error("脆弱性が存在しません");
+    if (!mockFindings.some((item) => item.id === findingID)) throw new Error("Finding not found");
     const bindings = mockTrafficBindings(findingID);
     const bumpVersion = () => {
       mockFindingTrafficVersion[findingID] = (mockFindingTrafficVersion[findingID] ?? 1) + 1;
     };
 
-    // 1件のメッセージ詳細。GET /traffic/{binding_id}
+    // Single message detail: GET /traffic/{binding_id}
     if (seg.length === 5 && seg[4] !== "order" && m === "GET") {
       const binding = bindings.find((item) => item.id === seg[4]);
-      if (!binding) throw new Error("証拠が存在しません");
+      if (!binding) throw new Error("Evidence not found");
       const body = mockEvidenceBodies[binding.snapshot.source_traffic_id] ?? { req: "", resp: "" };
       return {
         binding: structuredClone(binding),
@@ -2039,15 +2321,15 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         response: mockEvidencePreview(body.resp),
       };
     }
-    // メッセージ本文のページング。GET /traffic/{binding_id}/body。demo の本文は切らず、空の続きページをそのまま返す。
+    // Message body pagination: GET /traffic/{binding_id}/body — the demo body is not truncated, so return an empty continuation page.
     if (seg.length === 6 && seg[5] === "body" && m === "GET") {
       const binding = bindings.find((item) => item.id === seg[4]);
-      if (!binding) throw new Error("証拠が存在しません");
+      if (!binding) throw new Error("Evidence not found");
       const body = mockEvidenceBodies[binding.snapshot.source_traffic_id] ?? { req: "", resp: "" };
       const side = q.get("side") === "request" ? body.req : body.resp;
       return mockEvidencePreview(side);
     }
-    // トラフィックの関連付け。POST /traffic
+    // Bind traffic: POST /traffic
     if (seg.length === 4 && m === "POST") {
       const refs = Array.isArray(b.traffic_refs) ? (b.traffic_refs as MockBindingSeed[]) : [];
       for (const ref of refs) {
@@ -2066,17 +2348,17 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       bumpVersion();
       return mockTrafficSummary(findingID);
     }
-    // 排序:PUT /traffic/order
+    // Ordering: PUT /traffic/order
     if (seg.length === 5 && seg[4] === "order" && m === "PUT") {
       const order = Array.isArray(b.binding_ids) ? (b.binding_ids as string[]) : [];
       bindings.sort((left, right) => order.indexOf(left.id) - order.indexOf(right.id));
       bumpVersion();
       return mockTrafficSummary(findingID);
     }
-    // 説明の編集と関連付け解除。PATCH|DELETE /traffic/{binding_id}
+    // Edit note / unbind: PATCH|DELETE /traffic/{binding_id}
     if (seg.length === 5 && (m === "PATCH" || m === "DELETE")) {
       const index = bindings.findIndex((item) => item.id === seg[4]);
-      if (index < 0) throw new Error("証拠が存在しません");
+      if (index < 0) throw new Error("Evidence not found");
       if (m === "DELETE") {
         bindings.splice(index, 1);
       } else {
@@ -2086,18 +2368,27 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       bumpVersion();
       return mockTrafficSummary(findingID);
     }
-    // 一覧。GET /traffic
+    // List: GET /traffic
     return mockTrafficSummary(findingID);
   }
-  // 1件の finding。GET は詳細、PATCH は状態、深刻度、名称、種別を変える（demo はメモリ上のオブジェクトを直接変える）。
+  // Single finding: GET detail / PATCH status/severity/name/class (the demo mutates the in-memory object directly).
   if (seg[0] === "exploration" && seg[1] === "findings" && seg.length === 3 && seg[2] !== "stats") {
     const f = mockFindings.find((x) => x.id === seg[2]);
     if (!f) return {};
+    if (m === "DELETE") {
+      const idx = mockFindings.findIndex((x) => x.id === seg[2]);
+      if (idx >= 0) mockFindings.splice(idx, 1);
+      return { deleted: idx >= 0, id: Number(seg[2]) || 0 };
+    }
     if (m === "PATCH") {
       if (typeof b.status === "string") f.status = b.status as typeof f.status;
       if (typeof b.severity === "string") f.severity = b.severity as typeof f.severity;
-      if (typeof b.name === "string") f.name = b.name;
-      if (typeof b.vulnclass === "string") f.vulnclass = b.vulnclass;
+      if (typeof b.name === "string") f.name = b.name.trim();
+      if (typeof b.vulnclass === "string") f.vulnclass = b.vulnclass.trim();
+      if (typeof b.summary === "string") f.summary = b.summary.trim();
+      if (typeof b.evidence === "string") f.evidence = b.evidence.trim() ? b.evidence : "";
+      if (typeof b.report === "string") f.report = b.report.trim() ? b.report : "";
+      if (b.remark !== undefined) f.remark = mockRemark(b.remark);
     }
     const contextTaskId = q.get("context_task");
     const contextTask = contextTaskId ? mockTasks.find((item) => item.id === contextTaskId) : undefined;
@@ -2115,8 +2406,43 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     };
   }
   if (path === "/exploration/findings") {
-    // finding_id=id。本物のバックエンドは独立した表の行 id を状態と詳細のハンドルにする。mock では自分の id で代用する。
-    // report は詳細 API だけが返す。一覧では外す（バックエンドと同じ）。
+    if (m === "DELETE") {
+      const scope = (typeof b.scope === "string" ? b.scope : q.get("scope"))?.trim() ?? "";
+      let targets: (typeof mockFindings)[number][] = [];
+      if (scope === "all") {
+        targets = [...mockFindings];
+      } else if (scope === "selected") {
+        const rawIds = Array.isArray(b.ids)
+          ? b.ids.map((v) => String(v))
+          : (q.get("ids") ?? "")
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean);
+        const idSet = new Set(rawIds);
+        targets = mockFindings.filter((f) => idSet.has(f.id));
+      } else if (scope === "filtered") {
+        const params = new URLSearchParams(q);
+        if (b.filters && typeof b.filters === "object") {
+          for (const [k, v] of Object.entries(b.filters as Record<string, unknown>)) {
+            if (typeof v === "string" && v) params.set(k, v);
+          }
+        }
+        targets = mockApplyAssetScope(mockFilterFindings(params), params.get("asset_scope"));
+      } else {
+        throw new Error(`bad scope: ${scope}`);
+      }
+      const targetSet = new Set(targets.map((f) => f.id));
+      let deleted = 0;
+      for (let i = mockFindings.length - 1; i >= 0; i--) {
+        if (targetSet.has(mockFindings[i].id)) {
+          mockFindings.splice(i, 1);
+          deleted++;
+        }
+      }
+      return { deleted };
+    }
+    // finding_id=id: the real backend uses a separate table row id as the status/detail handle; the mock uses its own id.
+    // report is returned only by the detail endpoint; the list strips it (matches the backend).
     const withFid = (f: (typeof mockFindings)[number]) => ({
       ...f,
       report: undefined,
@@ -2133,15 +2459,12 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
           ...(f.task_id !== task ? { inherited: true, source_task_id: f.task_id } : {}),
         }));
     }
-    // 全体。page/limit があればページングオブジェクト。無ければ生の配列（dashboard）。
+    // Global: with page/limit → paged object; otherwise a bare array (dashboard).
     if (!q.has("page") && !q.has("limit")) return mockFindings.map(withFid);
-    const sev = { critical: 4, high: 3, medium: 2, low: 1 } as const;
-    const list = mockApplyAssetScope(mockFilterFindings(q), q.get("asset_scope"));
-    list.sort((a, b) =>
-      q.get("sort") === "severity"
-        ? sev[b.severity] - sev[a.severity] || +new Date(b.ts) - +new Date(a.ts)
-        : +new Date(b.ts) - +new Date(a.ts),
-    );
+    const list = filterAndSortFindings(mockApplyAssetScope(mockFilterFindings(q), q.get("asset_scope")), "all", {
+      field: q.get("sort") === "severity" ? "severity" : "time",
+      direction: q.get("time_direction") === "asc" ? "asc" : "desc",
+    });
     const rawPage = Number(q.get("page") ?? 1);
     const rawPageSize = Number(q.get("limit") ?? 20);
     const page = Number.isFinite(rawPage) && rawPage > 0 ? Math.floor(rawPage) : 1;
@@ -2172,8 +2495,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     };
   }
   if (path === "/exploration/graph") return D.explorationGraph;
-  // ブロードキャストボード。バックエンドの /exploration/nodes と同じ意味。作成順（mock では ts と id）でページ分割し、
-  // このページに関わる辺と、辺の反対側のノードを付ける。
+  // Broadcast board: same semantics as the backend's /exploration/nodes — paginate by creation order (ts + id in the mock),
+  // including the edges involving this page and the nodes on the other end of each edge.
   if (path === "/exploration/nodes") {
     const all = D.explorationGraph.nodes;
     const kinds = new Set((q.get("kind") ?? "").split(",").filter(Boolean));
@@ -2188,7 +2511,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       .filter(
         (n) =>
           !needle ||
-          // 内容、出所、ノード id のいずれかが当たればよい（id は「#41」の書き方も受け付ける）。
+          // A hit on content / source / node id is enough (id also accepts the "#41" form).
           `${n.payload ?? ""} ${n.origin} ${n.id}`.toLowerCase().includes(needle.replace(/^#/, "")),
       )
       .sort((a, b) => {
@@ -2206,7 +2529,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         if (node) refs[id] = node;
       }
     }
-    // このページのノード（隣接を含む）がアンカーする資産も付け、展開時に出す。
+    // Also attach the assets anchored by this page's nodes (including neighbors), for display on expand.
     const assets: Record<string, ReturnType<typeof D.nodeAssetsFor>> = {};
     for (const id of new Set([...onPage, ...Object.keys(refs)])) {
       const anchored = D.nodeAssetsFor(id);
@@ -2235,17 +2558,85 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/traffic") return D.traffic;
   if (path === "/traffic/exchange") return D.trafficDetail;
   if (path === "/settings" && m === "GET") return D.settings;
-  if (path === "/settings" && m === "PUT") return { ...D.settings, ...b };
+  if (path === "/settings" && m === "PUT") {
+    const next = { ...D.settings, ...b };
+    if (!Array.isArray(next.worker_pools)) next.worker_pools = D.settings.worker_pools;
+    if (next.worker_pools.length > 0) {
+      next.workers = next.worker_pools.reduce((sum, pool) => sum + Number(pool.workers), 0);
+    }
+    Object.assign(D.settings, next);
+    for (const task of mockTasks) reconcileMockWorkers(task);
+    return next;
+  }
+  if (path === "/settings/basic-auth" && m === "GET") return { enabled: false, username: "", password_set: false };
+  if (path === "/settings/basic-auth" && m === "PUT")
+    throw Object.assign(
+      new Error("HTTP Basic Auth cannot be changed in the demo. Configure it in a deployed instance."),
+      {
+        code: "demo_basic_auth_disabled",
+      },
+    );
+  if (path === "/system/backup/status") return { pending: false, last_restore: null };
+  if (path === "/system/backup/restore")
+    throw Object.assign(
+      new Error("Backup and restore are not available in the demo. Use them in a deployed instance."),
+      { code: "demo_backup_disabled" },
+    );
   if (path === "/settings/web-search/test") return { ok: true, count: 5, backend: D.settings.web_search_backend };
+  if (path === "/settings/proxy/test")
+    return {
+      ok: true,
+      capture: false,
+      configured: "",
+      agent_proxy: "",
+      checks: [
+        {
+          key: "direct",
+          label: "① Direct outbound IP",
+          result: { ok: true, exit_ip: "203.0.113.7", via: "direct", via_label: "Direct", latency_ms: 12, probes: [] },
+        },
+        {
+          key: "global",
+          label: "② Global proxy outbound IP",
+          skipped: true,
+          skip_reason: "The field is empty; no proxy is configured",
+          skip_code: "no_proxy",
+          result: { ok: false, latency_ms: 0, probes: [] },
+        },
+      ],
+      warnings: [],
+    };
+  if (path === "/settings/proxy-pool" && m === "GET")
+    return {
+      entries: D.settings.proxy_pool ?? [],
+      active_id: D.settings.proxy_pool_active_id ?? "",
+      active_proxy: D.settings.global_proxy ?? "",
+      switch_log: [],
+    };
+  if (path === "/settings/proxy-pool/import" && m === "POST")
+    return {
+      entries: D.settings.proxy_pool ?? [],
+      active_id: D.settings.proxy_pool_active_id ?? "",
+      switch_log: [],
+      errors: [],
+    };
+  if (path === "/settings/proxy-pool/test-all" && m === "POST")
+    return { entries: D.settings.proxy_pool ?? [], active_id: D.settings.proxy_pool_active_id ?? "", switch_log: [] };
+  if (path.startsWith("/settings/proxy-pool/") && m === "PUT")
+    return { entry: { ...(D.settings.proxy_pool ?? []).find((x) => x.id === path.split("/").at(-1)), ...b } };
+  if (path.startsWith("/settings/proxy-pool/") && m === "DELETE") return { ok: true };
+  if (path.startsWith("/settings/proxy-pool/") && m === "POST")
+    return { ok: true, active_id: path.split("/").at(-1), active_proxy: "" };
   if (path === "/settings/python/detect") return { python_interpreter: "/usr/bin/python3" };
   if (path === "/chat")
     return {
-      reply: "（demo）この提案を優先度の高いインテントとして注入しました。work agent がまもなく実行します。",
+      reply:
+        "(demo) I have injected that suggestion as a high-priority intent; the work agent will execute it shortly.",
       mode: "hint",
     };
   if (path === "/gc") return { removed: 0 };
 
-  // ── ツール実行履歴 ──
+  // ── tool execution history ──
   if (path === "/commands" && m === "GET") return { commands: D.commandRecords, total: D.commandRecords.length };
   if (path === "/commands/stats" && m === "GET") {
     const tally = new Map<string, { tool: string; total: number; errors: number }>();
@@ -2320,7 +2711,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
   if (path === "/conversations" && m === "POST") {
     const now = new Date().toISOString();
-    const title = String(b.title ?? "").trim() || "新しいチャット";
+    const title = String(b.title ?? "").trim() || "New conversation";
     const conversation: Conversation = {
       id: mockConversations.reduce((max, item) => Math.max(max, item.id), 0) + 1,
       agent_key: String(b.agent_key ?? "mainagent"),
@@ -2388,7 +2779,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   // ── tools ──
   if (path === "/tools" && m === "GET") return { tools: D.tools };
   if (path === "/tools/custom" && m === "POST") return { key: String(b.key ?? "custom-tool") };
-  if (path === "/tools/custom/test") return { output: "（demo）ツール実行出力のサンプルです。", is_error: false };
+  if (path === "/tools/custom/test") return { output: "(demo) Sample tool execution output.", is_error: false };
 
   // ── mcp ──
   if (path === "/mcp" && m === "GET") return { servers: D.mcpServers };
@@ -2397,7 +2788,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (seg[0] === "mcp" && seg[2] === "refresh") return { tools: D.mcpToolsById[Number(seg[1])] ?? [] };
   if (seg[0] === "mcp" && seg.length === 2 && m === "DELETE") return { deleted: Number(seg[1]) };
 
-  // ── scopesentry（demo：未設定）──
+  // ── scopesentry (demo: not configured) ──
   if (path === "/sync/scopesentry/status")
     return { exists: false, configured: false, enabled: false, reachable: false, tools: [] };
   if (path === "/sync/scopesentry/projects") return { projects: [], tag: {} };
@@ -2411,7 +2802,10 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/skills" && m === "POST") return { name: String(b.name ?? "new-skill") };
   if (seg[0] === "skills" && seg[2] === "files" && seg.length === 3) return { files: ["SKILL.md"] };
   if (seg[0] === "skills" && seg[2] === "files" && seg.length >= 4)
-    return { content: "# SKILL.md\n\n（demo）これはこの skill の説明ファイルの例です。", file: seg.slice(3).join("/") };
+    return {
+      content: "# SKILL.md\n\n(demo) This is a sample description file for the skill.",
+      file: seg.slice(3).join("/"),
+    };
 
   // ── visibility ──
   if (seg[0] === "visibility" && m === "GET") return { agents: [] };
@@ -2420,27 +2814,40 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/intercept/rules" && m === "GET") return { rules: D.interceptRules };
   if (seg[0] === "intercept" && seg[1] === "rules" && seg[3] === "toggle")
     return { ok: true, enabled: b.enabled ?? true };
-  if (path === "/intercept/pending" && m === "GET")
-    return { pending: mockInterceptHistory.filter((r) => r.status === "pending") };
+  if (path === "/intercept/pending/summary" && m === "GET") {
+    const taskId = q.get("task_id")?.trim() || "";
+    const pending = mockInterceptHistory.filter((r) => r.status === "pending" && (!taskId || r.task_id === taskId));
+    if (!taskId) return { count: pending.length };
+    const agentNames = [...new Set(pending.map((r) => r.agent_name).filter(Boolean))].sort();
+    return { count: pending.length, agent_names: agentNames };
+  }
+  if (path === "/intercept/pending" && m === "GET") {
+    const taskId = q.get("task_id")?.trim() || "";
+    return {
+      pending: mockInterceptHistory.filter((r) => r.status === "pending" && (!taskId || r.task_id === taskId)),
+    };
+  }
   if (seg[0] === "intercept" && seg[1] === "pending" && seg[3] === "decide") {
     const id = Number(seg[2]);
     const row = mockInterceptHistory.find((r) => r.id === id) ?? mockInterceptPending.find((r) => r.id === id);
-    if (row?.status !== "pending") throw new Error("承認は処理済みか存在しません。記録を更新してください");
-    if (b.decision !== "allowed" && b.decision !== "denied") throw new Error("無効な承認操作です");
+    if (row?.status !== "pending") throw new Error("Approval already handled or does not exist; refresh the records");
+    if (b.decision !== "allowed" && b.decision !== "denied") throw new Error("Invalid approval action");
     row.status = b.decision;
+    row.decision_source = "manual";
     row.decided_at = new Date().toISOString();
     const detail = mockInterceptDetails[id];
     if (detail) {
       detail.effective_action = b.decision === "allowed" ? "allow" : "deny";
-      detail.decision_reason = b.decision === "allowed" ? "手動で実行を許可" : "手動で実行を拒否";
+      detail.decision_reason =
+        b.decision === "allowed" ? "Manually allowed for execution" : "Manually denied execution";
       detail.execution_status = b.decision === "allowed" ? "unknown" : "not_executed";
-      detail.output = b.decision === "allowed" ? "デモモードのためツールは実行されていません。" : "";
+      detail.output = b.decision === "allowed" ? "The demo mode did not execute the tool." : "";
     }
     return { ok: true };
   }
   if (seg[0] === "intercept" && seg[1] === "history" && seg.length === 3) {
     const row = mockInterceptHistory.find((r) => r.id === Number(seg[2]));
-    if (!row) throw new Error("承認記録が存在しません");
+    if (!row) throw new Error("Approval record not found");
     return { ...row, audit: mockInterceptDetails[row.id] ?? null };
   }
   if (seg[0] === "intercept" && seg[1] === "pending" && seg.length === 3 && m === "GET")
@@ -2448,25 +2855,50 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/intercept/history" || (seg[0] === "intercept" && seg[1] === "task")) {
     const status = q.get("status") || "";
     const decisionSource = q.get("decision_source") || "";
-    if (status && !["pending", "allowed", "denied", "timeout"].includes(status)) throw new Error("無効な承認状態です");
-    if (decisionSource && !["model", "rule", "unknown"].includes(decisionSource)) throw new Error("無効な判定元です");
+    const search = (q.get("q") || "").trim();
+    const from = q.get("from") || "";
+    const to = q.get("to") || "";
+    if (status && !["pending", "allowed", "denied", "timeout"].includes(status))
+      throw new Error("Invalid approval status");
+    if (decisionSource && !["model", "rule", "manual", "unknown"].includes(decisionSource))
+      throw new Error("Invalid decision source");
+    if ([...search].length > 200) throw new Error("Search keywords cannot exceed 200 characters");
+    if (search.startsWith("#") && !/^#[1-9]\d*$/.test(search))
+      throw new Error("The approval ID must be # followed by a positive integer");
+    for (const value of [from, to]) {
+      if (value && !/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error("The date must be YYYY-MM-DD");
+    }
+    if (from && to && from > to) throw new Error("The start date cannot be later than the end date");
     const filtered = mockInterceptHistory.filter((row) => {
-      const source =
-        row.decision_source || (row.rule_id ? "rule" : row.reason?.startsWith("[模型]") ? "model" : "unknown");
+      let source = row.decision_source;
+      if (!source) {
+        if (row.rule_id) source = "rule";
+        else if (row.reason && /^\[(?:Model|模型)\]/.test(row.reason)) source = "model";
+        else source = "unknown";
+      }
+      const haystack = JSON.stringify({ ...row, audit: mockInterceptDetails[row.id] ?? null }).toLowerCase();
+      const day = row.created_at.slice(0, 10);
       return (
         (seg[1] !== "task" || row.task_id === decodeURIComponent(seg[2])) &&
         (!status || row.status === status) &&
-        (!decisionSource || source === decisionSource)
+        (!decisionSource || source === decisionSource) &&
+        (!from || day >= from) &&
+        (!to || day <= to) &&
+        (!search ||
+          (search.startsWith("#") ? row.id === Number(search.slice(1)) : haystack.includes(search.toLowerCase())))
       );
     });
-    if (!q.has("page") && !q.has("size") && !status && !decisionSource)
-      return { items: filtered, total: filtered.length };
+    if (!q.has("page") && !q.has("size") && !status && !decisionSource && !search && !from && !to) {
+      const capped = filtered.slice(0, 200);
+      return { items: capped, total: capped.length };
+    }
     const page = Math.max(1, Number(q.get("page")) || 1);
     const size = Math.min(100, Math.max(1, Number(q.get("size")) || 20));
     const offset = (page - 1) * size;
     return {
       items: filtered.slice(offset, offset + size),
       total: filtered.length,
+      has_more: offset + size < filtered.length,
       page,
       page_size: size,
     };
@@ -2478,9 +2910,12 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       profile_id: 0,
       prompt: "",
       timeout_seconds: 15,
-      fail_action: "allow",
+      retry_count: 3,
+      retry_interval_ms: 1000,
+      fail_action: "ask",
       ask_timeout_seconds: 300,
       ask_timeout_action: "deny",
+      incomplete_script_action: "model",
     };
   if (path === "/intercept/judge" && m === "PUT") return { ok: true };
   if (path === "/intercept/judge/usage" && m === "GET")
@@ -2493,20 +2928,52 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       daily: [],
     };
 
-  // ── サイド質問（/btw）。demo にはサイド質問のセッションが無い ──
-  // 明示的に当てる必要がある。パスが s で終わると、下の読み取りフォールバックが集合と判定して [] を返し、items が undefined になる。
+  // ── side question (/btw): the demo has no side conversation ──
+  // Must be matched explicitly: a path ending in s would be judged a collection by the read fallback and return [], leaving items undefined.
   if (seg.at(-1) === "side-questions") {
-    if (m === "GET") return { items: [], current: null, next_cursor: 0, snapshot: null };
-    if (m === "POST") throw new Error("デモモードではサイド質問に対応していません");
+    if (m === "GET") {
+      if (seg[0] === "intercept" && seg[1] === "history") {
+        return {
+          items: [],
+          current: null,
+          next_cursor: 0,
+          snapshot: {
+            captured_at: new Date().toISOString(),
+            model: { model: "demo-review", name: "Review model", format: "openai", profile_id: 1 },
+            available: true,
+            reason: "",
+          },
+        };
+      }
+      return { items: [], current: null, next_cursor: 0, snapshot: null };
+    }
+    if (m === "POST" && seg[0] === "intercept" && seg[1] === "history") {
+      return {
+        id: `approval-btw-${Date.now()}`,
+        ordinal: Date.now(),
+        client_request_id: b.client_request_id,
+        question: b.question,
+        answer:
+          "Demo mode: this side answer is based on the command, user message and script snapshot in the current approval record.",
+        status: "completed",
+        model: { model: "demo-review", name: "Review model", format: "openai", profile_id: 1 },
+        snapshot_at: new Date().toISOString(),
+        created_at: new Date().toISOString(),
+        sequence: 1,
+      };
+    }
+    if (m === "POST") throw new Error("Demo mode does not support side questions");
   }
 
-  // ── 書き込みのフォールバック。成功させるが保存しない ──
+  // ── write fallback: succeed without persisting ──
   if (["POST", "PUT", "PATCH", "DELETE"].includes(m)) return { ok: true };
 
-  // ── 読み取りのフォールバック。集合は []、それ以外は {} ──
+  // ── read fallback: [] for collections, {} otherwise ──
   return /(\/(tasks|profiles|conversations|rules|history|projects|tokens|agents|servers|skills|tools|findings|intents)s?$)|s$/.test(
     path,
   )
     ? []
     : {};
 }
+
+export { mockTaskFileURL } from "./task-files";

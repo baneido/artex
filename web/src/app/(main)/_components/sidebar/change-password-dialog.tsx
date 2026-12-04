@@ -2,6 +2,7 @@
 
 import * as React from "react";
 
+import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -15,6 +16,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { localizedError } from "@/i18n/errors";
 import { api } from "@/lib/api";
 
 export function ChangePasswordDialog({
@@ -24,6 +26,7 @@ export function ChangePasswordDialog({
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
 }) {
+  const { t } = useTranslation();
   const [oldPassword, setOldPassword] = React.useState("");
   const [newPassword, setNewPassword] = React.useState("");
   const [confirmPassword, setConfirmPassword] = React.useState("");
@@ -41,21 +44,21 @@ export function ChangePasswordDialog({
   function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!oldPassword || !newPassword) {
-      toast.error("現在のパスワードと新しいパスワードを入力してください");
+      toast.error(t("account.passwordRequired"));
       return;
     }
     if (newPassword !== confirmPassword) {
-      toast.error("入力した新しいパスワードが一致しません");
+      toast.error(t("account.passwordMismatch"));
       return;
     }
     setSaving(true);
     api
       .changePassword(oldPassword, newPassword)
       .then(() => {
-        toast.success("パスワードを変更しました");
+        toast.success(t("account.passwordChanged"));
         onOpenChange(false);
       })
-      .catch((err) => toast.error(`変更に失敗しました：${(err as Error).message}`))
+      .catch((err) => toast.error(t("account.changeFailed", { message: localizedError(err, t) })))
       .finally(() => setSaving(false));
   }
 
@@ -64,16 +67,15 @@ export function ChangePasswordDialog({
       <DialogContent className="sm:max-w-md">
         <form onSubmit={submit}>
           <DialogHeader>
-            <DialogTitle>パスワードを変更</DialogTitle>
+            <DialogTitle>{t("account.changePassword")}</DialogTitle>
             <DialogDescription>
-              ユーザー名は <b>ARTEX</b>
-              で固定です。先に現在のパスワードを入力して確認します。変更後も、発行済みのログイン token
-              は期限切れまで有効です。
+              {t("account.usernameFixed")} <b>ARTEX</b>
+              {t("account.tokenNotice")}
             </DialogDescription>
           </DialogHeader>
           <div className="flex flex-col gap-3 py-4">
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="cp-old">現在のパスワード</Label>
+              <Label htmlFor="cp-old">{t("account.currentPassword")}</Label>
               <Input
                 id="cp-old"
                 type="password"
@@ -84,7 +86,7 @@ export function ChangePasswordDialog({
               />
             </div>
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="cp-new">新しいパスワード</Label>
+              <Label htmlFor="cp-new">{t("account.newPassword")}</Label>
               <Input
                 id="cp-new"
                 type="password"
@@ -95,7 +97,7 @@ export function ChangePasswordDialog({
               />
             </div>
             <div className="flex flex-col gap-1.5">
-              <Label htmlFor="cp-confirm">新しいパスワード（確認）</Label>
+              <Label htmlFor="cp-confirm">{t("account.confirmNewPassword")}</Label>
               <Input
                 id="cp-confirm"
                 type="password"
@@ -108,10 +110,10 @@ export function ChangePasswordDialog({
           </div>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>
-              キャンセル
+              {t("common.cancel")}
             </Button>
             <Button type="submit" disabled={saving}>
-              {saving ? "変更中…" : "変更を確定"}
+              {saving ? t("account.changing") : t("account.confirmChange")}
             </Button>
           </DialogFooter>
         </form>

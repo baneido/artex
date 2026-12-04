@@ -15,7 +15,7 @@ func retestDB(t *testing.T) (*DB, int64) {
 	if err != nil {
 		t.Fatalf("open test database: %v", err)
 	}
-	fid, err := d.AddFinding(0, 0, "retest-test", "テストの脆弱性", "high", "original summary", "original evidence", "worker", nil)
+	fid, err := d.AddFinding(0, 0, "retest-test", "test finding", "high", "original summary", "original evidence", "worker", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func TestRetestAtomicDeduplicationAndHistory(t *testing.T) {
 	ids := make([]int64, 0, 8)
 	for range 8 {
 		wg.Go(func() {
-			r, c, created, err := d.CreateFindingRetest(t.Context(), fid, "  修正版 v2  ")
+			r, c, created, err := d.CreateFindingRetest(t.Context(), fid, "  fixed version v2  ")
 			if err != nil {
 				t.Error(err)
 				return
@@ -92,7 +92,7 @@ func TestRetestAtomicDeduplicationAndHistory(t *testing.T) {
 		t.Fatal("unscoped write accepted", err)
 	}
 	for range 2 {
-		if err := d.RecordFindingRetestResult(ctx, *r.ConversationID, "fixed", "修正の検証は通りました", "正常な対照は使えます。元の発動条件は失効しました"); err != nil {
+		if err := d.RecordFindingRetestResult(ctx, *r.ConversationID, "fixed", "fix verified", "the normal control works; the original trigger condition no longer fires"); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -76,7 +76,7 @@ type Node struct {
 	Origin        string          `json:"origin,omitempty"`
 	Owner         string          `json:"owner,omitempty"`
 	BlockedReason string          `json:"blocked_reason,omitempty"`
-	DeleteReason  string          `json:"delete_reason,omitempty"` // インテントを論理削除したとき（state='deleted'）だけ空でない
+	DeleteReason  string          `json:"delete_reason,omitempty"` // non-empty only when an intent is soft-deleted (state='deleted')
 	Anchors       []int64         `json:"anchors,omitempty"`
 	CreatedAt     time.Time       `json:"created_at"`
 	SourceTaskID  int64           `json:"source_task_id,omitempty"`
@@ -284,7 +284,7 @@ func (s *ExplorationStore) UpdateGoalPayload(id int64, text, vulnclass string) e
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("目標が存在しません")
+		return fmt.Errorf("goal not found")
 	}
 	return nil
 }
@@ -299,7 +299,7 @@ func (s *ExplorationStore) DeleteGoal(id int64) error {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("目標が存在しません")
+		return fmt.Errorf("goal not found")
 	}
 	return nil
 }
@@ -322,7 +322,7 @@ WHERE exploration_id=$1 AND kind='intent' AND state='running'`, s.expID)
 // ReopenIntent flips ONE not-successfully-finished intent (blocked/exhausted/stopped)
 // back to 'open' so a worker re-claims it (graph writes it already produced stay).
 // The worker resumes from its prior LLM transcript instead of restarting from scratch.
-// done/open/running are left untouched. Returns whether a row changed. Used by "再実行".
+// done/open/running are left untouched. Returns whether a row changed. Used by "Rerun".
 func (s *ExplorationStore) ReopenIntent(id int64) (bool, error) {
 	res, err := s.db.Exec(`UPDATE exploration_nodes
 SET state='open', completed_at=NULL, blocked_reason=NULL
@@ -382,10 +382,10 @@ type IntentCleanup struct {
 	Activities int64 `json:"activities"`
 }
 
-// SoftDeleteIntent は、受け取り待ち・実行中・一時停止のインテントを論理削除する。state='deleted' にし、
-// ユーザーが記入した削除理由を delete_reason に記録する。インテントノードと、その成果・系譜は残す
-// （旧実装のように図へ fact を 1 件足すことはしない）。削除前のインテントの summary を返し、planner の通知に使う。
-// 副セッションは削除状態と一緒に片付ける。呼び出し側は、実行中の worker を先に止め、その後の書き込みを避ける。
+// SoftDeleteIntent soft-deletes an open/running/paused intent: it sets state='deleted' and stores the user-supplied
+// deletion reason in the delete_reason field, keeping the intent node and all of its outputs/lineage (no longer hanging a separate
+// fact on the graph as the old implementation did). Returns the intent's pre-deletion summary for the planner notification. Side conversations are cleaned up along with the deleted state.
+// The caller must stop the running worker first to prevent its later writes.
 func (s *ExplorationStore) SoftDeleteIntent(id int64, reason string) (string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -411,7 +411,7 @@ func (s *ExplorationStore) SoftDeleteIntent(id int64, reason string) (string, er
 		WHERE id=$1 AND exploration_id=$2`, id, s.expID, reason); err != nil {
 		return "", err
 	}
-	// 主インテントの監査軌跡は残す。副質問セッションは削除状態と同時に片付ける（遅延スナップショットはそれを拒否する）。
+	// The main intent's audit trail is kept, but side Q&A conversations are cleaned up atomically with the deleted state (a late snapshot will reject it).
 	if _, err := tx.Exec(`DELETE FROM side_question_sessions WHERE intent_id=$1`, id); err != nil {
 		return "", err
 	}
@@ -425,15 +425,12 @@ func (s *ExplorationStore) SoftDeleteIntent(id int64, reason string) (string, er
 	return summary, tx.Commit()
 }
 
-// CancelIntent はインテントを物理削除する。あわせて「そのインテントだけが支えている」独占の子孫ノードも消す。
-// 対象は、そのインテントから yields/derived_from を下へ辿れ、かつすべての親ノード
-// （そのノードへ向かう辺の源）が削除集合に入っているノードである。
-// goal と origin fact は消さない。削除集合の外のインテントや digest からも参照される共有ノードも残す。
-// ほかの枝を壊したり、切れ目を作ったりしないためである。
-// 消す各 intent は、先に token rollup（不可逆の計量を残す）をしてから activity と副セッションを片付ける。
-// 消す finding は、先に findings 表の行を消す（node_id の FK は ON DELETE SET NULL なので、残すと孤児になる）。
-// 辺はノードの CASCADE で片付く。片付け全体は 1 つのトランザクションに収める。
-// 呼び出し側は、実行中の worker を先に止め、その後の書き込みを防ぐ。
+// CancelIntent physically deletes an intent together with all exclusive descendant nodes "supported only by that intent" - nodes reachable downward from the intent along
+// yields/derived_from whose parents (the sources of every edge pointing at them) all fall inside the deletion set.
+// The goal and origin facts are never deleted; shared nodes still referenced by intents/digests outside the deletion set are kept too, so as not to break
+// other branches or leave dangling links. Each deleted intent first gets a token rollup (preserving irreversible metering) and has its activity
+// and side conversations cleaned up; each deleted finding first has its findings table row deleted (the node_id FK is ON DELETE SET NULL, otherwise an orphan remains).
+// Edges are cleaned up by CASCADE with the nodes, and the whole cleanup stays inside one transaction. The caller must stop the running worker first to prevent its later writes.
 func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 	var out IntentCleanup
 	tx, err := s.db.Begin()
@@ -442,8 +439,8 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 	}
 	defer tx.Rollback()
 
-	// インテント行をロックして存在を確認する（冪等。既に消えていれば not found）。状態は検証しない。物理削除はどの状態でも成立する。
-	// running の worker は呼び出し側が先に止める。
+	// Lock the intent row to confirm it exists (idempotent: not found if already deleted). The state is not checked - a hard delete is valid in any state,
+	// and a running worker is stopped by the caller first.
 	if err := tx.QueryRow(`SELECT 1 FROM exploration_nodes
 		WHERE id=$1 AND exploration_id=$2 AND kind='intent' FOR UPDATE`, id, s.expID).Scan(new(int)); err != nil {
 		if err == sql.ErrNoRows {
@@ -452,7 +449,7 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 		return out, err
 	}
 
-	// 全図のノード（protected の判定）と辺（下方向の到達と親集合の計算）を読み込む。実タスクの図は小さい。
+	// Load the whole graph's nodes (to determine protected) and edges (to compute downward reachability + parent sets). Graphs are small for real tasks.
 	kind := map[int64]string{}
 	protected := map[int64]bool{}
 	nrows, err := tx.Query(`SELECT id, kind, state FROM exploration_nodes WHERE exploration_id=$1`, s.expID)
@@ -468,7 +465,7 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 		}
 		kind[nid] = k
 		if k == KindGoal || (k == KindFact && st == StateOrigin) {
-			protected[nid] = true // 目標とタスク根の事実は、インテント削除に追随して消えない
+			protected[nid] = true // the goal and the task's root facts are never deleted along with an intent
 		}
 	}
 	nrows.Close()
@@ -476,8 +473,8 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 		return out, err
 	}
 
-	parentsOf := map[int64][]int64{} // dst -> そこへ向かうすべての辺の src（任意の rel。covers を含む。digest に覆われたメンバーは digest を親に持つので残る）
-	downOf := map[int64][]int64{}    // src -> yields/derived_from に沿った下方向の隣
+	parentsOf := map[int64][]int64{} // dst -> the src of every edge pointing at it (any rel, including covers: members covered by a digest thus have a digest parent and are kept)
+	downOf := map[int64][]int64{}    // src -> downward neighbors along yields/derived_from
 	erows, err := tx.Query(`SELECT src_id, rel, dst_id FROM exploration_edges WHERE exploration_id=$1`, s.expID)
 	if err != nil {
 		return out, err
@@ -499,8 +496,8 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 		return out, err
 	}
 
-	// 独占カスケード。インテントから下へ広げる。ノードが削除集合に入るのは、保護されておらず、かつ親がすべて既に集合内にあるときだけである
-	// （消すノードを経由する以外の入り方が無い）。不動点まで繰り返す。
+	// Exclusive cascade: expand downward from the intent; a node enters the deletion set if and only if it is not protected and every one of its parents is already in the set
+	// (i.e. it has no way in other than through deleted nodes). Iterate to a fixed point.
 	del := map[int64]bool{id: true}
 	for changed := true; changed; {
 		changed = false
@@ -524,7 +521,7 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 		}
 	}
 
-	// 種別ごとに分ける。
+	// Bucket by kind.
 	var ids, intentIDs, findingIDs []int64
 	for nid := range del {
 		ids = append(ids, nid)
@@ -540,8 +537,8 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 		}
 	}
 
-	// 消す各インテントは、token rollup（不可逆の計量を残す）のあと activity を消す。rollup 行の node_id は NULL で、
-	// 下の node_id 単位の削除には当たらない。
+	// For each deleted intent: token rollup (preserving irreversible metering), then clear activity. Rollup rows have node_id NULL
+	// and are not hit by the node_id-based deletion below.
 	for _, iid := range intentIDs {
 		tokenBuckets, err := intentTokenRollup(tx, s.expID, iid)
 		if err != nil {
@@ -564,7 +561,7 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 				exploration_id, worker, kind, summary, metadata,
 				input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at)
 				VALUES ($1,'token-ledger','result',$2,$3,$4,$5,$6,$7,$8)`,
-				s.expID, fmt.Sprintf("キャンセルしたインテント #%d の Token 計量です", iid), metadata,
+				s.expID, fmt.Sprintf("Token usage of cancelled intent #%d", iid), metadata,
 				bucket.Usage.InputTokens, bucket.Usage.OutputTokens,
 				bucket.Usage.CacheReadTokens, bucket.Usage.CacheWriteTokens, bucket.Day); err != nil {
 				return out, err
@@ -575,14 +572,14 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 		}
 	}
 
-	// finding ノードを消す前に findings 表の行を消す（残すと node_id=NULL の孤児になる）。
+	// Delete the findings table rows before deleting finding nodes (otherwise orphans with node_id=NULL remain).
 	for _, fid := range findingIDs {
 		if _, err := tx.Exec(`DELETE FROM findings WHERE node_id=$1`, fid); err != nil {
 			return out, err
 		}
 	}
 
-	// ノードを消す（辺は CASCADE で片付く）。1 件ずつ消し、行数を照合して並行変更を防ぐ。
+	// Delete the nodes (edges are cleaned up by CASCADE). Delete one by one and check row counts to guard against concurrent changes.
 	var removed int64
 	for _, nid := range ids {
 		res, err := tx.Exec(`DELETE FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, nid, s.expID)
@@ -852,7 +849,7 @@ type NodeFilter struct {
 }
 
 // NodesPage returns one 1-based page of this exploration's nodes plus the total
-// matching count. The 速報ボード reads the graph as a time series, so it pages in SQL
+// matching count. The broadcast board reads the graph as a time series, so it pages in SQL
 // rather than pulling the whole graph like Nodes does. Ordering is by id, which
 // is BIGSERIAL and therefore creation order — stable when several nodes share a
 // created_at second.
@@ -887,7 +884,7 @@ func (s *ExplorationStore) NodesPage(f NodeFilter, page, size int) ([]*Node, int
 		args = append(args, "%"+q+"%")
 		mark := "$" + fmt.Sprint(len(args))
 		ors := []string{"payload::text ILIKE " + mark, "COALESCE(origin,'') ILIKE " + mark}
-		// 数字だけ（または UI の # 付き、たとえば「#41」）はノード id の完全一致として扱い、そのノードを直接探せるようにする。
+		// A pure number (or the #-prefixed form shown in the UI, e.g. "#41") is matched exactly as a node id, making it easy to jump straight to a node.
 		if idStr := strings.TrimPrefix(q, "#"); idStr != "" {
 			if id, err := strconv.ParseInt(idStr, 10, 64); err == nil {
 				args = append(args, id)
@@ -922,7 +919,7 @@ func (s *ExplorationStore) NodesPage(f NodeFilter, page, size int) ([]*Node, int
 }
 
 // NodesByIDs loads the given nodes of this exploration in id order. Used to
-// resolve the neighbours of a 速報ボード page without fetching the whole graph.
+// resolve the neighbours of a broadcast board page without fetching the whole graph.
 func (s *ExplorationStore) NodesByIDs(ids []int64) ([]*Node, error) {
 	if len(ids) == 0 {
 		return nil, nil
@@ -943,7 +940,7 @@ WHERE exploration_id=$1 AND id IN (`+strings.Join(marks, ",")+`) ORDER BY id`, a
 	return scanNodes(rows)
 }
 
-// EdgesTouching returns every edge with one end among ids — the 速報ボード uses it to
+// EdgesTouching returns every edge with one end among ids — the broadcast board uses it to
 // spell out where a node came from and what it produced.
 func (s *ExplorationStore) EdgesTouching(ids []int64) ([]Edge, error) {
 	if len(ids) == 0 {
@@ -1163,8 +1160,8 @@ WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running'))`, s.e
 }
 
 // HasOpenGoal reports whether this exploration still has any goal in state 'open'.
-// false なら、すべての目標が met/abandoned（またはこのタスクに目標が無い）で、goalless（人手の直接投入）の分岐に入る。
-// planner は止まり、タスクを終えるかどうかは frontier を汲み尽くしたかで決まる。met と abandoned はどちらも「決着済み」と数える。
+// false ⇒ all goals are met/abandoned (or this task has no goal) ⇒ enter the goalless (direct human submission) branch:
+// the planner stops and whether the task ends is decided by whether the frontier is drained. met and abandoned both count as "settled".
 func (s *ExplorationStore) HasOpenGoal() (bool, error) {
 	var exists bool
 	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM exploration_nodes
@@ -1275,7 +1272,7 @@ func (d *DB) TokenTotalsAll() (map[int64]TokenUsage, error) {
 // LastActivityAll returns the unix time of the most recent activity per
 // exploration (exploration_id → max created_at epoch), one query for all tasks.
 // Persisted (unlike Engine.LastActivity's in-memory map), so it survives restarts
-// and gives 終態のタスク a stable "ran until" time for computing run duration.
+// and gives terminal-state tasks a stable last-activity time for history views.
 func (d *DB) LastActivityAll() (map[int64]int64, error) {
 	rows, err := d.Query(`SELECT exploration_id, EXTRACT(EPOCH FROM MAX(created_at))::bigint FROM activity GROUP BY exploration_id`)
 	if err != nil {
@@ -1297,7 +1294,7 @@ func (d *DB) LastActivityAll() (map[int64]int64, error) {
 type GoalCounts struct{ Total, Met int }
 
 // FindingSeverityCounts breaks a task's findings down by severity for the task
-// list (severity が許可リスト外、または空のレコードは、どの区分にも数えない)。
+// list (records whose severity is outside the whitelist or empty are not counted in any bucket).
 type FindingSeverityCounts struct{ Critical, High, Medium, Low int }
 
 // TaskListMetrics contains the aggregates rendered in task lists.
@@ -1305,8 +1302,8 @@ type TaskListMetrics struct {
 	Tokens         TokenUsage
 	LastActivity   int64
 	Goals          GoalCounts
-	RunningIntents int                   // kind='intent' かつ state='running' の件数。実行中の Worker 数
-	Findings       FindingSeverityCounts // findings 表にある、このタスクの脆弱性数（深刻度で区分）
+	RunningIntents int                   // number of rows with kind='intent' and state='running', i.e. the number of running Workers
+	Findings       FindingSeverityCounts // number of this task's findings in the findings table (bucketed by severity)
 }
 
 // TaskListMetricsAll returns list aggregates for every live task in one query.
@@ -1555,7 +1552,7 @@ func (s *ExplorationStore) ActivityListForTerminalIntent(nodeID, sinceID int64, 
 //   - Main == true  → the main-agent session (worker="mainagent") for one segment
 //     (MainSeg; nil/0 = the original segment, which also matches legacy NULL rows).
 //   - Worker != ""  → filter by worker name (Plan = "planner").
-//     Goal Agent の第 0 ラウンドの分解も worker="planner" で保存される。そのため Plan セッションは Goal と Planner の両方を含む。
+//     The Goal Agent's round-0 decomposition is also stored with worker="planner", so the Plan session fully covers Goal+Planner.
 //   - NodeID != nil → a Worker session, filtered by node_id (= intent id).
 //
 // A zero value (all empty) matches the whole task (no session filter).
@@ -1694,7 +1691,7 @@ func (s *ExplorationStore) ActivityMaxID() (int64, error) {
 
 // MainSession is one resettable main-agent conversation segment of a task. Segment 0
 // is the original session (implicit, never stored); further segments are created by
-// "新しいセッションを開始" to start the main agent on a clean transcript while the task's graph,
+// "New session" to start the main agent on a clean transcript while the task's graph,
 // assets and goal stay shared.
 type MainSession struct {
 	Seq       int       `json:"seq"`

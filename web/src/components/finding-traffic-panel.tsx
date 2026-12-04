@@ -1,10 +1,13 @@
 "use client";
-
 import * as React from "react";
+
+import { useRouter } from "next/navigation";
 
 import { ArrowDownIcon, ArrowUpIcon, PlusIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { headersFromReqHead, requestFromEvidence } from "@/components/repeater/repeater-http";
+import { seedFromEvidence } from "@/components/repeater/repeater-store";
 import { TrafficEvidenceViewer } from "@/components/traffic-evidence-viewer";
 import { TrafficPickerDialog } from "@/components/traffic-picker-dialog";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -24,15 +27,16 @@ import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+import { type UITranslate, useUITranslation } from "@/i18n/use-ui-translation";
 import { api } from "@/lib/api";
 import type { FindingTraffic, FindingTrafficBinding, TrafficEvidenceRole } from "@/lib/types";
 
-const ROLES: Record<TrafficEvidenceRole, string> = {
-  baseline: "正常時の比較対象",
-  proof: "脆弱性の証明",
-  verification: "補足検証",
-  supporting: "補助証拠",
-};
+const ROLES = (ui: UITranslate): Record<TrafficEvidenceRole, string> => ({
+  baseline: ui("screen.14a438753ba86e"),
+  proof: ui("screen.aafa576d00d6a8"),
+  verification: ui("screen.5932424b6eabc6"),
+  supporting: ui("screen.e648416509faf7"),
+});
 
 export function FindingTrafficPanel({
   findingId,
@@ -45,10 +49,14 @@ export function FindingTrafficPanel({
   readOnly?: boolean;
   onChanged: () => void;
 }) {
+  const { ui } = useUITranslation();
+
   const [data, setData] = React.useState<FindingTraffic | null>(null);
   const [error, setError] = React.useState("");
   const [adding, setAdding] = React.useState(false);
   const [preview, setPreview] = React.useState<string | null>(null);
+  const router = useRouter();
+  const [repeaterBusy, setRepeaterBusy] = React.useState(false);
   const [editing, setEditing] = React.useState<FindingTrafficBinding | null>(null);
   const [role, setRole] = React.useState<TrafficEvidenceRole>("supporting");
   const [note, setNote] = React.useState("");
@@ -78,7 +86,7 @@ export function FindingTrafficPanel({
       setData(await action());
       setEditing(null);
       onChanged();
-      toast.success("トラフィック証拠を更新しました");
+      toast.success(ui("screen.fb1d74d3ebcbd3"));
     } catch (e) {
       toast.error((e as Error).message);
       setReload((n) => n + 1);
@@ -94,24 +102,63 @@ export function FindingTrafficPanel({
     void mutate(() => api.orderFindingTraffic(findingId, ids, data.version, contextTask));
   }
 
+  async function seedRepeater(bindingId: string) {
+    setRepeaterBusy(true);
+    try {
+      const detail = await api.findingTrafficDetail(findingId, bindingId, contextTask);
+      if (detail.request.binary) toast.info(ui("screen.eb861990fec8a3"));
+      else if (detail.request.truncated) toast.info(ui("screen.428e2bfcf2ec39"));
+      seedFromEvidence(
+        requestFromEvidence(
+          {
+            method: detail.binding.snapshot.method || "GET",
+            url: detail.binding.snapshot.url || "",
+            headersText: headersFromReqHead(detail.binding.snapshot.req_head),
+            body: detail.request.binary ? "" : detail.request.content || "",
+          },
+          detail.binding.snapshot.req_head,
+        ),
+        { findingId, bindingId },
+      );
+      router.push("/function/repeater");
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setRepeaterBusy(false);
+    }
+  }
+
   return (
     <>
       <Card>
         <CardHeader>
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <CardTitle>関連トラフィック {data ? `(${data.bindings.length})` : ""}</CardTitle>
-            {!readOnly ? (
-              <Button variant="outline" size="sm" disabled={!data || busy} onClick={() => setAdding(true)}>
-                <PlusIcon data-icon="inline-start" />
-                トラフィックを紐付け
+            <CardTitle>
+              {ui("screen.a7c31507efd1ff")}
+              {data ? `(${data.bindings.length})` : ""}
+            </CardTitle>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  seedFromEvidence({ method: "GET", url: "", headersText: "", body: "" });
+                  router.push("/function/repeater");
+                }}
+              >
+                {ui("screen.0abca1e1e89934")}
               </Button>
-            ) : (
-              <Badge variant="outline">継承した証拠 · 読み取り専用</Badge>
-            )}
+              {!readOnly ? (
+                <Button variant="outline" size="sm" disabled={!data || busy} onClick={() => setAdding(true)}>
+                  <PlusIcon data-icon="inline-start" />
+                  {ui("screen.1d0dd2ccf47064")}
+                </Button>
+              ) : (
+                <Badge variant="outline">{ui("screen.c94d859ecbaa9b")}</Badge>
+              )}
+            </div>
           </div>
-          <CardDescription>
-            再現手順の順にリクエストとレスポンスを並べます。元のトラフィックを削除しても、紐付け済みの証拠は残ります。
-          </CardDescription>
+          <CardDescription>{ui("screen.876d94e5120d72")}</CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
           {error ? (
@@ -119,7 +166,7 @@ export function FindingTrafficPanel({
               <AlertDescription>
                 {error}
                 <Button variant="link" onClick={() => setReload((n) => n + 1)}>
-                  再試行
+                  {ui("screen.b8784c8dd5636f")}
                 </Button>
               </AlertDescription>
             </Alert>
@@ -129,10 +176,8 @@ export function FindingTrafficPanel({
           ) : data.bindings.length === 0 ? (
             <Empty>
               <EmptyHeader>
-                <EmptyTitle>関連トラフィックはありません</EmptyTitle>
-                <EmptyDescription>
-                  正常時の比較対象、脆弱性の証明、補足検証のリクエストを紐付けできます。
-                </EmptyDescription>
+                <EmptyTitle>{ui("screen.7c5d92ffe8638b")}</EmptyTitle>
+                <EmptyDescription>{ui("screen.d99e38fd85204a")}</EmptyDescription>
               </EmptyHeader>
             </Empty>
           ) : (
@@ -140,28 +185,34 @@ export function FindingTrafficPanel({
               <div key={b.id} className="flex min-w-0 flex-col gap-2 rounded-md border p-3">
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge variant="outline">
-                    {index + 1}. {ROLES[b.role]}
+                    {index + 1}. {ROLES(ui)[b.role]}
                   </Badge>
                   <Badge variant="secondary">
                     {b.snapshot.method} · {b.snapshot.status}
                   </Badge>
-                  <span className="text-xs text-muted-foreground">証拠 #{b.id}</span>
+                  <span className="text-muted-foreground text-xs">
+                    {ui("screen.970888a77651f9")}
+                    {b.id}
+                  </span>
                 </div>
                 <Button
                   variant="link"
-                  className="h-auto justify-start p-0 text-left whitespace-normal"
+                  className="h-auto justify-start whitespace-normal p-0 text-left"
                   onClick={() => setPreview(b.id)}
                 >
                   <span className="break-all font-mono text-xs">{b.snapshot.url}</span>
                 </Button>
-                {b.note ? <p className="text-sm whitespace-pre-wrap">{b.note}</p> : null}
+                {b.note ? <p className="whitespace-pre-wrap text-sm">{b.note}</p> : null}
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs text-muted-foreground">
-                    {new Date(b.snapshot.captured_at * 1000).toLocaleString("zh-CN")}
+                  <span className="text-muted-foreground text-xs">
+                    {new Date(b.snapshot.captured_at * 1000).toLocaleString(ui("screen.91610255157661"))}
                   </span>
                   <div className="flex flex-wrap gap-1">
                     <Button variant="outline" size="sm" onClick={() => setPreview(b.id)}>
-                      メッセージを表示
+                      {ui("screen.5229abe810988c")}
+                    </Button>
+                    <Button variant="outline" size="sm" disabled={repeaterBusy} onClick={() => void seedRepeater(b.id)}>
+                      {ui("screen.f69052b85f5594")}
                     </Button>
                     {!readOnly ? (
                       <>
@@ -175,12 +226,12 @@ export function FindingTrafficPanel({
                             setNote(b.note);
                           }}
                         >
-                          説明を編集
+                          {ui("screen.ed222ef443a962")}
                         </Button>
                         <Button
                           variant="ghost"
                           size="icon-sm"
-                          aria-label={`証拠 ${b.id} を上へ移動`}
+                          aria-label={ui("screen.49463fb3792017", { v0: b.id })}
                           disabled={busy || index === 0}
                           onClick={() => move(index, -1)}
                         >
@@ -189,7 +240,7 @@ export function FindingTrafficPanel({
                         <Button
                           variant="ghost"
                           size="icon-sm"
-                          aria-label={`証拠 ${b.id} を下へ移動`}
+                          aria-label={ui("screen.b066558718adfb", { v0: b.id })}
                           disabled={busy || index === data.bindings.length - 1}
                           onClick={() => move(index, 1)}
                         >
@@ -203,7 +254,7 @@ export function FindingTrafficPanel({
                             void mutate(() => api.removeFindingTraffic(findingId, b.id, data.version, contextTask))
                           }
                         >
-                          紐付けを解除
+                          {ui("screen.fb3f6cc3047de5")}
                         </Button>
                       </>
                     ) : null}
@@ -240,19 +291,19 @@ export function FindingTrafficPanel({
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>トラフィック証拠を編集</DialogTitle>
-            <DialogDescription>このリクエスト/レスポンスが脆弱性の結論をどう裏付けるかを説明します。</DialogDescription>
+            <DialogTitle>{ui("screen.c44583d51ef2aa")}</DialogTitle>
+            <DialogDescription>{ui("screen.e7017eabe89907")}</DialogDescription>
           </DialogHeader>
           <FieldGroup>
             <Field>
-              <FieldLabel htmlFor="evidence-role">用途</FieldLabel>
+              <FieldLabel htmlFor="evidence-role">{ui("screen.05b36669c4ad9a")}</FieldLabel>
               <Select value={role} onValueChange={(v) => setRole(v as TrafficEvidenceRole)}>
                 <SelectTrigger id="evidence-role">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectGroup>
-                    {Object.entries(ROLES).map(([value, label]) => (
+                    {Object.entries(ROLES(ui)).map(([value, label]) => (
                       <SelectItem key={value} value={value}>
                         {label}
                       </SelectItem>
@@ -262,13 +313,13 @@ export function FindingTrafficPanel({
               </Select>
             </Field>
             <Field>
-              <FieldLabel htmlFor="evidence-note">証拠の説明</FieldLabel>
+              <FieldLabel htmlFor="evidence-note">{ui("screen.e53e178d0cdf9e")}</FieldLabel>
               <Textarea id="evidence-note" value={note} onChange={(e) => setNote(e.target.value)} />
             </Field>
           </FieldGroup>
           <DialogFooter>
             <Button variant="outline" disabled={busy} onClick={() => setEditing(null)}>
-              キャンセル
+              {ui("screen.2cd0f3be8738a8")}
             </Button>
             <Button
               disabled={busy || !editing || !data}
@@ -279,7 +330,7 @@ export function FindingTrafficPanel({
                   );
               }}
             >
-              説明を保存
+              {ui("screen.46625fcd2a1095")}
             </Button>
           </DialogFooter>
         </DialogContent>

@@ -1,0 +1,24 @@
+name: Feature Request
+description: Suggest a capability, performance improvement, or UX enhancement
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What security-testing workflow or operational problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior, API, CLI, or UI change you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: tradeoffs
+    attributes:
+      label: Security & capability considerations
+      description: Does this change any default guardrails, network bindings, or supply-chain dependencies?

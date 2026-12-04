@@ -14,46 +14,46 @@ import (
 	"time"
 )
 
-// smokeEnv は、スモークテストが起動した子プロセスに Bootstrap をそのまま飛ばさせる。
+// smokeEnv makes a child process launched by the smoke test skip Bootstrap entirely.
 //
-// 厳密には無くても事故にはならない。子プロセスの os.Executable() は artex.new で、導かれる
-// パスはすべて .new 接頭辞が付き、本当のアップデートファイルには触れない。ただしこの偶然に依存するのは脆い。
-// 明示的に短絡した方が一目で分かり、子プロセスの無駄なディスク探索も省ける。
+// Strictly speaking nothing breaks without it: the child's os.Executable() is artex.new, so every derived
+// path carries the .new prefix and cannot touch the real upgrade files. But relying on that coincidence is too fragile;
+// an explicit short-circuit is obvious at a glance and also saves the child a pointless disk probe.
 const smokeEnv = "ARTEX_SELFUPDATE_SMOKE"
 
-// Action は Bootstrap が main に渡す指示だ。
+// Action is Bootstrap's instruction to main.
 type Action int
 
 const (
-	// Continue: 通常どおり server を起動する。
+	// Continue: start the server as usual.
 	Continue Action = iota
-	// Restart: すぐに ExitRestart で終了し、守護スクリプトに再起動させる。
+	// Restart: exit immediately with ExitRestart so the supervisor script relaunches the process.
 	Restart
 )
 
-// State は今回の起動時のアップデート状態で、/api/update/check がフロントへ
-// 「前回のアップデートは成功したか、ロールバックされたか」をそのまま伝える。
+// State describes the upgrade state at this start, so /api/update/check can truthfully tell the frontend
+// "whether the last upgrade succeeded or was rolled back".
 type State struct {
-	Pending     bool   // 入れ替え後、安定をまだ確認していない
-	RolledBack  bool   // 今回の起動で自動ロールバックを実行した直後
-	FailedStage bool   // 一時ファイルの検証またはスモークが通らず、破棄した
-	Detail      string // ユーザー向けの 1 文の説明
+	Pending     bool   // swapped but not yet confirmed stable
+	RolledBack  bool   // an automatic rollback was just performed at this start
+	FailedStage bool   // the staged file failed verification/smoke test and was discarded
+	Detail      string // one-sentence user-facing explanation
 }
 
-// Bootstrap は main のいちばん最初に動く。ポート待ちやデータベースを開くより前に呼ぶ。
+// Bootstrap runs at the very beginning of main and must be called before listening on any port or opening the database.
 //
-// 3 つの局面:
+// Three situations:
 //
-//	① 一時ファイル artex.new がある → 検証とスモーク。通れば入れ替えて再起動を要求する。通らなければ破棄し、旧版を動かし続ける
-//	② 印のファイルだけが残る → 入れ替え直後なので、試行を 1 回積む。連続失敗が回数に達したらロールバックする
-//	③ 何も無い → 通常起動
+//	① a staged artex.new exists → verify + smoke test; on success swap and request a restart, otherwise discard it and keep running the old version
+//	② only the marker remains   → the swap just happened; count one attempt, and roll back after enough consecutive failures
+//	③ nothing at all            → normal start
 func Bootstrap() (Action, State) {
 	if os.Getenv(smokeEnv) != "" {
 		return Continue, State{}
 	}
 	p, err := ResolvePaths()
 	if err != nil {
-		log.Printf("[update] 自前準備を飛ばします: %v", err)
+		log.Printf("[update] skipping bootstrap: %v", err)
 		return Continue, State{}
 	}
 
@@ -68,72 +68,72 @@ func Bootstrap() (Action, State) {
 	return confirmOrRollback(p, m)
 }
 
-// applyStaged は「一時ファイルがある」局面を扱う。検証が通れば入れ替え、失敗すれば破棄する。
+// applyStaged handles the "a staged file exists" situation: swap if verification passes, discard on failure.
 //
-// ここがアップデート経路で実行ファイルを上書きする唯一の場所で、最後の門でもある。スモークテストは
-// ダウンロードの破損、アーキテクチャの選び間違い、動的リンクの欠落を止める。動かないバイナリを通すと、
-// 守護スクリプトは休まず繰り返し起動し、Go のコードは走る機会が無く、自動ロールバックも始められない。
+// This is the only place in the whole upgrade chain that overwrites the executable, and it is also the last gate: the smoke test stops
+// problems such as a corrupted download, the wrong architecture, or missing dynamic libraries. Once a binary that cannot run is let through,
+// the supervisor script relaunches it tirelessly while the Go code never gets a chance to run, so automatic rollback is out of the question.
 func applyStaged(p Paths) (Action, State) {
 	m, _ := readMarker(p.Marker)
 
 	if err := verifyStaged(p); err != nil {
-		log.Printf("[update] 一時保存した新しいバージョンは検証を通らなかったので破棄し、現在のバージョンを動かし続けます: %v", err)
+		log.Printf("[update] the staged new version failed verification and was discarded; continuing with the current version: %v", err)
 		cleanStaged(p)
 		_ = os.Remove(p.Marker)
-		return Continue, State{FailedStage: true, Detail: "新しいバージョンの検証に失敗したので、破棄しました: " + err.Error()}
+		return Continue, State{FailedStage: true, Detail: "New version failed verification and was discarded: " + err.Error()}
 	}
 
 	if err := swap(p); err != nil {
-		log.Printf("[update] 入れ替えに失敗したので、現在のバージョンを動かし続けます: %v", err)
+		log.Printf("[update] swap failed; continuing with the current version: %v", err)
 		cleanStaged(p)
 		_ = os.Remove(p.Marker)
-		return Continue, State{FailedStage: true, Detail: "入れ替えに失敗しました: " + err.Error()}
+		return Continue, State{FailedStage: true, Detail: "Swap failed: " + err.Error()}
 	}
 
-	// 入れ替えは成功した。印は残し、次の起動（動くのは新版）が安定を確認する。
+	// Swap succeeded. Keep the marker and let the next start (which runs the new version) confirm whether it is stable.
 	m.Attempts = 0
 	if m.StagedAt == 0 {
 		m.StagedAt = time.Now().Unix()
 	}
 	if err := writeMarker(p.Marker, m); err != nil {
-		log.Printf("[update] アップデートの印を書き込めませんでした（自動ロールバックができなくなります）: %v", err)
+		log.Printf("[update] failed to write the upgrade marker (automatic rollback is lost): %v", err)
 	}
-	log.Printf("[update] %s へ入れ替えました。再起動のため終了します（exit %d）", orUnknown(m.To), ExitRestart)
+	log.Printf("[update] swapped to %s; exiting to restart (exit %d)", orUnknown(m.To), ExitRestart)
 	return Restart, State{Pending: true}
 }
 
-// confirmOrRollback は「入れ替え後の起動」を扱う。試行回数を積み、上限を超えたら旧版を戻す。
+// confirmOrRollback handles "a start after a swap": count the attempts and swap the old version back in once the limit is exceeded.
 //
-// カウントが増えるのは Go のコードが動き始めてからなので、覆うのは「実行はできるが初期化で落ちる」
-// 障害だ（設定の非互換、ポートの占有、DB マイグレーションの失敗）。「そもそも exec できない」は入れ替え前の
-// スモークテストが止める。両方が揃って完全になる。
+// The counter is only incremented once Go code is running, so it covers failures of the "can execute but crashes during initialization"
+// kind (incompatible config, port already in use, a DB migration blowing up); "cannot exec at all" is stopped by the pre-swap
+// smoke test, and only the two together are complete.
 func confirmOrRollback(p Paths, m marker) (Action, State) {
 	m.Attempts++
 	if m.Attempts > maxAttempts {
 		if err := rollback(p); err != nil {
-			// ロールバックまで失敗したら、これ以上再起動しない。無限再起動になる。印を消し、
-			// プロセスは今の状態で起動する。起動できなければ、ユーザーは少なくともログで理由を見られる。
-			log.Printf("[update] 新しいバージョンは %d 回連続で起動に失敗し、ロールバックも失敗しました: %v", maxAttempts, err)
+			// If even the rollback failed, do not restart again or we would loop forever. Clear the marker and
+			// let the process start in its current state -- if it cannot start, the user can at least see why in the log.
+			log.Printf("[update] the new version failed to start %d times in a row, and the rollback failed: %v", maxAttempts, err)
 			_ = os.Remove(p.Marker)
-			return Continue, State{Detail: "新しいバージョンの起動に失敗し、ロールバックも失敗しました: " + err.Error()}
+			return Continue, State{Detail: "New version failed to start and the rollback failed: " + err.Error()}
 		}
-		log.Printf("[update] 新しいバージョンは %d 回連続で起動に失敗したので %s へロールバックしました。再起動のため終了します（exit %d）",
+		log.Printf("[update] the new version failed to start %d times in a row; rolled back to %s, exiting to restart (exit %d)",
 			maxAttempts, orUnknown(m.From), ExitRestart)
 		_ = os.Remove(p.Marker)
-		return Restart, State{RolledBack: true, Detail: fmt.Sprintf("新しいバージョンの起動に失敗したので、%s へロールバックしました", orUnknown(m.From))}
+		return Restart, State{RolledBack: true, Detail: fmt.Sprintf("New version failed to start; rolled back to %s", orUnknown(m.From))}
 	}
 	if err := writeMarker(p.Marker, m); err != nil {
-		log.Printf("[update] アップデートの印を更新できませんでした: %v", err)
+		log.Printf("[update] failed to update the upgrade marker: %v", err)
 	}
-	log.Printf("[update] 新しいバージョンを起動しています（%d/%d 回目）。安定して動いたあと、アップデートを確定します",
+	log.Printf("[update] new version starting (attempt %d/%d); the upgrade will be confirmed once it runs stably",
 		m.Attempts, maxAttempts)
 	return Continue, State{Pending: true}
 }
 
-// Settle は新しいバージョンが安定して動いたことを確認し、アップデートの印を消す。
+// Settle confirms the new version is running stably and clears the upgrade marker.
 //
-// main が HTTP の待ち受けを始めたあと、遅らせて呼ぶ。この時間を生きて初めて確定する。そうでなければ印は残り、
-// 次の起動で試行回数を積み続け、ロールバックが起きる。
+// main calls it after a delay once the HTTP listener is up: only surviving that long counts; otherwise the marker stays in place
+// and the next start keeps counting attempts until a rollback is triggered.
 func Settle() {
 	p, err := ResolvePaths()
 	if err != nil {
@@ -144,39 +144,39 @@ func Settle() {
 
 func settle(p Paths) {
 	if _, ok := readMarker(p.Marker); !ok {
-		return // アップデート後の起動ではない。することは無い
+		return // not a start after an upgrade; nothing to do
 	}
 	if err := os.Remove(p.Marker); err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Printf("[update] アップデートの印を消せませんでした: %v", err)
+		log.Printf("[update] failed to clear the upgrade marker: %v", err)
 		return
 	}
-	log.Printf("[update] 新しいバージョンは安定して動いています。アップデートは完了です（前のバージョンは %s に残します）", p.Old)
+	log.Printf("[update] the new version is running stably; upgrade complete (previous version kept as %s)", p.Old)
 }
 
-// SettleDelay は「新しいバージョンは生きている」と判定するのに必要な稼働時間だ。
+// SettleDelay is how long the process must run before "the new version survived" is concluded.
 const SettleDelay = 30 * time.Second
 
-// verifyStaged は一時ファイルを検証する。先に SHA256 を照合し、そのあと実際に起動して 1 回動かす。
+// verifyStaged verifies the staged file: first compare the SHA256, then actually launch it once.
 func verifyStaged(p Paths) error {
 	want, err := os.ReadFile(p.Sum)
 	if err != nil {
-		return fmt.Errorf("検証和を読み取れませんでした: %w", err)
+		return fmt.Errorf("read checksum: %w", err)
 	}
 	got, err := fileSHA256(p.New)
 	if err != nil {
-		return fmt.Errorf("検証和を計算できませんでした: %w", err)
+		return fmt.Errorf("compute checksum: %w", err)
 	}
 	if !strings.EqualFold(strings.TrimSpace(string(want)), got) {
-		return errors.New("SHA256 が一致しません（ダウンロードの破損、または改ざん）")
+		return errors.New("SHA256 mismatch (download corrupted or tampered with)")
 	}
 	return smokeTest(p.New)
 }
 
-// smokeTest は -h で新しいバイナリを起動し、現在のシステムで本当に実行できることを確認する。
-// ダウンロードの途中切れ、アーキテクチャの選び間違い（exec format error）、依存の欠落といった一群を止められる。
+// smokeTest launches the new binary with -h to confirm it can really execute on this system.
+// This stops a whole class of problems: truncated downloads, the wrong architecture (exec format error), missing dependencies, and so on.
 func smokeTest(bin string) error {
 	if err := os.Chmod(bin, 0o755); err != nil {
-		return fmt.Errorf("実行権限を付けられませんでした: %w", err)
+		return fmt.Errorf("set executable permission: %w", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -185,90 +185,90 @@ func smokeTest(bin string) error {
 	cmd.Env = append(os.Environ(), smokeEnv+"=1")
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
-		return errors.New("スモークテストがタイムアウトしました（新しいバイナリが応答しません）")
+		return errors.New("smoke test timed out (the new binary did not respond)")
 	}
 	if err != nil {
 		snippet := strings.TrimSpace(string(out))
 		if len(snippet) > 300 {
 			snippet = snippet[:300] + "…"
 		}
-		return fmt.Errorf("スモークテストに失敗しました: %v: %s", err, snippet)
+		return fmt.Errorf("smoke test failed: %v: %s", err, snippet)
 	}
 	return nil
 }
 
-// swap は現在のバイナリを、一時保存した新しいバージョンへ入れ替える。
+// swap replaces the current binary with the staged new version.
 //
-// Unix も Windows も、実行中の実行ファイルの rename は許す（Windows が禁じるのは削除と
-// 上書きで、rename は含まれない）。そのためここではプラットフォームを分けず、自分を先に止める必要も無い。
+// Both Unix and Windows allow renaming a running executable (what Windows forbids is deleting and
+// overwriting; rename is not among them), so no per-platform handling is needed here, nor stopping ourselves first.
 func swap(p Paths) error {
-	// Windows の rename は既存の対象を上書きしない。前回のアップデートが残した .old は先に消す。
+	// A rename on Windows does not overwrite an existing target, so the .old left by the previous upgrade must be removed first.
 	if err := os.Remove(p.Old); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("古いバックアップ %s を消せませんでした: %w", p.Old, err)
+		return fmt.Errorf("remove old backup %s: %w", p.Old, err)
 	}
 	if err := os.Rename(p.Current, p.Old); err != nil {
-		return fmt.Errorf("現在のバージョンをバックアップできませんでした: %w", err)
+		return fmt.Errorf("back up current version: %w", err)
 	}
 	if err := os.Rename(p.New, p.Current); err != nil {
-		// 入れ替えは失敗したが、現在のバージョンは既に移動している。そのまま戻す。戻さないと次回起動に実行ファイルが無い。
+		// The swap failed but the current version has already been moved away; it must be put back as it was, or the next start has no executable.
 		if rerr := os.Rename(p.Old, p.Current); rerr != nil {
-			return fmt.Errorf("新しいバージョンの組み込みに失敗し（%v）、現在のバージョンの復元も失敗しました: %w", err, rerr)
+			return fmt.Errorf("installing the new version failed (%v), and restoring the current version failed: %w", err, rerr)
 		}
-		return fmt.Errorf("新しいバージョンを組み込めませんでした: %w", err)
+		return fmt.Errorf("install new version: %w", err)
 	}
 	_ = os.Remove(p.Sum)
 	return nil
 }
 
-// rollback は、swap がバックアップした旧版を戻す。
+// rollback swaps the old version backed up by swap back in.
 func rollback(p Paths) error {
 	if _, err := os.Stat(p.Old); err != nil {
-		return fmt.Errorf("ロールバックできるバックアップ %s がありません: %w", p.Old, err)
+		return fmt.Errorf("no backup to roll back to %s: %w", p.Old, err)
 	}
-	// 起動できない新版は、消さずに .failed へ移して調査に残す。
+	// Move the new version that cannot start to .failed for troubleshooting instead of deleting it.
 	failed := p.Current + ".failed"
 	_ = os.Remove(failed)
 	if err := os.Rename(p.Current, failed); err != nil {
-		return fmt.Errorf("失敗したバージョンを移動できませんでした: %w", err)
+		return fmt.Errorf("move away the failed version: %w", err)
 	}
 	if err := os.Rename(p.Old, p.Current); err != nil {
-		return fmt.Errorf("旧バージョンを復元できませんでした: %w", err)
+		return fmt.Errorf("restore old version: %w", err)
 	}
 	return nil
 }
 
-// Rollback は /api/update/rollback の実装で、前のバージョンへ自ら戻す。
-// 行うのは入れ替えだけで、再起動は同じく守護スクリプトに任せる（呼び出し側が続けて ExitRestart で終了する）。
+// Rollback implements /api/update/rollback: actively go back to the previous version.
+// It only does the swap; the restart is again left to the supervisor script (the caller then exits with ExitRestart).
 func Rollback() error {
 	p, err := ResolvePaths()
 	if err != nil {
 		return err
 	}
 	if _, err := os.Stat(p.Old); err != nil {
-		return errors.New("ロールバックできる前のバージョンがありません（" + p.Old + " が存在しません）")
+		return errors.New("no previous version to roll back to (" + p.Old + " not found)")
 	}
 	cleanStaged(p)
 	if err := smokeTest(p.Old); err != nil {
-		return fmt.Errorf("前のバージョンを実行できないので、ロールバックは拒否します: %w", err)
+		return fmt.Errorf("previous version cannot be executed; rollback refused: %w", err)
 	}
-	// 現在とバックアップを入れ替える。ロールバックのあと、もう一度戻せる。
+	// Exchange current and backup: after a rollback you can still roll forward again.
 	tmp := p.Current + ".swap"
 	_ = os.Remove(tmp)
 	if err := os.Rename(p.Current, tmp); err != nil {
-		return fmt.Errorf("現在のバージョンを移動できませんでした: %w", err)
+		return fmt.Errorf("move away current version: %w", err)
 	}
 	if err := os.Rename(p.Old, p.Current); err != nil {
 		_ = os.Rename(tmp, p.Current)
-		return fmt.Errorf("前のバージョンを組み込めませんでした: %w", err)
+		return fmt.Errorf("install previous version: %w", err)
 	}
 	if err := os.Rename(tmp, p.Old); err != nil {
-		log.Printf("[update] ロールバック後のバックアップ整理に失敗しました（動作には影響しません）: %v", err)
+		log.Printf("[update] failed to tidy up the backup after rollback (does not affect operation): %v", err)
 	}
 	_ = os.Remove(p.Marker)
 	return nil
 }
 
-// HasBackup は、ロールバックできる前のバージョンがあるかを報告する。フロントがロールバックボタンを出すかの判断に使う。
+// HasBackup reports whether a previous version exists to roll back to, so the frontend can decide whether to show the rollback button.
 func HasBackup() bool {
 	p, err := ResolvePaths()
 	if err != nil {
@@ -293,7 +293,7 @@ func fileSHA256(path string) (string, error) {
 
 func orUnknown(s string) string {
 	if strings.TrimSpace(s) == "" {
-		return "不明なバージョン"
+		return "unknown version"
 	}
 	return s
 }

@@ -103,7 +103,7 @@ func (s *AssetStore) upsertTaskScope(ts TaskScope) error {
 
 // AddAutoScope records the conservative task scope implied by ONE explicitly-inserted
 // asset item (source='auto'). MUST be called only from insertAssets' top-level loop —
-// never from a db-layer side effect (linkHostAssets), so 派生資産が範囲を無分別に広げない。
+// never from a db-layer side effect (linkHostAssets), so derived assets do not blindly widen the scope.
 // Rule: scope granularity follows the asset's own type. taskID<=0 → no-op.
 func (s *AssetStore) AddAutoScope(taskID int64, assetType, domain, rawURL, ip string) error {
 	if taskID <= 0 {
@@ -149,16 +149,16 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 	}
 	ts := TaskScope{TaskID: taskID, Kind: kind, Source: source, Reason: reason}
 	if taskID <= 0 {
-		return ts, fmt.Errorf("task_id が必要です")
+		return ts, fmt.Errorf("task_id is required")
 	}
 	value = strings.TrimSpace(value)
 	if value == "" {
-		return ts, fmt.Errorf("value は空にできません")
+		return ts, fmt.Errorf("value must not be empty")
 	}
 	switch kind {
 	case "company":
 		if s.company == nil {
-			return ts, fmt.Errorf("company store は有効になっていません")
+			return ts, fmt.Errorf("company store not enabled")
 		}
 		var comp *Company
 		var err error
@@ -170,8 +170,26 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 		if err != nil {
 			return ts, err
 		}
+		if source == "agent" {
+			var shared bool
+			if serr := s.db.QueryRow(`SELECT share_global_assets FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&shared); serr != nil {
+				return ts, serr
+			}
+			if !shared {
+				var linked bool
+				if comp != nil {
+					if lerr := s.db.QueryRow(`WITH `+directTaskContextCTE+`
+SELECT EXISTS(SELECT 1 FROM task_scope ts JOIN context_tasks ctx ON ctx.task_id=ts.task_id WHERE ts.kind='company' AND ts.company_id=$2)`, taskID, comp.ID).Scan(&linked); lerr != nil {
+						return ts, lerr
+					}
+				}
+				if !linked {
+					return ts, fmt.Errorf("company %q is not linked to this isolated task (enable share_global_assets or link the company manually)", value)
+				}
+			}
+		}
 		if comp == nil {
-			return ts, fmt.Errorf("company が存在しません: %s（先に list_companies で確認するか、企業を作ってください）", value)
+			return ts, fmt.Errorf("company not found: %s (confirm with list_companies first, or create the company)", value)
 		}
 		ts.CompanyID = &comp.ID
 	case "root_domain":
@@ -181,13 +199,13 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 			root = d
 		}
 		if root == "" {
-			return ts, fmt.Errorf("無効なルートドメインです: %s", value)
+			return ts, fmt.Errorf("invalid root domain: %s", value)
 		}
 		ts.Domain = root
 	case "subdomain":
 		d := DomainKey(stripHostPort(value))
 		if d == "" {
-			return ts, fmt.Errorf("無効なサブドメインです: %s", value)
+			return ts, fmt.Errorf("invalid subdomain: %s", value)
 		}
 		ts.Domain = d
 	case "ip", "cidr":
@@ -199,10 +217,10 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 			ts.Kind = "cidr"
 		}
 		if v == "" {
-			return ts, fmt.Errorf("無効な ip/cidr です: %s", value)
+			return ts, fmt.Errorf("invalid ip/cidr: %s", value)
 		}
 		if _, _, err := net.ParseCIDR(v); err != nil {
-			return ts, fmt.Errorf("無効な ip/cidr です: %s", value)
+			return ts, fmt.Errorf("invalid ip/cidr: %s", value)
 		}
 		ts.Net = v
 	case "icp", "keyword":
@@ -212,7 +230,7 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 		}
 		ts.Value = parsed.Value
 	default:
-		return ts, fmt.Errorf("未対応の kind です: %s（company/root_domain/subdomain/ip/cidr/icp/keyword）", kind)
+		return ts, fmt.Errorf("unsupported kind: %s (company/root_domain/subdomain/ip/cidr/icp/keyword)", kind)
 	}
 	if err := s.upsertTaskScope(ts); err != nil {
 		return ts, err
@@ -277,12 +295,12 @@ type CoverageByType struct {
 // NOT a precise metric. Denominator = assets matching any active task_scope row;
 // Tested = those anchored to at least one fact node in the exploration.
 type Coverage struct {
-	Enabled     bool             `json:"enabled"`     // 資産カバレッジ機能が開いているか。false のとき残りのフィールドはゼロ値
-	ScopeRows   int              `json:"scope_rows"`  // 0 なら範囲は留めていない
-	Denominator int              `json:"denominator"` // 範囲内の資産数
-	Tested      int              `json:"tested"`      // テスト済み（概数）
-	Pct         *float64         `json:"pct"`         // カバレッジ。分母が 0 のとき null
-	ByType      []CoverageByType `json:"by_type"`     // 資産種別ごとの総数とテスト済み
+	Enabled     bool             `json:"enabled"`     // whether the asset coverage feature is on; when false the other fields are zero values
+	ScopeRows   int              `json:"scope_rows"`  // 0 → scope not anchored
+	Denominator int              `json:"denominator"` // number of assets in scope
+	Tested      int              `json:"tested"`      // tested (approx.)
+	Pct         *float64         `json:"pct"`         // coverage; null when the denominator is 0
+	ByType      []CoverageByType `json:"by_type"`     // total/tested per asset type
 }
 
 // CoverageEnabled reports whether a task has the asset-coverage feature turned on
@@ -300,7 +318,7 @@ func (s *AssetStore) CoverageEnabled(taskID int64) bool {
 }
 
 // task_scope→assets match predicate, reused by the count / by-type / untested queries. $1=taskID.
-const covTargetCTE = `
+const covTargetCTE = directTaskContextCTE + taskAssetVisibilityCTE + `,
 target AS (
   SELECT DISTINCT a.id, a.type,
          COALESCE(a.url, a.domain, a.ip, a.app_name, a.root_domain, '') AS label
@@ -315,6 +333,7 @@ target AS (
          OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
        ))
   )
+  WHERE a.id IN (SELECT id FROM visible_assets)
 ),
 tested AS (
   SELECT DISTINCT ea.asset_id
@@ -381,6 +400,8 @@ type CoverageGraphNode struct {
 	AppName     string `json:"app_name,omitempty"`
 	PageTitle   string `json:"page_title,omitempty"`
 	StatusCode  int    `json:"status_code,omitempty"`
+	Zone        string `json:"zone,omitempty"` // internet|boundary|internal
+	ZoneReason  string `json:"zone_reason,omitempty"`
 }
 
 // CoverageGraphEdge is a child→parent containment link (endpoint→service→
@@ -416,6 +437,45 @@ func hostPortOf(n *CoverageGraphNode) (string, int) {
 	return host, port
 }
 
+// coverageZone assigns a conservative, evidence-based network layer. Public
+// domains and public IPs are internet-facing; services/apps/endpoints with a
+// public host are boundary exposure; private-address assets are internal.
+// Asset kind alone is not sufficient: a public endpoint must not be placed in
+// the internal zone merely because its kind is "endpoint".
+func coverageZone(n *CoverageGraphNode) {
+	if n == nil {
+		return
+	}
+	host := strings.TrimSpace(n.IP)
+	if host == "" {
+		host = strings.TrimSpace(n.Domain)
+	}
+	if host == "" && n.URL != "" {
+		parsed, _, _ := parseURL(normalizeURL(n.URL))
+		host = parsed
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+			n.Zone, n.ZoneReason = "internal", "private, loopback or link-local address"
+			return
+		}
+	}
+	switch n.Kind {
+	case "company", "root_domain", "subdomain":
+		n.Zone, n.ZoneReason = "internet", "public domain or external entry point"
+	case "service", "app", "endpoint":
+		if host != "" {
+			n.Zone, n.ZoneReason = "boundary", "has a reachable domain, IP or URL exposure"
+		} else {
+			n.Zone, n.ZoneReason = "internal", "no public-host evidence found; treated as a business asset"
+		}
+	case "ip":
+		n.Zone, n.ZoneReason = "internet", "IP entry point not identified as a private address"
+	default:
+		n.Zone, n.ZoneReason = "internal", "classified as a business asset by default"
+	}
+}
+
 // BuildCoverageGraph assembles the full coverage graph for a task and its direct
 // read-only sources: every in-scope asset plus connector root domains/companies,
 // with current-or-source fact anchors reflected in Tested. The legacy expID
@@ -447,6 +507,9 @@ ORDER BY a.id`, taskID)
 	companyIDs := map[int64]bool{} // referenced company ids (need a node)
 
 	add := func(n CoverageGraphNode) *CoverageGraphNode {
+		if n.Zone == "" {
+			coverageZone(&n)
+		}
 		if _, ok := byKey[n.Key]; ok {
 			return byKey[n.Key]
 		}
@@ -510,8 +573,8 @@ ORDER BY a.id`, taskID)
 	}
 	for root := range missingRoots {
 		var id, companyID int64
-		err := s.db.QueryRow(`SELECT id, COALESCE(company_id,0) FROM assets
-WHERE type='root_domain' AND domain=$1 LIMIT 1`, root).Scan(&id, &companyID)
+		err := s.db.QueryRow(`WITH `+scopeTargetCTE+` SELECT id, COALESCE(company_id,0) FROM assets
+WHERE type='root_domain' AND domain=$2 AND id IN (SELECT id FROM target) LIMIT 1`, taskID, root).Scan(&id, &companyID)
 		var node CoverageGraphNode
 		if err == nil && id > 0 {
 			node = CoverageGraphNode{Key: assetKey(id), Kind: "root_domain", AssetID: id,
@@ -570,7 +633,12 @@ WHERE type='root_domain' AND domain=$1 LIMIT 1`, root).Scan(&id, &companyID)
 				link(n.Key, companyKey(n.CompanyID))
 			}
 		case "service":
-			link(n.Key, firstOf(subByDomain[n.Domain], ipByAddr[n.IP], rootByDomain[n.RootDomain]))
+			host, _ := hostPortOf(n)
+			link(n.Key, firstOf(
+				subByDomain[n.Domain], subByDomain[host],
+				ipByAddr[n.IP], ipByAddr[host],
+				rootByDomain[n.RootDomain],
+			))
 		case "endpoint":
 			host, port := hostPortOf(n)
 			parent := firstOf(

@@ -1,26 +1,29 @@
-// チャネルのフィールド表と、設定値の解析。
+// Channel field tables and config value parsing helpers.
 //
-// ページと分けているのは、これがビューではなく**データ**だからである。チャネルごとにどのフィールドがあるか、
-// それぞれどのコントロールを使うか、フォームのテキストと設定値（JSON）の双方向変換を書く。
-// ファイルを分けると、チャネルを足すときはここだけを変え、ページ自体は変えなくてよい。
-// チャネル種別の表示名と概要。フロントに置くのは文案だけに効き、バックエンドは知る必要がないから。
+// Split from the page because this is **data**, not a view: it describes which fields
+// each channel has, which control each should use, and the two-way conversion between
+// form text and config values (JSON). Keeping it in a separate file means adding a
+// channel only touches this file; the page itself need not change.
+// Display names and descriptions for channel kinds. They live on the frontend because
+// they only affect copy; the backend need not know about them.
 export const KIND_LABEL: Record<string, string> = {
-  dingtalk: "DingTalk",
-  feishu: "Feishu",
-  wecom: "WeCom",
-  webhook: "汎用 Webhook",
+  dingtalk: "notify.kinds.dingtalk",
+  feishu: "notify.kinds.feishu",
+  wecom: "notify.kinds.wecom",
+  webhook: "notify.kinds.webhook",
   telegram: "Telegram",
-  email: "メール",
+  email: "notify.kinds.email",
 };
 
-// 各チャネルの設定フィールド定義。
+// Config field definitions for each channel.
 //
-// フロントのフィールド表を意図的に残し、バックエンドに schema を配らせない。バックエンドは
-// Validate（必須と形式）だけを担う。UI が要るのはレイアウトとコントロール種別で、見ているものは同じではない。
-// 唯一の結合点は secret_keys である。どのフィールドをパスワード欄にするかはバックエンドが返す。
-// どれが資格情報かはチャネル実装だけが知っている（WeCom は Webhook 全体が資格情報で、
-// DingTalk はその中の secret だけ）。チャネルを足したとき、ここに項目が無いとフォームが空白になるだけで、
-// 黙って失敗はしない（下の hasFields が知らせる）。
+// We deliberately keep a frontend field table instead of having the backend deliver a
+// schema: the backend only handles Validate (required/format), while the UI needs layout
+// and control types — different concerns. The only coupling point is secret_keys: the
+// backend tells us which fields should render as password inputs, because only the
+// channel implementation knows which values count as credentials (the entire WeCom
+// webhook is a credential, while DingTalk's is just one secret). When adding a channel, a
+// missing entry here only leaves the form blank; it never fails silently (hasFields below reports it).
 export type FieldKind = "text" | "password" | "number" | "select" | "textarea" | "switch" | "kv" | "list";
 export interface FieldDef {
   key: string;
@@ -34,66 +37,63 @@ export const CHANNEL_FIELDS: Record<string, FieldDef[]> = {
   dingtalk: [
     {
       key: "webhook",
-      label: "Webhook アドレス",
+      label: "notify.fields.webhook",
       kind: "text",
       placeholder: "https://oapi.dingtalk.com/robot/send?access_token=...",
     },
     {
       key: "secret",
-      label: "署名用シークレット",
+      label: "notify.fields.signingSecret",
       kind: "password",
-      help: "ボットのセキュリティ設定で「署名」を選んだ場合に入力します。「カスタムキーワード」を選んだ場合やセキュリティ設定が無効の場合は空欄にします",
+      help: "notify.fields.dingtalkSecretHelp",
     },
   ],
   feishu: [
     {
       key: "webhook",
-      label: "Webhook アドレス",
+      label: "notify.fields.webhook",
       kind: "text",
       placeholder: "https://open.feishu.cn/open-apis/bot/v2/hook/...",
     },
     {
       key: "secret",
-      label: "署名検証用シークレット",
+      label: "notify.fields.verificationSecret",
       kind: "password",
-      help: "ボットで「署名検証」を有効にしている場合に入力します。それ以外は空欄にします",
+      help: "notify.fields.feishuSecretHelp",
     },
   ],
   wecom: [
     {
       key: "webhook",
-      label: "Webhook アドレス",
+      label: "notify.fields.webhook",
       kind: "text",
       placeholder: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...",
     },
   ],
   webhook: [
-    { key: "url", label: "送信先 URL", kind: "text", placeholder: "https://your-endpoint.example.com/hook" },
+    {
+      key: "url",
+      label: "notify.fields.targetUrl",
+      kind: "text",
+      placeholder: "https://your-endpoint.example.com/hook",
+    },
     {
       key: "method",
-      label: "リクエストメソッド",
+      label: "notify.fields.method",
       kind: "select",
       options: [
-        { value: "POST", label: "POST（リクエストボディあり）" },
-        { value: "PUT", label: "PUT（リクエストボディあり）" },
-        { value: "PATCH", label: "PATCH（リクエストボディあり）" },
-        { value: "GET", label: "GET（リクエストボディなし）" },
+        { value: "POST", label: "notify.fields.post" },
+        { value: "PUT", label: "notify.fields.put" },
+        { value: "PATCH", label: "notify.fields.patch" },
+        { value: "GET", label: "notify.fields.get" },
       ],
     },
-    {
-      key: "headers",
-      label: "カスタムリクエストヘッダー",
-      kind: "kv",
-      help: "1 行に KEY=VALUE。例 Authorization=Bearer xxx",
-    },
+    { key: "headers", label: "notify.fields.headers", kind: "kv", help: "notify.fields.headersHelp" },
     {
       key: "body_template",
-      label: "リクエストボディのテンプレート",
+      label: "notify.fields.bodyTemplate",
       kind: "textarea",
-      help:
-        "空欄の場合は組み込みのデフォルトテンプレートを使います。変数：{{.Title}} {{.Batch}} {{.Count}} {{.HomeURL}} {{.SentAt}}、" +
-        "および range .Items 配下の .Name/.VulnClass/.Severity/.Summary/.Assets/.DetailURL/.StatusLabel。" +
-        "文字列を挿入するときは {{.Xxx}} ではなく {{json .Xxx}} を使ってください。そうしないとタイトル内の引用符で JSON が壊れます。",
+      help: "notify.fields.bodyTemplateHelp",
     },
   ],
   telegram: [
@@ -101,40 +101,35 @@ export const CHANNEL_FIELDS: Record<string, FieldDef[]> = {
     { key: "chat_id", label: "Chat ID", kind: "text", placeholder: "-1001234567890" },
     {
       key: "base_url",
-      label: "API アドレス",
+      label: "notify.fields.apiUrl",
       kind: "text",
       placeholder: "https://api.telegram.org",
-      help: "空欄の場合は公式のアドレスを使います。Bot API のリバースプロキシを自前で用意している場合に入力します",
+      help: "notify.fields.apiUrlHelp",
     },
   ],
   email: [
-    { key: "host", label: "SMTP サーバー", kind: "text", placeholder: "smtp.example.com" },
+    { key: "host", label: "notify.fields.smtpHost", kind: "text", placeholder: "smtp.example.com" },
     {
       key: "port",
-      label: "ポート",
+      label: "notify.fields.port",
       kind: "number",
       placeholder: "587",
-      help: "587 は STARTTLS を使います。465 の場合は「暗黙的 TLS」を有効にしてください",
+      help: "notify.fields.portHelp",
     },
-    { key: "username", label: "アカウント", kind: "text" },
-    { key: "password", label: "パスワード / 認証コード", kind: "password" },
-    { key: "from", label: "送信者", kind: "text", placeholder: "artex@example.com" },
-    { key: "to", label: "受信者", kind: "list", help: "複数のアドレスはカンマで区切ります" },
-    {
-      key: "tls",
-      label: "暗黙的 TLS",
-      kind: "switch",
-      help: "465 ポートでは有効にします。587 では無効のままにします（自動で STARTTLS を使います）",
-    },
+    { key: "username", label: "notify.fields.username", kind: "text" },
+    { key: "password", label: "notify.fields.password", kind: "password" },
+    { key: "from", label: "notify.fields.from", kind: "text", placeholder: "artex@example.com" },
+    { key: "to", label: "notify.fields.to", kind: "list", help: "notify.fields.toHelp" },
+    { key: "tls", label: "notify.fields.tls", kind: "switch", help: "notify.fields.tlsHelp" },
   ],
 };
 
 export const SEVERITY_OPTIONS = [
-  { value: "", label: "制限なし" },
-  { value: "low", label: "低以上" },
-  { value: "medium", label: "中以上" },
-  { value: "high", label: "高以上" },
-  { value: "critical", label: "重大のみ" },
+  { value: "", label: "notify.severity.any" },
+  { value: "low", label: "notify.severity.low" },
+  { value: "medium", label: "notify.severity.medium" },
+  { value: "high", label: "notify.severity.high" },
+  { value: "critical", label: "notify.severity.critical" },
 ];
 
 export type ChannelForm = {
@@ -167,7 +162,7 @@ export const emptyForm = (kind: string): ChannelForm => ({
   onStatusChange: false,
 });
 
-// parseKV は「1行 KEY=VALUE」のテキスト領域を解析する。
+// parseKV parses a "KEY=VALUE per line" textarea.
 export function parseKV(text: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const line of text.split("\n")) {
@@ -178,7 +173,7 @@ export function parseKV(text: string): Record<string, string> {
   }
   return out;
 }
-// parseIDs はカンマか空白で区切った id 一覧を解析する。
+// parseIDs parses a comma/whitespace-separated list of ids.
 export function parseIDs(text: string): number[] {
   return text
     .split(/[\s,，]+/)
@@ -187,7 +182,7 @@ export function parseIDs(text: string): number[] {
     .map((s) => Number(s))
     .filter((n) => Number.isFinite(n) && n > 0);
 }
-// parseKeywords は行かカンマで区切ったキーワード一覧を解析する（脆弱性種別名は空白を含み得るので、行かカンマで切る）。
+// parseKeywords parses a line/comma-separated keyword list (vulnerability class names may contain spaces, so split on lines or commas).
 export function parseKeywords(text: string): string[] {
   return text
     .split(/[\n,，]+/)

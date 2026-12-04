@@ -1,14 +1,29 @@
+// `label` is the display name and a search alias; `alias` is a shorter search alias.
 export const mentionKinds = [
-  { kind: "finding", label: "脆弱性", alias: "finding" },
-  { kind: "asset", label: "資産", alias: "asset" },
-  { kind: "company", label: "企業", alias: "company" },
-  { kind: "endpoint", label: "エンドポイント", alias: "api" },
+  { kind: "finding", label: "Finding", alias: "finding" },
+  { kind: "asset", label: "Asset", alias: "asset" },
+  { kind: "company", label: "Company", alias: "company" },
+  { kind: "endpoint", label: "Endpoint", alias: "api" },
   { kind: "ip", label: "IP", alias: "ip" },
-  { kind: "app", label: "アプリ", alias: "app" },
-  { kind: "root_domain", label: "ルートドメイン", alias: "domain" },
-  { kind: "subdomain", label: "サブドメイン", alias: "subdomain" },
-  { kind: "service", label: "サービス", alias: "service" },
+  { kind: "app", label: "Application", alias: "app" },
+  { kind: "root_domain", label: "Root domain", alias: "domain" },
+  { kind: "subdomain", label: "Subdomain", alias: "subdomain" },
+  { kind: "service", label: "Service", alias: "service" },
 ] as const;
+
+// Token spellings written by earlier builds and still present in saved drafts and
+// conversation history: the Chinese kind names, and the "Domain" kind name.
+const legacyMentionKinds: Record<string, MentionKind> = {
+  漏洞: "finding",
+  资产: "asset",
+  企业: "company",
+  接口: "endpoint",
+  应用: "app",
+  域名: "root_domain",
+  子域名: "subdomain",
+  服务: "service",
+  domain: "root_domain",
+};
 
 export type MentionKind = (typeof mentionKinds)[number]["kind"];
 export interface ChatMention {
@@ -29,34 +44,42 @@ export function activeMention(value: string, caret: number) {
 
 export function mentionSearch(query: string) {
   const text = query.trimStart().toLowerCase();
-  for (const item of mentionKinds) {
-    for (const alias of [item.label.toLowerCase(), item.alias]) {
-      if (text === alias || text.startsWith(`${alias} `) || (/[^a-z]/.test(alias) && text.startsWith(alias))) {
-        return { kind: item.kind, query: query.trimStart().slice(alias.length).trim(), categories: [] };
-      }
+  const aliases = mentionKinds
+    .flatMap((item) =>
+      [...new Set([item.label.toLowerCase(), item.alias, item.kind])].map((alias) => ({ item, alias })),
+    )
+    .sort((a, b) => b.alias.length - a.alias.length);
+  for (const { item, alias } of aliases) {
+    if (text === alias || text.startsWith(`${alias} `)) {
+      return { kind: item.kind, query: query.trimStart().slice(alias.length).trim(), categories: [] };
     }
   }
-  const categories = mentionKinds.filter(
-    (item) => item.label.toLowerCase().startsWith(text) || item.alias.startsWith(text),
+  const categories = mentionKinds.filter((item) =>
+    [item.label.toLowerCase(), item.alias, item.kind].some((alias) => alias.startsWith(text)),
   );
   return { kind: "" as const, query: query.trim(), categories };
 }
 
 export function mentionToken(item: ChatMention) {
-  const kind = mentionKinds.find((entry) => entry.kind === item.kind)?.label ?? "資産";
   const label = item.label
-    .replace(/[[\]]/g, (char) => (char === "[" ? "（" : "）"))
+    .replace(/[[\]]/g, (char) => (char === "[" ? "(" : ")"))
     .replace(/\s+/g, " ")
     .slice(0, 100);
-  return `@[${kind}#${item.id} ${label}]`;
+  // The stored token carries the stable kind, not a display name.
+  return `@[${item.kind}#${item.id} ${label}]`;
 }
 
-export function selectedMentions(value: string) {
-  return [...value.matchAll(/@\[(脆弱性|資産|企業|エンドポイント|ルートドメイン|サブドメイン|アプリ|サービス|IP)#([0-9]+)(?: ([^\]\r\n]*))?\]/g)].map(
-    (match) => ({
+export function selectedMentions(value: string, translate?: (key: string) => string) {
+  const pattern =
+    /@\[(finding|asset|company|endpoint|ip|app|root_domain|domain|subdomain|service|漏洞|资产|企业|接口|应用|域名|子域名|服务)#([0-9]+)(?: ([^\]\r\n]*))?\]/gi;
+  return [...value.matchAll(pattern)].map((match) => {
+    const name = match[1].toLowerCase();
+    const entry = mentionKinds.find((item) => item.kind === (legacyMentionKinds[name] ?? name));
+    const label = translate ? translate(`mention.${entry?.kind ?? "asset"}`) : (entry?.label ?? match[1]);
+    return {
       token: match[0],
-      label: `${match[1]} #${match[2]}${match[3] ? ` · ${match[3]}` : ""}`,
+      label: `${label} #${match[2]}${match[3] ? ` · ${match[3]}` : ""}`,
       start: match.index,
-    }),
-  );
+    };
+  });
 }

@@ -80,18 +80,17 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 		return
 	}
 	if !c.tryStart(ts.ID()) {
-		return // already running, or within cooldown. 派生の最終状態は次のラウンドで揃うので、そこで圧縮する
+		return // already running, or within cooldown — derived state is eventually consistent; compact next round
 	}
 	go func() {
 		defer c.finish(ts.ID())
 		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.maxDur)
 		defer cancel()
-		// 圧縮は素の provider 呼び出し（compress 内で直接 prov.Complete）で、agentcore
-		// のセッションループを通らない。そのため ctx に session id がない。session-id ヘッダで
-		// プロンプトキャッシュやスティッキーなルーティングをするゲートウェイ
-		// （opencode zen は x-opencode-session がないと直接 400）には、そのヘッダが届かない。
-		// ここで探索ごとに安定した id を補う。同一探索の圧縮リクエストはこれを共有し、ヘッダを付けられ、
-		// llmrec がこの呼び出しの token をその探索へ帰属できる（これまでは記録できなかった）。
+		// Compression is a bare provider call (compress calls prov.Complete directly) and does not go through agentcore's
+		// session loop, so there is no session id on ctx; gateways that do prompt caching / sticky routing by a session-id
+		// header (opencode zen returns 400 outright when x-opencode-session is missing) would not receive that header.
+		// Attach an id that is stable per exploration here: all compression requests of the same exploration share it, which both carries the header
+		// and lets llmrec attribute this call's tokens back to the exploration (previously they went unrecorded).
 		bg = transcript.WithSessionID(bg, fmt.Sprintf("exp%d-compactor", ts.ID()))
 		if needMajor {
 			c.major(bg, ts)
@@ -189,7 +188,7 @@ func (c *Compactor) minor(ctx context.Context, ts *db.ExplorationStore) {
 }
 
 // major re-derives the whole grouping from source over ALL eligible-cold nodes
-// (§5.1 ソースへ戻して再圧縮), then reconciles against the active digests by signature:
+// (§5.1 re-compress from source), then reconciles against the active digests by signature:
 // unchanged blocks keep their digest (no LLM), stale digests are superseded, and
 // new/changed blocks are compressed afresh. This is where tiered fragments of one
 // direction merge and where "later became connected" blocks unify (§5.2).
@@ -282,7 +281,7 @@ func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *c
 	}
 }
 
-// generationFor computes a digest's 再圧縮の世代 (§1): 1 for a fresh fold; for a major
+// generationFor computes a digest's re-digest generation (§1): 1 for a fresh fold; for a major
 // merge, max(generation) over the active digests that overlap this block's
 // members, +1.
 func (c *Compactor) generationFor(b block, active []*db.Node) int {
@@ -456,14 +455,14 @@ func nodeConfidence(n *db.Node) string {
 // buildCompressionInput renders the connected sub-graph for the §4 prompt:
 // member nodes (summary + id + kind + state + confidence), the internal blood
 // edges among members, and — for a §3.1 shared-parent group — the anchor parents
-// as context ("共通の親 #p"), which are NOT members.
+// as context ("common parent #p"), which are NOT members.
 func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) string {
 	memberSet := make(map[int64]bool, len(b.Members))
 	for _, m := range b.Members {
 		memberSet[m] = true
 	}
 	var sb strings.Builder
-	sb.WriteString("【メンバーノード（圧縮対象）】：\n")
+	sb.WriteString("[Member nodes (to be compressed)]:\n")
 	for _, m := range b.Members {
 		n := nodeByID[m]
 		kind := "fact"
@@ -486,18 +485,18 @@ func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) s
 	for _, m := range b.Members {
 		for _, to := range g.children[m] {
 			if memberSet[to] {
-				edgeLines = append(edgeLines, fmt.Sprintf("- #%d 産出/派生→ #%d", m, to))
+				edgeLines = append(edgeLines, fmt.Sprintf("- #%d yields/derives→ #%d", m, to))
 			}
 		}
 	}
 	if len(edgeLines) > 0 {
-		sb.WriteString("\n【メンバー間の血縁辺（親→子）】：\n")
+		sb.WriteString("\n[Lineage edges among members (parent→child)]:\n")
 		sort.Strings(edgeLines)
 		sb.WriteString(strings.Join(edgeLines, "\n"))
 		sb.WriteByte('\n')
 	}
 	if len(b.Anchors) > 0 {
-		sb.WriteString("\n【共通の親 / 文脈アンカー（メンバーではない。これらの結果がどのインテントから探られたかを理解するためだけ）】：\n")
+		sb.WriteString("\n[Common parent / context anchor (not members; only used to understand which intent these results were explored from)]:\n")
 		for _, a := range b.Anchors {
 			n := nodeByID[a]
 			state := ""
@@ -531,19 +530,19 @@ func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByI
 }
 
 // compressionSystemPrompt is the §4 body prompt.
-const compressionSystemPrompt = `あなたは、【互いに関連する】探索ノードの一群を圧縮し、総合結論（body）を 1 つ書きます。プランナーが「この一帯で何が分かったか」を素早く把握するためのものです。
+const compressionSystemPrompt = `You are compressing a group of [mutually related] exploration nodes into one synthesized conclusion (the body), so that the Planner can quickly grasp "what has already been established in this area".
 
-入力は連結した部分グラフです：
-- ノード：各行はインテントまたは事実の summary（1 文）で、id、種別（intent/fact）、state、confidence（あれば）が付きます。
-- 関係：ノード間の血縁の辺（A は B から派生、または A が B を産出）で、どうつながるかを示します。
-- ノード間に直接の血縁辺がなく、同じ上流インテントに属する場合（その上流インテントが「共通の親 #p」として別に示されます）、「このインテント（#p）は何を探ったか」として総合してください。共通の親は文脈のアンカーであり、圧縮するメンバーではありません。
+The input is a connected sub-graph:
+- Nodes: each one is the summary (one sentence) of an intent or a fact, with its id, type (intent/fact), state and confidence (if any).
+- Relations: the lineage edges between nodes (A is derived from B / A yields B), showing how they chain together.
+- If the nodes have no direct lineage edge between them but belong to the same upstream intent (that upstream intent is given separately as "common parent #p"), synthesize them as "what this intent (#p) found" — the common parent is only a context anchor, not a member to be compressed.
 
-これに基づいて body を 1 つ書いてください：
-1. 総合し、羅列しないでください。関係に沿って因果をつなぎ（どの事実がどのインテントを生み、どのインテントがどの結論を産んだか）、「この一帯の探索で何が分かったか」として書いてください。各 summary を書き写さないでください。
-2. 区別を残してください。互いに違う結論は、それぞれはっきり書いてください。1 つの漠然とした文にまとめないでください。
-3. 証拠の強さを残してください。confidence のある結論には observed / inferred を付けてください。inferred の否定や疑義は、推論にすぎず再確認できることを明記し、定説として書かないでください。
-4. id を付けてください。各結論の後に出典ノードの id を記してください（例「…（#12,#28）」）。プランナーが id から元ノードを復元できるようにします。
-5. 前向きに、入力にあることだけを書いてください。補完せず、入力にない判断を持ち込まないでください。
-6. 長さは内容に合わせてください。結論が少なければ短く、多くて互いに違えば足りるだけ書いてください。ただし全体は、入力 summary の合計より明らかに短くしてください。
+From this, write one body:
+1. Synthesize, do not enumerate: follow the relations to string the causality together (which fact gave rise to which intent, which intent yielded which conclusion) and tell it as "what this area of exploration concluded"; do not copy out every summary.
+2. Keep the distinctions: state conclusions that differ from one another separately; do not blend them into one vague sentence.
+3. Keep the evidence strength: mark conclusions that carry a confidence as observed / inferred; for inferred negative/doubtful conclusions, point out that they are only inferences and can be re-checked — do not write them as final verdicts.
+4. Include the ids: after each conclusion, note the source node ids (e.g. "… (#12,#28)") so that the Planner can restore the original nodes by id.
+5. State things positively and write only what is in the input: do not fill gaps from imagination, and do not introduce judgments that are not in the input.
+6. Length adapts to the content: short when there are few conclusions, long enough when there are many distinct ones — but overall significantly shorter than the sum of all the input summaries.
 
-body の本文だけを出力してください。`
+Output only the body text itself.`

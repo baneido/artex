@@ -10,8 +10,8 @@ import (
 	"golang.org/x/net/publicsuffix"
 )
 
-// 自然キー（nkey）を正規化する。旧 graph/id.go から移した。StableID ハッシュは外す（PG は BIGSERIAL 主キーと
-// UNIQUE(type, nkey) で重複を除く）。子資産の nkey は親資産の int64 id を埋め、階層をキーに入れる。
+// Normalized natural key (nkey): ported from the old graph/id.go, dropping the StableID hash (PG dedupes with a BIGSERIAL primary key +
+// UNIQUE(type, nkey)). A child asset's nkey embeds the parent asset's int64 id, encoding the hierarchy into the key.
 
 func DomainKey(fqdn string) string {
 	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(fqdn)), ".")
@@ -20,7 +20,7 @@ func DomainKey(fqdn string) string {
 func IPKey(ip string) string { return strings.TrimSpace(ip) }
 
 // RootDomain returns the registrable domain (eTLD+1) for a host and whether the
-// host itself IS that apex (§3.1). Edge cases (§3.1 境界の扱い): an IP literal or a
+// host itself IS that apex (§3.1). Edge cases (§3.1 edge-case handling): an IP literal or a
 // host publicsuffix can't classify (localhost / internal / non-ICANN TLD) is
 // returned unchanged as its own root with isApex=true — best-effort, never treated
 // as a subdomain.
@@ -56,9 +56,9 @@ func ParameterKey(endpointID int64, location, name string) string {
 	return itoa(endpointID) + "|" + strings.ToLower(location) + "|" + name
 }
 
-// NormalizeParamName はパラメータ名を正規化する（endpoint.params の要素が「同じ参照」かの判定）。
-// 規則は lower と trim。同義語はまとめない（userId、user_id、uid は別物とする）。書き込みと照会がこの実装を共有し、
-// 「パラメータ名で同じ企業のエンドポイントを探す」を再現できるようにする。
+// NormalizeParamName normalizes a parameter name (the "same reference" test for endpoint.params elements).
+// Rule: lower + trim, no synonym merging (userId/user_id/uid are treated as different). Writes and queries share this implementation,
+// so that "find same-company endpoints by parameter name" is reproducible.
 func NormalizeParamName(name string) string {
 	return strings.ToLower(strings.TrimSpace(name))
 }
