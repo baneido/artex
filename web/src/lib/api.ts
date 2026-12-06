@@ -32,6 +32,7 @@ import type {
   DailyTokenBucket,
   DeleteTaskOptions,
   DeleteTaskResult,
+  DetectionRule,
   Edge,
   EgressReport,
   EvidenceBodyPreview,
@@ -84,11 +85,16 @@ import type {
   ProxySwitchLog,
   RepeaterSendRequest,
   RepeaterSendResponse,
+  RuleImport,
+  RuleStatus,
+  RuleVersion,
+  SecuritySource,
   SessionTokenUsage,
   Settings,
   Severity,
   SkillCall,
   SkillItem,
+  SourceSyncRun,
   SSProject,
   SSTask,
   Stats,
@@ -108,6 +114,7 @@ import type {
   TaskSchedule,
   TaskScopeRow,
   TaskTemplate,
+  ThreatIndicator,
   TokenTotal,
   TokenUsage,
   Tool,
@@ -1825,4 +1832,64 @@ export const api = {
   // Returns 202 immediately; the actual download runs in the background and progress goes through /api/update/stream.
   applyUpdate: () => post<{ ok: boolean; target: string }>(`/update/apply`),
   rollbackUpdate: () => post<{ ok: boolean }>(`/update/rollback`),
+
+  // ---- security intelligence (C01) ----
+  securitySources: () => get<{ sources: SecuritySource[] }>("/v1/security/sources").then((r) => arr(r.sources)),
+  createSecuritySource: (input: {
+    name: string;
+    source_type: SecuritySource["source_type"];
+    source_uri?: string;
+    license?: string;
+    license_url?: string;
+    trust_level?: SecuritySource["trust_level"];
+    enabled?: boolean;
+    notes?: string;
+  }) => post<SecuritySource>("/v1/security/sources", input),
+  setSecuritySourceEnabled: (id: number, enabled: boolean) =>
+    post<SecuritySource>(`/v1/security/sources/${id}/enabled`, { enabled }),
+  securitySyncRuns: (id: number) =>
+    get<{ runs: SourceSyncRun[] }>(`/v1/security/sources/${id}/sync-runs`).then((r) => arr(r.runs)),
+  securitySyncSource: (id: number, documents: string[]) =>
+    post<{ run_id: number; status: string; imported: number; rejected: number; error: string }>(
+      `/v1/security/sources/${id}/sync`,
+      { documents },
+    ),
+  securityImports: (status?: RuleImport["status"]) => {
+    const q = status ? `?status=${status}` : "";
+    return get<{ imports: RuleImport[] }>(`/v1/security/imports${q}`).then((r) => arr(r.imports));
+  },
+  securityImportRule: (content: string, sourceId?: number | null) =>
+    post<{ import: RuleImport; duplicate: boolean }>("/v1/security/rules/import", {
+      content,
+      source_id: sourceId ?? null,
+    }),
+  securityPromoteImport: (id: number, changelog?: string) =>
+    post<{ rule: DetectionRule; version: number }>(`/v1/security/imports/${id}/promote`, {
+      changelog: changelog ?? "",
+    }),
+  securityRejectImport: (id: number, reason: string) =>
+    post<{ rejected: number }>(`/v1/security/imports/${id}/reject`, { reason }),
+  securityRules: (status?: RuleStatus) => {
+    const q = status ? `?status=${status}` : "";
+    return get<{ rules: DetectionRule[] }>(`/v1/security/rules${q}`).then((r) => arr(r.rules));
+  },
+  securityRule: (id: number) => get<{ rule: DetectionRule; versions: RuleVersion[] }>(`/v1/security/rules/${id}`),
+  securityRuleVersion: (id: number, version: number) =>
+    get<RuleVersion>(`/v1/security/rules/${id}/versions/${version}`),
+  securityTransitionRule: (id: number, status: RuleStatus) =>
+    post<DetectionRule>(`/v1/security/rules/${id}/transition`, { status }),
+  securityRollbackRule: (id: number, version: number) =>
+    post<DetectionRule>(`/v1/security/rules/${id}/rollback`, { version }),
+  securityIndicators: (type?: ThreatIndicator["type"]) => {
+    const q = type ? `?type=${type}` : "";
+    return get<{ indicators: ThreatIndicator[] }>(`/v1/security/indicators${q}`).then((r) => arr(r.indicators));
+  },
+  securityImportIndicators: (
+    indicators: { type: ThreatIndicator["type"]; value: string; confidence?: number }[],
+    sourceId?: number | null,
+  ) =>
+    post<{ imported: number }>("/v1/security/indicators/import", {
+      indicators,
+      source_id: sourceId ?? null,
+    }),
 };

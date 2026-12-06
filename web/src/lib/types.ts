@@ -2017,4 +2017,92 @@ export interface TaskFileListing {
   size: number;
   truncated: boolean;
   missing: boolean;
+// ---- Security Intelligence Hub (C01) ----
+
+export interface SecuritySource {
+  id: number;
+  name: string;
+  source_type: "git" | "http" | "file" | "manual";
+  source_uri: string;
+  license: string;
+  license_url: string;
+  trust_level: "unverified" | "community" | "verified" | "internal";
+  enabled: boolean;
+  notes: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SourceSyncRun {
+  id: number;
+  source_id: number;
+  started_at: string;
+  finished_at: string | null;
+  status: "running" | "succeeded" | "failed" | "partial";
+  imported: number;
+  rejected: number;
+  error: string;
+  actor: string;
+}
+
+export type RuleStatus = "draft" | "quarantined" | "validated" | "approved" | "active" | "disabled" | "revoked";
+
+export interface RuleImport {
+  id: number;
+  source_id: number | null;
+  sync_run_id: number | null;
+  status: "pending" | "promoted" | "rejected";
+  external_id: string;
+  name: string;
+  severity: string;
+  content_hash: string;
+  reject_reason: string;
+  created_by: string;
+  reviewed_by: string;
+  created_at: string;
+  reviewed_at: string | null;
+}
+
+export interface DetectionRule {
+  id: number;
+  external_id: string;
+  name: string;
+  format: string;
+  severity: string;
+  status: RuleStatus;
+  source_id: number | null;
+  license: string;
+  confidence: number;
+  current_version: number;
+  tags: string[];
+  logsource: Record<string, string>;
+  description: string;
+  approved_by: string;
+  approved_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RuleVersion {
+  id: number;
+  rule_id: number;
+  version: number;
+  content_hash: string;
+  changelog: string;
+  created_by: string;
+  created_at: string;
+  content?: string;
+}
+
+export interface ThreatIndicator {
+  id: number;
+  type: "ipv4" | "ipv6" | "domain" | "url" | "file_hash";
+  value: string;
+  value_hash: string;
+  confidence: number;
+  valid_from: string;
+  valid_until: string | null;
+  status: "active" | "revoked" | "expired";
+  source_id: number | null;
+  created_at: string;
 }

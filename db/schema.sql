@@ -1709,3 +1709,134 @@ CREATE TABLE IF NOT EXISTS mcp_audit_log (
     duration_ms BIGINT NOT NULL DEFAULT 0,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- =====================================================================
+-- N. Security Intelligence Hub (C01)
+-- 所有表都带 tenant_id：首期固定 'default'，为后续多租户预留（ADR-0005）。
+-- 外部导入内容一律先落 sec_rule_imports（隔离区），审批通过后才进入
+-- sec_detection_rules 的正式状态机。
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS sec_sources (
+    id          BIGSERIAL PRIMARY KEY,
+    tenant_id   TEXT NOT NULL DEFAULT 'default',
+    name        TEXT NOT NULL,
+    source_type TEXT NOT NULL CHECK (source_type IN ('git','http','file','manual')),
+    source_uri  TEXT NOT NULL DEFAULT '',
+    license     TEXT NOT NULL DEFAULT '',
+    license_url TEXT NOT NULL DEFAULT '',
+    trust_level TEXT NOT NULL DEFAULT 'unverified'
+                    CHECK (trust_level IN ('unverified','community','verified','internal')),
+    enabled     BOOLEAN NOT NULL DEFAULT true,
+    notes       TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, name)
+);
+DROP TRIGGER IF EXISTS trg_sec_sources_upd ON sec_sources;
+CREATE TRIGGER trg_sec_sources_upd BEFORE UPDATE ON sec_sources
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS sec_source_sync_runs (
+    id          BIGSERIAL PRIMARY KEY,
+    tenant_id   TEXT NOT NULL DEFAULT 'default',
+    source_id   BIGINT NOT NULL REFERENCES sec_sources(id) ON DELETE CASCADE,
+    started_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at TIMESTAMPTZ,
+    -- running / succeeded / failed / partial
+    status      TEXT NOT NULL DEFAULT 'running',
+    imported    INTEGER NOT NULL DEFAULT 0,
+    rejected    INTEGER NOT NULL DEFAULT 0,
+    error       TEXT NOT NULL DEFAULT '',
+    actor       TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_sec_sync_runs_source
+    ON sec_source_sync_runs(source_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS sec_detection_rules (
+    id           BIGSERIAL PRIMARY KEY,
+    tenant_id    TEXT NOT NULL DEFAULT 'default',
+    external_id  TEXT NOT NULL,
+    name         TEXT NOT NULL,
+    format       TEXT NOT NULL DEFAULT 'sigma'
+                    CHECK (format IN ('sigma','stix','yara','suricata','ioc')),
+    severity     TEXT NOT NULL DEFAULT 'medium'
+                    CHECK (severity IN ('info','low','medium','high','critical')),
+    -- draft / quarantined / validated / approved / active / disabled / revoked
+    status       TEXT NOT NULL DEFAULT 'draft',
+    source_id    BIGINT REFERENCES sec_sources(id) ON DELETE SET NULL,
+    license      TEXT NOT NULL DEFAULT '',
+    confidence   REAL NOT NULL DEFAULT 0.5 CHECK (confidence >= 0 AND confidence <= 1),
+    current_version INTEGER NOT NULL DEFAULT 0,
+    tags         JSONB NOT NULL DEFAULT '[]'::jsonb,
+    logsource    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    description  TEXT NOT NULL DEFAULT '',
+    approved_by  TEXT NOT NULL DEFAULT '',
+    approved_at  TIMESTAMPTZ,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, format, external_id)
+);
+DROP TRIGGER IF EXISTS trg_sec_rules_upd ON sec_detection_rules;
+CREATE TRIGGER trg_sec_rules_upd BEFORE UPDATE ON sec_detection_rules
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+CREATE INDEX IF NOT EXISTS idx_sec_rules_status ON sec_detection_rules(tenant_id, status);
+
+CREATE TABLE IF NOT EXISTS sec_rule_versions (
+    id           BIGSERIAL PRIMARY KEY,
+    tenant_id    TEXT NOT NULL DEFAULT 'default',
+    rule_id      BIGINT NOT NULL REFERENCES sec_detection_rules(id) ON DELETE CASCADE,
+    version      INTEGER NOT NULL,
+    content_hash TEXT NOT NULL,
+    content      TEXT NOT NULL,
+    changelog    TEXT NOT NULL DEFAULT '',
+    created_by   TEXT NOT NULL DEFAULT '',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (rule_id, version)
+);
+CREATE INDEX IF NOT EXISTS idx_sec_rule_versions_hash
+    ON sec_rule_versions(rule_id, content_hash);
+
+CREATE TABLE IF NOT EXISTS sec_rule_imports (
+    id           BIGSERIAL PRIMARY KEY,
+    tenant_id    TEXT NOT NULL DEFAULT 'default',
+    source_id    BIGINT REFERENCES sec_sources(id) ON DELETE SET NULL,
+    sync_run_id  BIGINT REFERENCES sec_source_sync_runs(id) ON DELETE SET NULL,
+    -- pending = waiting for review; promoted = merged into a rule; rejected = invalid
+    status       TEXT NOT NULL DEFAULT 'pending',
+    external_id  TEXT NOT NULL DEFAULT '',
+    name         TEXT NOT NULL DEFAULT '',
+    severity     TEXT NOT NULL DEFAULT '',
+    content      TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    reject_reason TEXT NOT NULL DEFAULT '',
+    created_by   TEXT NOT NULL DEFAULT '',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    reviewed_at  TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_sec_imports_status ON sec_rule_imports(tenant_id, status, id DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_sec_imports_pending_hash
+    ON sec_rule_imports(tenant_id, content_hash) WHERE status = 'pending';
+
+CREATE TABLE IF NOT EXISTS sec_threat_indicators (
+    id          BIGSERIAL PRIMARY KEY,
+    tenant_id   TEXT NOT NULL DEFAULT 'default',
+    -- ipv4 / ipv6 / domain / url / file_hash
+    type        TEXT NOT NULL,
+    value       TEXT NOT NULL,
+    value_hash  TEXT NOT NULL,
+    confidence  REAL NOT NULL DEFAULT 0.5 CHECK (confidence >= 0 AND confidence <= 1),
+    valid_from  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    valid_until TIMESTAMPTZ,
+    -- active / revoked
+    status      TEXT NOT NULL DEFAULT 'active',
+    source_id   BIGINT REFERENCES sec_sources(id) ON DELETE SET NULL,
+    created_by  TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, type, value_hash)
+);
+DROP TRIGGER IF EXISTS trg_sec_indicators_upd ON sec_threat_indicators;
+CREATE TRIGGER trg_sec_indicators_upd BEFORE UPDATE ON sec_threat_indicators
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+CREATE INDEX IF NOT EXISTS idx_sec_indicators_type ON sec_threat_indicators(tenant_id, type, id DESC);
+
+ALTER TABLE sec_rule_imports ADD COLUMN IF NOT EXISTS reviewed_by TEXT NOT NULL DEFAULT '';

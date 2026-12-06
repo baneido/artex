@@ -1180,6 +1180,26 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/intercept/judge", s.interceptSetJudgeConfig)
 	mux.HandleFunc("GET /api/intercept/judge/usage", s.interceptJudgeUsage) // cumulative token usage of the fallback approval
 
+	// Security Intelligence Hub (C01). Intelligence content is untrusted data:
+	// imports land in quarantine and only reach a rule's active state after an
+	// explicit promote + approve.
+	mux.HandleFunc("GET /api/v1/security/sources", s.secListSources)
+	mux.HandleFunc("POST /api/v1/security/sources", s.secCreateSource)
+	mux.HandleFunc("POST /api/v1/security/sources/{id}/enabled", s.secSetSourceEnabled)
+	mux.HandleFunc("POST /api/v1/security/sources/{id}/sync", s.secSyncSource)
+	mux.HandleFunc("GET /api/v1/security/sources/{id}/sync-runs", s.secListSyncRuns)
+	mux.HandleFunc("GET /api/v1/security/imports", s.secListImports)
+	mux.HandleFunc("POST /api/v1/security/imports/{id}/promote", s.secPromoteImport)
+	mux.HandleFunc("POST /api/v1/security/imports/{id}/reject", s.secRejectImport)
+	mux.HandleFunc("GET /api/v1/security/rules", s.secListRules)
+	mux.HandleFunc("POST /api/v1/security/rules/import", s.secImportRule)
+	mux.HandleFunc("GET /api/v1/security/rules/{id}", s.secGetRule)
+	mux.HandleFunc("GET /api/v1/security/rules/{id}/versions/{version}", s.secGetRuleVersion)
+	mux.HandleFunc("POST /api/v1/security/rules/{id}/transition", s.secTransitionRule)
+	mux.HandleFunc("POST /api/v1/security/rules/{id}/rollback", s.secRollbackRule)
+	mux.HandleFunc("GET /api/v1/security/indicators", s.secListIndicators)
+	mux.HandleFunc("POST /api/v1/security/indicators/import", s.secImportIndicators)
+
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend (no JWT required; the optional Basic Auth gate wraps both). With the
 	// no-embed build the webui handler just 404s (run `next dev` separately).

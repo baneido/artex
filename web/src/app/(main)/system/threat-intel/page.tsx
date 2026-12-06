@@ -1,0 +1,668 @@
+"use client";
+
+import * as React from "react";
+
+import { CheckIcon, ChevronDownIcon, PlusIcon, RefreshCwIcon, ShieldCheckIcon, XIcon } from "lucide-react";
+import { useTranslations } from "next-intl";
+import { toast } from "sonner";
+
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
+import { api } from "@/lib/api";
+import type { DetectionRule, RuleImport, RuleStatus, RuleVersion, SecuritySource, ThreatIndicator } from "@/lib/types";
+
+const STATUS_BADGE: Record<string, string> = {
+  draft: "bg-slate-500/10 text-slate-600",
+  quarantined: "bg-amber-500/10 text-amber-700",
+  validated: "bg-sky-500/10 text-sky-700",
+  approved: "bg-violet-500/10 text-violet-700",
+  active: "bg-emerald-500/10 text-emerald-700",
+  disabled: "bg-slate-500/10 text-slate-500",
+  revoked: "bg-red-500/10 text-red-700",
+  pending: "bg-amber-500/10 text-amber-700",
+  promoted: "bg-emerald-500/10 text-emerald-700",
+  rejected: "bg-red-500/10 text-red-700",
+  succeeded: "bg-emerald-500/10 text-emerald-700",
+  partial: "bg-amber-500/10 text-amber-700",
+  failed: "bg-red-500/10 text-red-700",
+};
+
+const SEVERITY_BADGE: Record<string, string> = {
+  info: "bg-slate-500/10 text-slate-600",
+  low: "bg-sky-500/10 text-sky-700",
+  medium: "bg-amber-500/10 text-amber-700",
+  high: "bg-orange-500/10 text-orange-700",
+  critical: "bg-red-500/10 text-red-700",
+};
+
+function StatusPill(props: { value: string; map?: Record<string, string> }) {
+  const cls = (props.map ?? STATUS_BADGE)[props.value] ?? "bg-muted text-muted-foreground";
+  return (
+    <span className={`inline-flex items-center rounded-full px-2 py-0.5 font-medium text-[11px] ${cls}`}>
+      {props.value}
+    </span>
+  );
+}
+
+function fmtTime(iso: string | null | undefined) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
+}
+
+const NEXT_STATUS: Partial<Record<RuleStatus, RuleStatus[]>> = {
+  validated: ["approved", "quarantined", "revoked"],
+  approved: ["active", "revoked"],
+  active: ["disabled", "revoked"],
+  disabled: ["active", "revoked"],
+  quarantined: ["draft", "revoked"],
+  draft: ["validated", "quarantined", "revoked"],
+};
+
+export default function ThreatIntelPage() {
+  const t = useTranslations("threatIntel");
+  const [sources, setSources] = React.useState<SecuritySource[]>([]);
+  const [imports, setImports] = React.useState<RuleImport[]>([]);
+  const [rules, setRules] = React.useState<DetectionRule[]>([]);
+  const [indicators, setIndicators] = React.useState<ThreatIndicator[]>([]);
+  const [loading, setLoading] = React.useState(true);
+  const [sourceDialog, setSourceDialog] = React.useState(false);
+  const [importDialog, setImportDialog] = React.useState(false);
+  const [detail, setDetail] = React.useState<{ rule: DetectionRule; versions: RuleVersion[] } | null>(null);
+
+  const loadAll = React.useCallback(async () => {
+    setLoading(true);
+    try {
+      const [s, i, r, ind] = await Promise.all([
+        api.securitySources(),
+        api.securityImports(),
+        api.securityRules(),
+        api.securityIndicators(),
+      ]);
+      setSources(s);
+      setImports(i);
+      setRules(r);
+      setIndicators(ind);
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const pending = imports.filter((i) => i.status === "pending");
+
+  async function toggleSource(src: SecuritySource) {
+    try {
+      const updated = await api.setSecuritySourceEnabled(src.id, !src.enabled);
+      setSources((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+    } catch (err) {
+      toast.error((err as Error).message);
+    }
+  }
+
+  async function promote(imp: RuleImport) {
+    try {
+      const res = await api.securityPromoteImport(imp.id, t("imports.defaultChangelog"));
+      toast.success(t("imports.promotedToast", { version: res.version }));
+      await loadAll();
+    } catch (err) {
+      toast.error((err as Error).message);
+    }
+  }
+
+  async function reject(imp: RuleImport) {
+    const reason = window.prompt(t("imports.rejectPrompt"));
+    if (!reason?.trim()) return;
+    try {
+      await api.securityRejectImport(imp.id, reason.trim());
+      await loadAll();
+    } catch (err) {
+      toast.error((err as Error).message);
+    }
+  }
+
+  async function transition(rule: DetectionRule, status: RuleStatus) {
+    try {
+      await api.securityTransitionRule(rule.id, status);
+      await loadAll();
+      if (detail?.rule.id === rule.id) {
+        setDetail(await api.securityRule(rule.id));
+      }
+    } catch (err) {
+      toast.error((err as Error).message);
+    }
+  }
+
+  async function rollback(rule: DetectionRule, version: number) {
+    try {
+      await api.securityRollbackRule(rule.id, version);
+      setDetail(await api.securityRule(rule.id));
+      await loadAll();
+    } catch (err) {
+      toast.error((err as Error).message);
+    }
+  }
+
+  return (
+    <div className="space-y-4 p-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="font-semibold text-xl">{t("title")}</h1>
+          <p className="mt-1 max-w-3xl text-muted-foreground text-sm">{t("subtitle")}</p>
+        </div>
+        <div className="flex gap-2">
+          <Button variant="outline" size="sm" onClick={() => void loadAll()} disabled={loading}>
+            <RefreshCwIcon className="mr-1 size-4" />
+            {t("refresh")}
+          </Button>
+          <Button size="sm" onClick={() => setImportDialog(true)}>
+            <PlusIcon className="mr-1 size-4" />
+            {t("imports.importRule")}
+          </Button>
+        </div>
+      </div>
+
+      <Tabs defaultValue="sources">
+        <TabsList>
+          <TabsTrigger value="sources">
+            {t("tabs.sources")} ({sources.length})
+          </TabsTrigger>
+          <TabsTrigger value="imports">
+            {t("tabs.imports")} ({pending.length})
+          </TabsTrigger>
+          <TabsTrigger value="rules">
+            {t("tabs.rules")} ({rules.length})
+          </TabsTrigger>
+          <TabsTrigger value="indicators">
+            {t("tabs.indicators")} ({indicators.length})
+          </TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="sources" className="mt-3">
+          <Card>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>{t("sources.name")}</TableHead>
+                    <TableHead>{t("sources.type")}</TableHead>
+                    <TableHead>{t("sources.license")}</TableHead>
+                    <TableHead>{t("sources.trust")}</TableHead>
+                    <TableHead>{t("sources.enabled")}</TableHead>
+                    <TableHead className="w-24" />
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {sources.map((s) => (
+                    <TableRow key={s.id}>
+                      <TableCell>
+                        <div className="font-medium">{s.name}</div>
+                        {s.source_uri ? (
+                          <div className="max-w-[360px] truncate text-muted-foreground text-xs">{s.source_uri}</div>
+                        ) : null}
+                      </TableCell>
+                      <TableCell>{s.source_type}</TableCell>
+                      <TableCell>{s.license || "—"}</TableCell>
+                      <TableCell>
+                        <StatusPill value={s.trust_level} map={{}} />
+                      </TableCell>
+                      <TableCell>
+                        <StatusPill value={s.enabled ? "active" : "disabled"} map={STATUS_BADGE} />
+                      </TableCell>
+                      <TableCell>
+                        <Button variant="ghost" size="sm" onClick={() => void toggleSource(s)}>
+                          {s.enabled ? t("sources.disable") : t("sources.enable")}
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                  {sources.length === 0 && !loading ? (
+                    <TableRow>
+                      <TableCell colSpan={6} className="py-8 text-center text-muted-foreground text-sm">
+                        {t("sources.empty")}
+                      </TableCell>
+                    </TableRow>
+                  ) : null}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+          <div className="mt-2">
+            <Button variant="outline" size="sm" onClick={() => setSourceDialog(true)}>
+              <PlusIcon className="mr-1 size-4" />
+              {t("sources.add")}
+            </Button>
+          </div>
+        </TabsContent>
+
+        <TabsContent value="imports" className="mt-3">
+          <Card>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>{t("imports.rule")}</TableHead>
+                    <TableHead>{t("imports.severity")}</TableHead>
+                    <TableHead>{t("imports.status")}</TableHead>
+                    <TableHead>{t("imports.created")}</TableHead>
+                    <TableHead className="w-40" />
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {imports.map((imp) => (
+                    <TableRow key={imp.id}>
+                      <TableCell>
+                        <div className="font-medium">{imp.name || imp.external_id || `#${imp.id}`}</div>
+                        <div className="max-w-[420px] truncate font-mono text-muted-foreground text-xs">
+                          {imp.external_id}
+                        </div>
+                        {imp.reject_reason ? (
+                          <div className="mt-1 text-red-600 text-xs">{imp.reject_reason}</div>
+                        ) : null}
+                      </TableCell>
+                      <TableCell>
+                        {imp.severity ? <StatusPill value={imp.severity} map={SEVERITY_BADGE} /> : "—"}
+                      </TableCell>
+                      <TableCell>
+                        <StatusPill value={imp.status} />
+                      </TableCell>
+                      <TableCell className="text-muted-foreground text-xs">{fmtTime(imp.created_at)}</TableCell>
+                      <TableCell>
+                        {imp.status === "pending" ? (
+                          <div className="flex gap-1">
+                            <Button size="sm" variant="outline" onClick={() => void promote(imp)}>
+                              <CheckIcon className="mr-1 size-3.5" />
+                              {t("imports.promote")}
+                            </Button>
+                            <Button size="sm" variant="ghost" onClick={() => void reject(imp)}>
+                              <XIcon className="mr-1 size-3.5" />
+                              {t("imports.reject")}
+                            </Button>
+                          </div>
+                        ) : null}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                  {imports.length === 0 && !loading ? (
+                    <TableRow>
+                      <TableCell colSpan={5} className="py-8 text-center text-muted-foreground text-sm">
+                        {t("imports.empty")}
+                      </TableCell>
+                    </TableRow>
+                  ) : null}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="rules" className="mt-3">
+          <Card>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>{t("rules.name")}</TableHead>
+                    <TableHead>{t("rules.severity")}</TableHead>
+                    <TableHead>{t("rules.status")}</TableHead>
+                    <TableHead>{t("rules.version")}</TableHead>
+                    <TableHead className="w-64" />
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {rules.map((r) => (
+                    <TableRow key={r.id}>
+                      <TableCell>
+                        <div className="font-medium">{r.name}</div>
+                        <div className="max-w-[420px] truncate font-mono text-muted-foreground text-xs">
+                          {r.external_id}
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <StatusPill value={r.severity} map={SEVERITY_BADGE} />
+                      </TableCell>
+                      <TableCell>
+                        <StatusPill value={r.status} />
+                      </TableCell>
+                      <TableCell className="tabular-nums">v{r.current_version}</TableCell>
+                      <TableCell>
+                        <div className="flex flex-wrap items-center gap-1">
+                          {(NEXT_STATUS[r.status] ?? []).map((next) => (
+                            <Button
+                              key={next}
+                              size="sm"
+                              variant={next === "revoked" ? "ghost" : "outline"}
+                              onClick={() => void transition(r, next)}
+                            >
+                              {t(`rules.actions.${next}`)}
+                            </Button>
+                          ))}
+                          <Button size="sm" variant="ghost" onClick={() => void api.securityRule(r.id).then(setDetail)}>
+                            {t("rules.details")}
+                            <ChevronDownIcon className="ml-1 size-3.5" />
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                  {rules.length === 0 && !loading ? (
+                    <TableRow>
+                      <TableCell colSpan={5} className="py-8 text-center text-muted-foreground text-sm">
+                        {t("rules.empty")}
+                      </TableCell>
+                    </TableRow>
+                  ) : null}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="indicators" className="mt-3">
+          <Card>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>{t("indicators.type")}</TableHead>
+                    <TableHead>{t("indicators.value")}</TableHead>
+                    <TableHead>{t("indicators.confidence")}</TableHead>
+                    <TableHead>{t("indicators.validUntil")}</TableHead>
+                    <TableHead>{t("indicators.status")}</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {indicators.map((i) => (
+                    <TableRow key={i.id}>
+                      <TableCell className="font-mono text-xs">{i.type}</TableCell>
+                      <TableCell className="max-w-[420px] truncate font-mono text-xs">{i.value}</TableCell>
+                      <TableCell className="tabular-nums">{i.confidence.toFixed(2)}</TableCell>
+                      <TableCell className="text-muted-foreground text-xs">{fmtTime(i.valid_until)}</TableCell>
+                      <TableCell>
+                        <StatusPill value={i.status} />
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                  {indicators.length === 0 && !loading ? (
+                    <TableRow>
+                      <TableCell colSpan={5} className="py-8 text-center text-muted-foreground text-sm">
+                        {t("indicators.empty")}
+                      </TableCell>
+                    </TableRow>
+                  ) : null}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+        </TabsContent>
+      </Tabs>
+
+      <AddSourceDialog open={sourceDialog} onOpenChange={setSourceDialog} onCreated={() => void loadAll()} />
+      <ImportRuleDialog
+        open={importDialog}
+        onOpenChange={setImportDialog}
+        sources={sources}
+        onImported={() => void loadAll()}
+      />
+      <RuleDetailDialog detail={detail} onOpenChange={(open) => !open && setDetail(null)} onRollback={rollback} />
+    </div>
+  );
+}
+
+function AddSourceDialog(props: { open: boolean; onOpenChange: (v: boolean) => void; onCreated: () => void }) {
+  const t = useTranslations("threatIntel");
+  const [name, setName] = React.useState("");
+  const [uri, setUri] = React.useState("");
+  const [license, setLicense] = React.useState("");
+  const [type, setType] = React.useState<SecuritySource["source_type"]>("manual");
+  const [trust, setTrust] = React.useState<SecuritySource["trust_level"]>("unverified");
+  const [saving, setSaving] = React.useState(false);
+
+  async function submit() {
+    if (!name.trim()) return;
+    setSaving(true);
+    try {
+      await api.createSecuritySource({
+        name: name.trim(),
+        source_type: type,
+        source_uri: uri.trim(),
+        license: license.trim(),
+        trust_level: trust,
+      });
+      props.onCreated();
+      props.onOpenChange(false);
+      setName("");
+      setUri("");
+      setLicense("");
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Dialog open={props.open} onOpenChange={props.onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{t("sources.add")}</DialogTitle>
+        </DialogHeader>
+        <div className="space-y-3">
+          <div className="space-y-1">
+            <Label>{t("sources.name")}</Label>
+            <Input value={name} onChange={(e) => setName(e.target.value)} />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <Label>{t("sources.type")}</Label>
+              <Select value={type} onValueChange={(v) => setType(v as SecuritySource["source_type"])}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {["manual", "git", "http", "file"].map((v) => (
+                    <SelectItem key={v} value={v}>
+                      {v}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1">
+              <Label>{t("sources.trust")}</Label>
+              <Select value={trust} onValueChange={(v) => setTrust(v as SecuritySource["trust_level"])}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {["unverified", "community", "verified", "internal"].map((v) => (
+                    <SelectItem key={v} value={v}>
+                      {v}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+          <div className="space-y-1">
+            <Label>{t("sources.uri")}</Label>
+            <Input value={uri} onChange={(e) => setUri(e.target.value)} placeholder="https://" />
+          </div>
+          <div className="space-y-1">
+            <Label>{t("sources.license")}</Label>
+            <Input value={license} onChange={(e) => setLicense(e.target.value)} placeholder="MIT" />
+          </div>
+        </div>
+        <DialogFooter>
+          <Button variant="ghost" onClick={() => props.onOpenChange(false)}>
+            {t("cancel")}
+          </Button>
+          <Button onClick={() => void submit()} disabled={saving || !name.trim()}>
+            {t("save")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function ImportRuleDialog(props: {
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+  sources: SecuritySource[];
+  onImported: () => void;
+}) {
+  const t = useTranslations("threatIntel");
+  const [content, setContent] = React.useState("");
+  const [sourceId, setSourceId] = React.useState<string>("none");
+  const [saving, setSaving] = React.useState(false);
+
+  async function submit() {
+    if (!content.trim()) return;
+    setSaving(true);
+    try {
+      const res = await api.securityImportRule(content, sourceId === "none" ? null : Number(sourceId));
+      toast.success(res.duplicate ? t("imports.duplicateToast") : t("imports.queuedToast"));
+      props.onImported();
+      props.onOpenChange(false);
+      setContent("");
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Dialog open={props.open} onOpenChange={props.onOpenChange}>
+      <DialogContent className="max-w-3xl">
+        <DialogHeader>
+          <DialogTitle>{t("imports.importRule")}</DialogTitle>
+        </DialogHeader>
+        <div className="space-y-3">
+          <p className="text-muted-foreground text-sm">{t("imports.hint")}</p>
+          <div className="space-y-1">
+            <Label>{t("imports.source")}</Label>
+            <Select value={sourceId} onValueChange={setSourceId}>
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="none">{t("imports.noSource")}</SelectItem>
+                {props.sources.map((s) => (
+                  <SelectItem key={s.id} value={String(s.id)}>
+                    {s.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="space-y-1">
+            <Label>Sigma YAML</Label>
+            <Textarea
+              className="min-h-[260px] font-mono text-xs"
+              value={content}
+              onChange={(e) => setContent(e.target.value)}
+              placeholder={t("imports.placeholder")}
+            />
+          </div>
+        </div>
+        <DialogFooter>
+          <Button variant="ghost" onClick={() => props.onOpenChange(false)}>
+            {t("cancel")}
+          </Button>
+          <Button onClick={() => void submit()} disabled={saving || !content.trim()}>
+            {t("imports.queue")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function RuleDetailDialog(props: {
+  detail: { rule: DetectionRule; versions: RuleVersion[] } | null;
+  onOpenChange: (v: boolean) => void;
+  onRollback: (rule: DetectionRule, version: number) => Promise<void>;
+}) {
+  const t = useTranslations("threatIntel");
+  const detail = props.detail;
+  return (
+    <Dialog open={detail !== null} onOpenChange={props.onOpenChange}>
+      <DialogContent className="max-w-3xl">
+        <DialogHeader>
+          <DialogTitle>{detail ? detail.rule.name : t("rules.details")}</DialogTitle>
+        </DialogHeader>
+        {detail && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 gap-2 text-sm">
+              <div>
+                <span className="text-muted-foreground">{t("rules.status")}: </span>
+                <StatusPill value={detail.rule.status} />
+              </div>
+              <div>
+                <span className="text-muted-foreground">{t("rules.version")}: </span>v{detail.rule.current_version}
+              </div>
+              <div>
+                <span className="text-muted-foreground">{t("rules.license")}: </span>
+                {detail.rule.license || "—"}
+              </div>
+              <div>
+                <span className="text-muted-foreground">{t("rules.approvedBy")}: </span>
+                {detail.rule.approved_by || "—"}
+              </div>
+            </div>
+            <div>
+              <div className="mb-1 font-medium text-sm">{t("rules.versions")}</div>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>v</TableHead>
+                    <TableHead>{t("rules.changelog")}</TableHead>
+                    <TableHead>{t("rules.createdBy")}</TableHead>
+                    <TableHead>{t("rules.createdAt")}</TableHead>
+                    <TableHead className="w-24" />
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {detail.versions.map((v) => (
+                    <TableRow key={v.id}>
+                      <TableCell className="tabular-nums">v{v.version}</TableCell>
+                      <TableCell>{v.changelog || "—"}</TableCell>
+                      <TableCell>{v.created_by || "—"}</TableCell>
+                      <TableCell className="text-muted-foreground text-xs">{fmtTime(v.created_at)}</TableCell>
+                      <TableCell>
+                        {v.version !== detail.rule.current_version ? (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => void props.onRollback(detail.rule, v.version)}
+                          >
+                            <ShieldCheckIcon className="mr-1 size-3.5" />
+                            {t("rules.rollback")}
+                          </Button>
+                        ) : null}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          </div>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+}
