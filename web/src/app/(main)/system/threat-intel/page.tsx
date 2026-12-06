@@ -610,6 +610,24 @@ export default function ThreatIntelPage() {
                     checked={runtime.risk_engine_enabled}
                     onChange={(v) => void saveRuntime({ ...runtime, risk_engine_enabled: v })}
                   />
+                  <RuntimeToggle
+                    label={t("runtime.egress")}
+                    hint={t("runtime.egressHint")}
+                    checked={runtime.egress_mode === "enforce"}
+                    onChange={(v) => void saveRuntime({ ...runtime, egress_mode: v ? "enforce" : "off" })}
+                  />
+                  <div className="rounded-lg border px-3 py-2">
+                    <div className="font-medium text-sm">{t("runtime.egressAllow")}</div>
+                    <div className="mb-2 text-muted-foreground text-xs">{t("runtime.egressAllowHint")}</div>
+                    <Textarea
+                      className="font-mono text-xs"
+                      rows={2}
+                      value={runtime.egress_allow}
+                      onChange={(e) => setRuntime({ ...runtime, egress_allow: e.target.value })}
+                      onBlur={() => void saveRuntime(runtime)}
+                      placeholder={"example.com, .corp.example, 10.0.0.0/8"}
+                    />
+                  </div>
                 </div>
               ) : null}
             </CardContent>

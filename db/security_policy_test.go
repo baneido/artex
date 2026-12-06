@@ -9,9 +9,11 @@ import (
 func TestRuntimePolicyRoundTrip(t *testing.T) {
 	d := openSecurityTestDB(t)
 	defer d.Close()
-	t.Cleanup(func() { _ = d.SetRuntimePolicy(RuntimePolicy{FailClosed: true, RiskEngineEnabled: true}) })
+	t.Cleanup(func() {
+		_ = d.SetRuntimePolicy(RuntimePolicy{FailClosed: true, RiskEngineEnabled: true, EgressMode: "off"})
+	})
 
-	want := RuntimePolicy{ReadOnlyMode: true, FailClosed: false, RiskEngineEnabled: true}
+	want := RuntimePolicy{ReadOnlyMode: true, FailClosed: false, RiskEngineEnabled: true, EgressMode: "enforce", EgressAllow: "example.com, 10.0.0.0/8"}
 	if err := d.SetRuntimePolicy(want); err != nil {
 		t.Fatal(err)
 	}

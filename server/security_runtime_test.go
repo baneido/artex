@@ -16,7 +16,7 @@ func TestSecurityRuntimePolicyAndDecisionsAPI(t *testing.T) {
 
 	// Restore defaults so this test cannot leak policy into others.
 	t.Cleanup(func() {
-		_ = pg.SetRuntimePolicy(db.RuntimePolicy{FailClosed: true, RiskEngineEnabled: true})
+		_ = pg.SetRuntimePolicy(db.RuntimePolicy{FailClosed: true, RiskEngineEnabled: true, EgressMode: "off"})
 	})
 
 	w := request(http.MethodGet, "/api/v1/security/policy", "")
@@ -30,7 +30,7 @@ func TestSecurityRuntimePolicyAndDecisionsAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	body := `{"read_only_mode":true,"fail_closed":true,"risk_engine_enabled":true}`
+	body := `{"read_only_mode":true,"fail_closed":true,"risk_engine_enabled":true,"egress_mode":"enforce","egress_allow":"example.com"}`
 	w = request(http.MethodPut, "/api/v1/security/policy", body)
 	if w.Code != http.StatusOK {
 		t.Fatalf("put policy status=%d body=%s", w.Code, w.Body)
@@ -43,6 +43,21 @@ func TestSecurityRuntimePolicyAndDecisionsAPI(t *testing.T) {
 	}
 	if !updated.ReadOnlyMode {
 		t.Fatal("read_only_mode was not persisted")
+	}
+	var egress struct {
+		Mode  string `json:"egress_mode"`
+		Allow string `json:"egress_allow"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &egress)
+	if egress.Mode != "enforce" || egress.Allow != "example.com" {
+		t.Fatalf("egress policy not persisted: %+v", egress)
+	}
+	// The live proxy must pick the change up immediately, not after a restart.
+	if s.m.traffic == nil {
+		t.Fatal("traffic proxy not available in this fixture")
+	}
+	if mode, allow := s.m.traffic.EgressPolicy(); mode != "enforce" || allow != "example.com" {
+		t.Fatalf("proxy policy=%q %q", mode, allow)
 	}
 
 	taskID := fmt.Sprintf("api-policy-%d", time.Now().UnixNano())

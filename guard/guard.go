@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/intercept"
@@ -42,6 +43,10 @@ type Guard struct {
 	risk        RiskAssessor           // optional; nil disables §2.4 risk assessment
 	events      *audit.Recorder        // optional; nil disables C03 behaviour events
 	taint       *policy.Taint          // optional; shared untrusted-content tracker
+	// egressEnforce / egressAllowsAll mirror the outbound policy so a tool that
+	// bypasses the proxy choke point can be refused instead of silently leaking.
+	egressEnforce   atomic.Bool
+	egressAllowsAll atomic.Bool
 	// onQuarantine pauses the whole task when a Critical assessment fires. nil =
 	// no quarantine handler (the call is still blocked, the task keeps running).
 	onQuarantine func(taskID, reason string)
@@ -93,6 +98,14 @@ func (g *Guard) WithTaint(t *policy.Taint) *Guard {
 	return g
 }
 
+// WithEgressPolicy mirrors the proxy policy onto the guard. When enforcing and the
+// allowlist is not `*`, tools that do not go through the proxy are refused.
+func (g *Guard) WithEgressPolicy(enforce, allowsAll bool) *Guard {
+	g.egressEnforce.Store(enforce)
+	g.egressAllowsAll.Store(allowsAll)
+	return g
+}
+
 // Hooks returns the hook registry to attach to an agent session.
 func (g *Guard) Hooks() *hook.Registry { return g.reg }
 
@@ -120,6 +133,17 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 	g.emitEvent(ctx, audit.TypeToolRequested, audit.SeverityInfo, ev.ToolName, map[string]any{
 		"command": truncate(cmd, 200),
 	})
+	// web_search uses its own egress path, not the recording proxy, so the
+	// allowlist cannot see it. Refuse it while enforcing rather than leave a
+	// silent hole in "no unlisted host".
+	if ev.ToolName == "web_search" && g.egressEnforce.Load() && !g.egressAllowsAll.Load() {
+		res := g.block(ev.ToolName,
+			systemBlockMessage("出站白名单强制生效时，联网搜索会绕过记录代理，已拒绝；请把搜索端点加入白名单或改为 WebFetch。"), "")
+		g.emitEvent(ctx, audit.TypeToolBlocked, audit.SeverityMedium, ev.ToolName, map[string]any{
+			"reason": "web_search bypasses the egress allowlist",
+		})
+		return res
+	}
 	if res, decided := g.assessRisk(ctx, ev); decided {
 		if res.Decision == "block" {
 			g.emitEvent(ctx, audit.TypeToolBlocked, audit.SeverityHigh, ev.ToolName, map[string]any{

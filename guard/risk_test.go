@@ -125,3 +125,22 @@ func TestGuardBlocksWriteInReadOnlyMode(t *testing.T) {
 		t.Fatal("read blocked in read-only mode")
 	}
 }
+
+func TestWebSearchRefusedWhenEgressEnforcedWithoutWildcard(t *testing.T) {
+	g := newGuard(nil).WithEgressPolicy(true, false)
+	res := g.preToolUse(context.Background(), hook.Event{
+		ToolName: "web_search", Input: json.RawMessage(`{"query":"x"}`),
+	})
+	if res.Decision != "block" {
+		t.Fatalf("web_search not refused: %q", res.Decision)
+	}
+	// With "*" in the allowlist the operator has opted into unrestricted egress.
+	open := newGuard(nil).WithEgressPolicy(true, true)
+	if r := open.preToolUse(context.Background(), hook.Event{ToolName: "web_search", Input: json.RawMessage(`{"query":"x"}`)}); r.Decision == "block" {
+		t.Fatal("wildcard allowlist should not block web_search")
+	}
+	// Enforcement off keeps the historical behaviour.
+	if r := newGuard(nil).preToolUse(context.Background(), hook.Event{ToolName: "web_search", Input: json.RawMessage(`{"query":"x"}`)}); r.Decision == "block" {
+		t.Fatal("record-only mode should not block web_search")
+	}
+}

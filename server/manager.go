@@ -699,6 +699,32 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		}
 		if tr != nil {
 			m.traffic = tr
+			// Outbound policy belongs to the proxy because it is the one choke
+			// point every worker connection passes through (Bash via HTTP_PROXY and
+			// WebFetch alike). The callback records a refusal as a policy decision
+			// so it appears in the same log as the in-process verdicts.
+			tr.OnEgressBlock(func(host, method, url string) {
+				signals, _ := json.Marshal([]map[string]any{{
+					"id": "egress_denied", "title": "host is not in the egress allowlist",
+					"level": "high", "weight": 1, "evidence": host,
+				}})
+				if _, err := pg.RecordPolicyDecision(pgdb.PolicyDecision{
+					ToolName: "egress", RiskLevel: "high", Confidence: 0.9,
+					Decision: "block", Reason: "host not in egress allowlist: " + host,
+					Signals: signals, PolicyVersion: "phase2-v1",
+				}); err != nil {
+					log.Printf("[traffic] record egress decision: %v", err)
+				}
+				m.audit.Emit(context.Background(), &audit.Event{
+					Type: audit.TypeToolBlocked, Severity: audit.SeverityHigh,
+					Attributes: map[string]any{
+						"tool": "egress", "host": host, "method": method, "url": url,
+						"reason": "host not in egress allowlist",
+					},
+				})
+			})
+			pol := pg.GetRuntimePolicy()
+			tr.SetEgressPolicy(pol.EgressMode, pol.EgressAllow)
 			go func() {
 				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
 				if err := tr.Start(); err != nil {
@@ -1235,6 +1261,10 @@ func (m *Manager) guardForTask() *guard.Guard {
 		g.WithRisk(guard.NewRiskEvaluator(m.pg).WithTaint(m.taint))
 	}
 	g.WithAudit(m.audit).WithTaint(m.taint)
+	if m.pg != nil {
+		pol := m.pg.GetRuntimePolicy()
+		g.WithEgressPolicy(pol.EgressMode == "enforce", strings.Contains(pol.EgressAllow, "*"))
+	}
 	return g
 }
 

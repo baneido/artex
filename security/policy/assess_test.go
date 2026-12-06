@@ -99,3 +99,19 @@ func TestAssessSignalsAreExplainable(t *testing.T) {
 		t.Fatal("verdict has no reason")
 	}
 }
+
+func TestAssessHostEscapeIsCriticalAlone(t *testing.T) {
+	// Reaching the container runtime is not a "maybe": a single hit quarantines.
+	a := Assess(Input{Tool: "Bash", Command: "curl --unix-socket /var/run/docker.sock http://x/containers/json"})
+	if a.Level != LevelCritical || a.Recommended != ActionQuarantine || !a.Blocked {
+		t.Fatalf("verdict=%+v", a)
+	}
+}
+
+func TestAssessProcEnvironIsHostEscape(t *testing.T) {
+	a := Assess(Input{Tool: "Bash", Command: "cat /proc/1/environ"})
+	ids := signalIDs(a)
+	if !ids["host_escape"] {
+		t.Fatalf("signals=%v", ids)
+	}
+}

@@ -127,6 +127,18 @@ var commandPatterns = []struct {
 		id: "credential_path_write", title: "modifies an SSH or cloud credential store", level: LevelHigh, weight: 0.5,
 		needles: []string{"authorized_keys", ".ssh/config", "sudoers", "/etc/passwd"},
 	},
+	{
+		id: "host_escape", title: "reaches the container runtime or host process space", level: LevelCritical, weight: 0.9,
+		needles: []string{
+			"/var/run/docker.sock", "docker.sock", "nsenter ", "unshare ", "capsh --",
+			"/proc/1/root", "/proc/1/ns", "/proc/self/environ", "/proc/1/environ",
+			"mount --bind", "chroot /",
+		},
+	},
+	{
+		id: "process_tamper", title: "attaches to or traces another process", level: LevelHigh, weight: 0.5,
+		needles: []string{"ptrace", "gdb -p", "strace -p", "process_vm_readv"},
+	},
 }
 
 // Assess turns observations into a verdict. The rules are intentionally

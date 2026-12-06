@@ -2113,6 +2113,8 @@ export interface RuntimePolicy {
   read_only_mode: boolean;
   fail_closed: boolean;
   risk_engine_enabled: boolean;
+  egress_mode: "off" | "enforce";
+  egress_allow: string;
 }
 
 export interface PolicySignal {

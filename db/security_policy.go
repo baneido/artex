@@ -13,6 +13,8 @@ const (
 	settingReadOnlyMode      = "sec_read_only_mode"
 	settingFailClosed        = "sec_fail_closed"
 	settingRiskEngineEnabled = "sec_risk_engine_enabled"
+	settingEgressMode        = "sec_egress_mode"
+	settingEgressAllow       = "sec_egress_allow"
 )
 
 // RuntimePolicy is the operator-facing configuration of the Phase 2 guard.
@@ -25,14 +27,34 @@ type RuntimePolicy struct {
 	FailClosed bool `json:"fail_closed"`
 	// RiskEngineEnabled turns the signal-based assessment on.
 	RiskEngineEnabled bool `json:"risk_engine_enabled"`
+	// EgressMode is "off" (record only) or "enforce" (refuse unlisted hosts).
+	EgressMode string `json:"egress_mode"`
+	// EgressAllow is the comma/newline separated allowlist: exact hosts,
+	// .suffix, CIDR, or "*".
+	EgressAllow string `json:"egress_allow"`
 }
 
 func (d *DB) GetRuntimePolicy() RuntimePolicy {
-	return RuntimePolicy{
+	p := RuntimePolicy{
 		ReadOnlyMode:      d.GetBool(settingReadOnlyMode, false),
 		FailClosed:        d.GetBool(settingFailClosed, true),
 		RiskEngineEnabled: d.GetBool(settingRiskEngineEnabled, true),
+		EgressMode:        d.GetSettingString(settingEgressMode, "off"),
+		EgressAllow:       d.GetSettingString(settingEgressAllow, ""),
 	}
+	if p.EgressMode != "enforce" {
+		p.EgressMode = "off"
+	}
+	return p
+}
+
+// GetSettingString returns the raw setting or def when unset.
+func (d *DB) GetSettingString(key, def string) string {
+	v, ok, err := d.GetSetting(key)
+	if err != nil || !ok {
+		return def
+	}
+	return v
 }
 
 func (d *DB) SetRuntimePolicy(p RuntimePolicy) error {
@@ -45,7 +67,14 @@ func (d *DB) SetRuntimePolicy(p RuntimePolicy) error {
 			return err
 		}
 	}
-	return nil
+	mode := p.EgressMode
+	if mode != "enforce" {
+		mode = "off"
+	}
+	if err := d.SetSetting(settingEgressMode, mode); err != nil {
+		return err
+	}
+	return d.SetSetting(settingEgressAllow, p.EgressAllow)
 }
 
 func boolString(v bool) string {

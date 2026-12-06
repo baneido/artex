@@ -31,7 +31,19 @@ func (s *Server) secSetRuntimePolicy(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	// Push the egress policy to the recording proxy immediately; a control that
+	// only takes effect after restart is not a control.
+	s.applyEgressPolicy()
 	writeJSON(w, 200, pg.GetRuntimePolicy())
+}
+
+// applyEgressPolicy copies the stored policy into the live proxy.
+func (s *Server) applyEgressPolicy() {
+	if s == nil || s.m == nil || s.m.traffic == nil || s.m.pg == nil {
+		return
+	}
+	pol := s.m.pg.GetRuntimePolicy()
+	s.m.traffic.SetEgressPolicy(pol.EgressMode, pol.EgressAllow)
 }
 
 // GET /api/v1/security/decisions?task=&min_risk=&limit=
