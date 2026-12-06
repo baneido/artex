@@ -1224,6 +1224,32 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/security/lab/runs", s.secListLabRuns)
 	mux.HandleFunc("GET /api/v1/security/lab/summary", s.secLabSummary)
 
+	// Phase 5: authorized detection validation (C05) — plans, runs, imported
+	// results and the coverage/quality report.
+	mux.HandleFunc("GET /api/v1/security/validation/plans", s.secListValidationPlans)
+	mux.HandleFunc("POST /api/v1/security/validation/plans", s.secCreateValidationPlan)
+	mux.HandleFunc("GET /api/v1/security/validation/plans/{id}/cases", s.secListValidationCases)
+	mux.HandleFunc("POST /api/v1/security/validation/plans/{id}/cases", s.secAddValidationCase)
+	mux.HandleFunc("POST /api/v1/security/validation/plans/{id}/approve", s.secApproveValidationPlan)
+	mux.HandleFunc("POST /api/v1/security/validation/plans/{id}/run", s.secStartValidationRun)
+	mux.HandleFunc("GET /api/v1/security/validation/plans/{id}/runs", s.secListValidationRuns)
+	mux.HandleFunc("POST /api/v1/security/validation/runs/{id}/results", s.secImportValidationResults)
+	mux.HandleFunc("GET /api/v1/security/validation/runs/{id}/report", s.secValidationReport)
+
+	// Phase 6: security evolution (C06) — findings, proposals, approval, signed
+	// releases and rollback.
+	mux.HandleFunc("GET /api/v1/security/findings", s.secListFindings)
+	mux.HandleFunc("POST /api/v1/security/findings", s.secCreateFinding)
+	mux.HandleFunc("POST /api/v1/security/findings/from-validation/{runID}", s.secFindingsFromValidation)
+	mux.HandleFunc("GET /api/v1/security/proposals", s.secListProposals)
+	mux.HandleFunc("POST /api/v1/security/proposals", s.secCreateProposal)
+	mux.HandleFunc("POST /api/v1/security/proposals/{id}/approve", s.secDecideProposal)
+	mux.HandleFunc("POST /api/v1/security/proposals/{id}/reject", s.secDecideProposal)
+	mux.HandleFunc("GET /api/v1/security/releases", s.secListReleases)
+	mux.HandleFunc("POST /api/v1/security/releases", s.secCreateRelease)
+	mux.HandleFunc("POST /api/v1/security/releases/{id}/rollback", s.secRollbackRelease)
+	mux.HandleFunc("GET /api/v1/security/releases/{id}/verify", s.secVerifyRelease)
+
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend (no JWT required; the optional Basic Auth gate wraps both). With the
 	// no-embed build the webui handler just 404s (run `next dev` separately).

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/ed25519"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,7 @@ import (
 	"github.com/Autumn-27/artex/oast"
 	"github.com/Autumn-27/artex/security/audit"
 	"github.com/Autumn-27/artex/security/policy"
+	"github.com/Autumn-27/artex/security/release"
 	"github.com/Autumn-27/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -286,6 +288,7 @@ type Manager struct {
 	interceptor *intercept.Interceptor // user-configured tool-call interception rules
 	audit       *audit.Recorder        // behaviour-event recorder (C03)
 	taint       *policy.Taint          // untrusted-content tracker (§2.4), shared per process
+	releaseKey  ed25519.PrivateKey     // signs policy/rule release packages (C06)
 
 	companyMu sync.Mutex // serializes task/company-scope commits with live handle registration
 	// taskStateMu preserves commit order between PostgreSQL lifecycle writes and
@@ -656,8 +659,13 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err := pg.EnsureLLMUsageTable(); err != nil {
 		log.Printf("[llmusage] create table: %v", err)
 	}
+	_, releaseKey, err := release.GenerateKey()
+	if err != nil {
+		pg.Close()
+		return nil, fmt.Errorf("generate release signing key: %w", err)
+	}
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg),
-		audit: audit.NewRecorder(pg, 2048), taint: policy.NewTaint(15*time.Minute, 256)}
+		audit: audit.NewRecorder(pg, 2048), taint: policy.NewTaint(15*time.Minute, 256), releaseKey: releaseKey}
 	if fp, ferr := newDynamicForwardProxy(func() string { return m.GlobalProxy() }); ferr == nil {
 		m.forwardProxy = fp
 		// An empty runtime route means direct egress, even when the persisted

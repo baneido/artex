@@ -92,11 +92,13 @@ import type {
   ProxySwitchLog,
   RepeaterSendRequest,
   RepeaterSendResponse,
+  ReleasePackage,
   RuleImport,
   RuleStatus,
   RuleVersion,
   RuntimePolicy,
   SecurityEvent,
+  SecurityFinding,
   SecuritySource,
   SessionTokenUsage,
   Settings,
@@ -135,7 +137,11 @@ import type {
   TrafficResp,
   UpdateCheck,
   UpdateSettings,
+  UpgradeProposal,
   UsageStats,
+  ValidationPlan,
+  ValidationReport,
+  ValidationRun,
   WorkspaceFile,
   WorkspaceListing,
 } from "@/lib/types";
@@ -1933,6 +1939,29 @@ export const api = {
   securityLabSetEnabled: (id: number, enabled: boolean) =>
     post<LabScenario>(`/v1/security/lab/scenarios/${id}/enabled`, { enabled }),
   securityLabSummary: () => get<LabSummary>("/v1/security/lab/summary"),
+  securityValidationPlans: () =>
+    get<{ plans: ValidationPlan[] }>("/v1/security/validation/plans").then((r) => arr(r.plans)),
+  securityValidationRuns: (planId: number) =>
+    get<{ runs: ValidationRun[] }>(`/v1/security/validation/plans/${planId}/runs`).then((r) => arr(r.runs)),
+  securityValidationReport: (runId: number) => get<ValidationReport>(`/v1/security/validation/runs/${runId}/report`),
+  securityApproveValidationPlan: (id: number) => post<ValidationPlan>(`/v1/security/validation/plans/${id}/approve`),
+  securityStartValidationRun: (id: number) => post<ValidationRun>(`/v1/security/validation/plans/${id}/run`),
+  securityFindings: (status?: string) =>
+    get<{ findings: SecurityFinding[] }>(`/v1/security/findings${status ? `?status=${status}` : ""}`).then((r) =>
+      arr(r.findings),
+    ),
+  securityFindingsFromValidation: (runId: number) =>
+    post<{ findings: SecurityFinding[] }>(`/v1/security/findings/from-validation/${runId}`),
+  securityProposals: () =>
+    get<{ proposals: UpgradeProposal[] }>("/v1/security/proposals").then((r) => arr(r.proposals)),
+  securityDecideProposal: (id: number, approve: boolean) =>
+    post<UpgradeProposal>(`/v1/security/proposals/${id}/${approve ? "approve" : "reject"}`),
+  securityReleases: () => get<{ releases: ReleasePackage[] }>("/v1/security/releases").then((r) => arr(r.releases)),
+  securityCreateRelease: (proposalId: number) =>
+    post<ReleasePackage>("/v1/security/releases", { proposal_id: proposalId }),
+  securityVerifyRelease: (id: number) => get<{ valid: boolean; reason?: string }>(`/v1/security/releases/${id}/verify`),
+  securityRollbackRelease: (id: number) =>
+    post<{ rolled_back: ReleasePackage; current: ReleasePackage | null }>(`/v1/security/releases/${id}/rollback`),
   securityEventsExportUrl: (opts?: { task?: string; format?: "jsonl" | "csv" }) => {
     const sp = new URLSearchParams();
     if (opts?.task) sp.set("task", opts.task);

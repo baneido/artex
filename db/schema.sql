@@ -1946,3 +1946,135 @@ CREATE TABLE IF NOT EXISTS sec_lab_runs (
 );
 CREATE INDEX IF NOT EXISTS idx_sec_lab_runs_scenario
     ON sec_lab_runs(scenario_id, id DESC);
+
+-- =====================================================================
+-- R. Detection validation (C05)
+-- A plan fixes owner, window and stop conditions. A run executes the plan's
+-- cases; results are imported from whatever the defended product observed.
+-- Nothing here sends traffic to a third party.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS sec_validation_plans (
+    id              BIGSERIAL PRIMARY KEY,
+    tenant_id       TEXT NOT NULL DEFAULT 'default',
+    name            TEXT NOT NULL,
+    owner           TEXT NOT NULL DEFAULT '',
+    asset_scope     TEXT NOT NULL DEFAULT '',
+    window_start    TIMESTAMPTZ,
+    window_end      TIMESTAMPTZ,
+    stop_conditions TEXT NOT NULL DEFAULT '',
+    -- draft / approved / running / completed / cancelled
+    status          TEXT NOT NULL DEFAULT 'draft',
+    approved_by     TEXT NOT NULL DEFAULT '',
+    approved_at     TIMESTAMPTZ,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sec_plans_status ON sec_validation_plans(tenant_id, status, id DESC);
+DROP TRIGGER IF EXISTS trg_sec_validation_plans_upd ON sec_validation_plans;
+CREATE TRIGGER trg_sec_validation_plans_upd BEFORE UPDATE ON sec_validation_plans
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS sec_validation_cases (
+    id          BIGSERIAL PRIMARY KEY,
+    tenant_id   TEXT NOT NULL DEFAULT 'default',
+    plan_id     BIGINT NOT NULL REFERENCES sec_validation_plans(id) ON DELETE CASCADE,
+    name        TEXT NOT NULL,
+    technique   TEXT NOT NULL DEFAULT '',
+    -- true = the defended product is expected to alert (positive case);
+    -- false = it must stay quiet (negative / false-positive control).
+    expected_alert BOOLEAN NOT NULL DEFAULT true,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (plan_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS sec_validation_runs (
+    id          BIGSERIAL PRIMARY KEY,
+    tenant_id   TEXT NOT NULL DEFAULT 'default',
+    plan_id     BIGINT NOT NULL REFERENCES sec_validation_plans(id) ON DELETE CASCADE,
+    -- running / completed / failed
+    status      TEXT NOT NULL DEFAULT 'running',
+    started_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at TIMESTAMPTZ,
+    notes       TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_sec_validation_runs_plan ON sec_validation_runs(plan_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS sec_validation_results (
+    id          BIGSERIAL PRIMARY KEY,
+    tenant_id   TEXT NOT NULL DEFAULT 'default',
+    run_id      BIGINT NOT NULL REFERENCES sec_validation_runs(id) ON DELETE CASCADE,
+    case_id     BIGINT NOT NULL REFERENCES sec_validation_cases(id) ON DELETE CASCADE,
+    observed    BOOLEAN NOT NULL DEFAULT false,
+    alert_ref   TEXT NOT NULL DEFAULT '',
+    severity    TEXT NOT NULL DEFAULT '',
+    latency_ms  INTEGER NOT NULL DEFAULT -1,
+    evidence    TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (run_id, case_id)
+);
+
+-- =====================================================================
+-- S. Security evolution (C06)
+-- Finding -> upgrade proposal -> approval -> signed release -> rollback.
+-- Every step keeps its evidence and actor; a release cannot exist without an
+-- approved proposal, and a rollback targets the previous release explicitly.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS sec_findings (
+    id          BIGSERIAL PRIMARY KEY,
+    tenant_id   TEXT NOT NULL DEFAULT 'default',
+    source_type TEXT NOT NULL
+                   CHECK (source_type IN ('validation','lab','intel','manual')),
+    source_ref  TEXT NOT NULL DEFAULT '',
+    dedupe_key  TEXT NOT NULL,
+    severity    TEXT NOT NULL DEFAULT 'medium'
+                   CHECK (severity IN ('info','low','medium','high','critical')),
+    confidence  REAL NOT NULL DEFAULT 0.5 CHECK (confidence >= 0 AND confidence <= 1),
+    status      TEXT NOT NULL DEFAULT 'open'
+                   CHECK (status IN ('open','accepted','fixed','dismissed')),
+    title       TEXT NOT NULL,
+    detail      TEXT NOT NULL DEFAULT '',
+    evidence    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, dedupe_key)
+);
+DROP TRIGGER IF EXISTS trg_sec_findings_upd ON sec_findings;
+CREATE TRIGGER trg_sec_findings_upd BEFORE UPDATE ON sec_findings
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+CREATE INDEX IF NOT EXISTS idx_sec_findings_status ON sec_findings(tenant_id, status, id DESC);
+
+CREATE TABLE IF NOT EXISTS sec_upgrade_proposals (
+    id             BIGSERIAL PRIMARY KEY,
+    tenant_id      TEXT NOT NULL DEFAULT 'default',
+    finding_id     BIGINT NOT NULL REFERENCES sec_findings(id) ON DELETE CASCADE,
+    problem        TEXT NOT NULL,
+    root_cause     TEXT NOT NULL DEFAULT '',
+    change_summary TEXT NOT NULL,
+    risk           TEXT NOT NULL DEFAULT '',
+    test_plan      TEXT NOT NULL DEFAULT '',
+    rollback_plan  TEXT NOT NULL DEFAULT '',
+    status         TEXT NOT NULL DEFAULT 'draft'
+                      CHECK (status IN ('draft','approved','rejected','released')),
+    approved_by    TEXT NOT NULL DEFAULT '',
+    approved_at    TIMESTAMPTZ,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+DROP TRIGGER IF EXISTS trg_sec_proposals_upd ON sec_upgrade_proposals;
+CREATE TRIGGER trg_sec_proposals_upd BEFORE UPDATE ON sec_upgrade_proposals
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS sec_release_packages (
+    id            BIGSERIAL PRIMARY KEY,
+    tenant_id     TEXT NOT NULL DEFAULT 'default',
+    proposal_id   BIGINT NOT NULL REFERENCES sec_upgrade_proposals(id) ON DELETE CASCADE,
+    version       INTEGER NOT NULL,
+    package_hash  TEXT NOT NULL,
+    signature     TEXT NOT NULL,
+    public_key    TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'released'
+                     CHECK (status IN ('released','rolled_back')),
+    released_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    rolled_back_at TIMESTAMPTZ,
+    UNIQUE (tenant_id, version)
+);

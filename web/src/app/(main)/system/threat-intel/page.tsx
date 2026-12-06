@@ -26,13 +26,18 @@ import type {
   LabSummary,
   PolicyDecision,
   PolicyDecisionSummary,
+  ReleasePackage,
   RuleImport,
   RuleStatus,
   RuleVersion,
   RuntimePolicy,
   SecurityEvent,
+  SecurityFinding,
   SecuritySource,
   ThreatIndicator,
+  UpgradeProposal,
+  ValidationPlan,
+  ValidationReport,
 } from "@/lib/types";
 
 const STATUS_BADGE: Record<string, string> = {
@@ -118,6 +123,11 @@ export default function ThreatIntelPage() {
   const [labScenarios, setLabScenarios] = React.useState<LabScenario[]>([]);
   const [labRuns, setLabRuns] = React.useState<LabRun[]>([]);
   const [labSummary, setLabSummary] = React.useState<LabSummary | null>(null);
+  const [plans, setPlans] = React.useState<ValidationPlan[]>([]);
+  const [planReports, setPlanReports] = React.useState<Record<number, ValidationReport | null>>({});
+  const [findings, setFindings] = React.useState<SecurityFinding[]>([]);
+  const [proposals, setProposals] = React.useState<UpgradeProposal[]>([]);
+  const [releases, setReleases] = React.useState<ReleasePackage[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [sourceDialog, setSourceDialog] = React.useState(false);
   const [importDialog, setImportDialog] = React.useState(false);
@@ -126,21 +136,26 @@ export default function ThreatIntelPage() {
   const loadAll = React.useCallback(async () => {
     setLoading(true);
     try {
-      const [s, i, r, ind, pol, dec, sum, ev, ch, ah, labs, labr, labsum] = await Promise.all([
-        api.securitySources(),
-        api.securityImports(),
-        api.securityRules(),
-        api.securityIndicators(),
-        api.securityRuntimePolicy(),
-        api.securityDecisions({ limit: 100 }),
-        api.securityDecisionSummary(),
-        api.securityEvents({ limit: 200 }),
-        api.securityVerifyChain(),
-        api.securityAuditHealth(),
-        api.securityLabScenarios(),
-        api.securityLabRuns(),
-        api.securityLabSummary(),
-      ]);
+      const [s, i, r, ind, pol, dec, sum, ev, ch, ah, labs, labr, labsum, planList, findingList, propList, relList] =
+        await Promise.all([
+          api.securitySources(),
+          api.securityImports(),
+          api.securityRules(),
+          api.securityIndicators(),
+          api.securityRuntimePolicy(),
+          api.securityDecisions({ limit: 100 }),
+          api.securityDecisionSummary(),
+          api.securityEvents({ limit: 200 }),
+          api.securityVerifyChain(),
+          api.securityAuditHealth(),
+          api.securityLabScenarios(),
+          api.securityLabRuns(),
+          api.securityLabSummary(),
+          api.securityValidationPlans(),
+          api.securityFindings(),
+          api.securityProposals(),
+          api.securityReleases(),
+        ]);
       setSources(s);
       setImports(i);
       setRules(r);
@@ -154,6 +169,19 @@ export default function ThreatIntelPage() {
       setLabScenarios(labs);
       setLabRuns(labr);
       setLabSummary(labsum);
+      setPlans(planList);
+      setFindings(findingList);
+      setProposals(propList);
+      setReleases(relList);
+      const rep: Record<number, ValidationReport | null> = {};
+      await Promise.all(
+        planList.map(async (plan) => {
+          const runs = await api.securityValidationRuns(plan.id);
+          const done = runs.find((r) => r.status === "completed");
+          rep[plan.id] = done ? await api.securityValidationReport(done.id) : null;
+        }),
+      );
+      setPlanReports(rep);
     } catch (err) {
       toast.error((err as Error).message);
     } finally {
@@ -228,6 +256,51 @@ export default function ThreatIntelPage() {
     }
   }
 
+  async function approvePlan(id: number) {
+    try {
+      await api.securityApproveValidationPlan(id);
+      await loadAll();
+    } catch (err) {
+      toast.error((err as Error).message);
+    }
+  }
+
+  async function startPlanRun(id: number) {
+    try {
+      await api.securityStartValidationRun(id);
+      await loadAll();
+    } catch (err) {
+      toast.error((err as Error).message);
+    }
+  }
+
+  async function decideProposal(id: number, approve: boolean) {
+    try {
+      await api.securityDecideProposal(id, approve);
+      await loadAll();
+    } catch (err) {
+      toast.error((err as Error).message);
+    }
+  }
+
+  async function cutRelease(proposalId: number) {
+    try {
+      await api.securityCreateRelease(proposalId);
+      await loadAll();
+    } catch (err) {
+      toast.error((err as Error).message);
+    }
+  }
+
+  async function rollbackRelease(id: number) {
+    try {
+      await api.securityRollbackRelease(id);
+      await loadAll();
+    } catch (err) {
+      toast.error((err as Error).message);
+    }
+  }
+
   async function runLab(scenarioId?: number) {
     try {
       if (scenarioId) {
@@ -240,6 +313,10 @@ export default function ThreatIntelPage() {
         api.securityLabScenarios(),
         api.securityLabRuns(),
         api.securityLabSummary(),
+        api.securityValidationPlans(),
+        api.securityFindings(),
+        api.securityProposals(),
+        api.securityReleases(),
       ]);
       setLabScenarios(scenarios);
       setLabRuns(runs);
@@ -285,6 +362,7 @@ export default function ThreatIntelPage() {
           <TabsTrigger value="runtime">{t("tabs.runtime")}</TabsTrigger>
           <TabsTrigger value="timeline">{t("tabs.timeline")}</TabsTrigger>
           <TabsTrigger value="lab">{t("tabs.lab")}</TabsTrigger>
+          <TabsTrigger value="evolution">{t("tabs.evolution")}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="sources" className="mt-3">
@@ -762,6 +840,190 @@ export default function ThreatIntelPage() {
                     <TableRow>
                       <TableCell colSpan={5} className="py-8 text-center text-muted-foreground text-sm">
                         {t("lab.empty")}
+                      </TableCell>
+                    </TableRow>
+                  ) : null}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="evolution" className="mt-3 space-y-3">
+          <div>
+            <div className="font-medium">{t("evolution.validationTitle")}</div>
+            <p className="mt-1 text-muted-foreground text-sm">{t("evolution.validationHint")}</p>
+          </div>
+          <Card>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>{t("evolution.plan")}</TableHead>
+                    <TableHead>{t("evolution.status")}</TableHead>
+                    <TableHead>{t("evolution.detection")}</TableHead>
+                    <TableHead>{t("evolution.falsePositive")}</TableHead>
+                    <TableHead>{t("evolution.evidence")}</TableHead>
+                    <TableHead className="w-40" />
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {plans.map((plan) => {
+                    const rep = planReports[plan.id];
+                    return (
+                      <TableRow key={plan.id}>
+                        <TableCell>
+                          <div className="font-medium">{plan.name}</div>
+                          <div className="text-muted-foreground text-xs">{plan.owner || "—"}</div>
+                        </TableCell>
+                        <TableCell>
+                          <StatusPill value={plan.status} />
+                        </TableCell>
+                        <TableCell className="tabular-nums">
+                          {rep ? `${(rep.report.detection_rate * 100).toFixed(1)}%` : "—"}
+                        </TableCell>
+                        <TableCell className="tabular-nums">
+                          {rep ? `${(rep.report.false_positive_rate * 100).toFixed(1)}%` : "—"}
+                        </TableCell>
+                        <TableCell className="tabular-nums">
+                          {rep ? `${(rep.report.evidence_rate * 100).toFixed(1)}%` : "—"}
+                        </TableCell>
+                        <TableCell>
+                          <div className="flex gap-1">
+                            {plan.status === "draft" ? (
+                              <Button size="sm" variant="outline" onClick={() => void approvePlan(plan.id)}>
+                                {t("evolution.approve")}
+                              </Button>
+                            ) : null}
+                            {plan.status === "approved" ? (
+                              <Button size="sm" variant="outline" onClick={() => void startPlanRun(plan.id)}>
+                                {t("evolution.run")}
+                              </Button>
+                            ) : null}
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                  {plans.length === 0 && !loading ? (
+                    <TableRow>
+                      <TableCell colSpan={6} className="py-6 text-center text-muted-foreground text-sm">
+                        {t("evolution.noPlans")}
+                      </TableCell>
+                    </TableRow>
+                  ) : null}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+
+          <div>
+            <div className="font-medium">{t("evolution.findingsTitle")}</div>
+            <p className="mt-1 text-muted-foreground text-sm">{t("evolution.findingsHint")}</p>
+          </div>
+          <Card>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>{t("evolution.finding")}</TableHead>
+                    <TableHead>{t("evolution.severity")}</TableHead>
+                    <TableHead>{t("evolution.status")}</TableHead>
+                    <TableHead>{t("evolution.proposal")}</TableHead>
+                    <TableHead className="w-56" />
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {findings.map((f) => {
+                    const prop = proposals.find((p) => p.finding_id === f.id);
+                    const rel = prop
+                      ? releases.find((r) => r.proposal_id === prop.id && r.status === "released")
+                      : undefined;
+                    return (
+                      <TableRow key={f.id}>
+                        <TableCell>
+                          <div className="font-medium">{f.title}</div>
+                          <div className="text-muted-foreground text-xs">{f.source_type}</div>
+                        </TableCell>
+                        <TableCell>
+                          <StatusPill value={f.severity} map={SEVERITY_BADGE} />
+                        </TableCell>
+                        <TableCell>
+                          <StatusPill value={f.status} />
+                        </TableCell>
+                        <TableCell>
+                          {prop ? <StatusPill value={prop.status} /> : "—"}
+                          {rel ? <div className="text-muted-foreground text-xs">v{rel.version}</div> : null}
+                        </TableCell>
+                        <TableCell>
+                          <div className="flex flex-wrap gap-1">
+                            {prop?.status === "draft" ? (
+                              <>
+                                <Button size="sm" variant="outline" onClick={() => void decideProposal(prop.id, true)}>
+                                  {t("evolution.approve")}
+                                </Button>
+                                <Button size="sm" variant="ghost" onClick={() => void decideProposal(prop.id, false)}>
+                                  {t("evolution.reject")}
+                                </Button>
+                              </>
+                            ) : null}
+                            {prop?.status === "approved" ? (
+                              <Button size="sm" variant="outline" onClick={() => void cutRelease(prop.id)}>
+                                {t("evolution.release")}
+                              </Button>
+                            ) : null}
+                            {rel ? (
+                              <Button size="sm" variant="ghost" onClick={() => void rollbackRelease(rel.id)}>
+                                {t("evolution.rollback")}
+                              </Button>
+                            ) : null}
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                  {findings.length === 0 && !loading ? (
+                    <TableRow>
+                      <TableCell colSpan={5} className="py-6 text-center text-muted-foreground text-sm">
+                        {t("evolution.noFindings")}
+                      </TableCell>
+                    </TableRow>
+                  ) : null}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+
+          <div>
+            <div className="font-medium">{t("evolution.releasesTitle")}</div>
+            <p className="mt-1 text-muted-foreground text-sm">{t("evolution.releasesHint")}</p>
+          </div>
+          <Card>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>{t("evolution.version")}</TableHead>
+                    <TableHead>{t("evolution.hash")}</TableHead>
+                    <TableHead>{t("evolution.status")}</TableHead>
+                    <TableHead>{t("evolution.releasedAt")}</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {releases.map((r) => (
+                    <TableRow key={r.id}>
+                      <TableCell className="tabular-nums">v{r.version}</TableCell>
+                      <TableCell className="max-w-[320px] truncate font-mono text-xs">{r.package_hash}</TableCell>
+                      <TableCell>
+                        <StatusPill value={r.status} />
+                      </TableCell>
+                      <TableCell className="text-muted-foreground text-xs">{fmtTime(r.released_at)}</TableCell>
+                    </TableRow>
+                  ))}
+                  {releases.length === 0 && !loading ? (
+                    <TableRow>
+                      <TableCell colSpan={4} className="py-6 text-center text-muted-foreground text-sm">
+                        {t("evolution.noReleases")}
                       </TableCell>
                     </TableRow>
                   ) : null}

@@ -2210,3 +2210,82 @@ export interface LabSummary {
   last_fail: number;
   by_category: Record<string, number>;
 }
+
+// ---- Detection validation (C05) ----
+
+export interface ValidationPlan {
+  id: number;
+  name: string;
+  owner: string;
+  asset_scope: string;
+  window_start: string | null;
+  window_end: string | null;
+  stop_conditions: string;
+  status: "draft" | "approved" | "running" | "completed" | "cancelled";
+  approved_by: string;
+  approved_at: string | null;
+  created_at: string;
+}
+
+export interface ValidationRun {
+  id: number;
+  plan_id: number;
+  status: string;
+  started_at: string;
+  finished_at: string | null;
+  notes: string;
+}
+
+export interface ValidationReport {
+  run: ValidationRun;
+  report: {
+    total_cases: number;
+    positive_cases: number;
+    negative_cases: number;
+    detection_rate: number;
+    false_positive_rate: number;
+    evidence_rate: number;
+    avg_latency_ms: number;
+    missed_cases: number[];
+    false_positive_cases: number[];
+  };
+  cases: unknown[];
+}
+
+// ---- Security evolution (C06) ----
+
+export interface SecurityFinding {
+  id: number;
+  source_type: string;
+  source_ref: string;
+  severity: string;
+  confidence: number;
+  status: "open" | "accepted" | "fixed" | "dismissed";
+  title: string;
+  detail: string;
+  created_at: string;
+}
+
+export interface UpgradeProposal {
+  id: number;
+  finding_id: number;
+  problem: string;
+  change_summary: string;
+  risk: string;
+  test_plan: string;
+  rollback_plan: string;
+  status: "draft" | "approved" | "rejected" | "released";
+  approved_by: string;
+  approved_at: string | null;
+}
+
+export interface ReleasePackage {
+  id: number;
+  proposal_id: number;
+  version: number;
+  package_hash: string;
+  signature: string;
+  status: "released" | "rolled_back";
+  released_at: string;
+  rolled_back_at: string | null;
+}
