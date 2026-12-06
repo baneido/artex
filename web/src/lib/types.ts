@@ -2143,3 +2143,32 @@ export interface PolicyDecisionSummary {
   by_level: Record<string, number>;
   by_action: Record<string, number>;
 }
+
+// ---- Behaviour events (C03) ----
+
+export interface SecurityEvent {
+  id: number;
+  trace_id: string;
+  span_id: string;
+  parent_span_id: string;
+  task_id: string;
+  agent: string;
+  event_type: string;
+  severity: "info" | "low" | "medium" | "high" | "critical";
+  occurred_at: string;
+  attributes: Record<string, unknown>;
+  prev_hash: string;
+  integrity_hash: string;
+}
+
+export interface ChainVerification {
+  checked: number;
+  valid: boolean;
+  broken_at?: number;
+  reason?: string;
+}
+
+export interface AuditHealth {
+  enabled: boolean;
+  stats?: { enqueued: number; written: number; failed: number; dropped: number };
+}

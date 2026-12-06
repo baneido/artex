@@ -533,7 +533,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		s.cfgMu.Lock()
 		profName := s.llmProf
 		s.cfgMu.Unlock()
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled).WithAuditor(s.m.audit)
 		prov = bindSideProvider(prov, cfg, 0, profName)
 	}
 	s.cfgMu.Lock()
@@ -726,7 +726,7 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 		return nil, agent.Config{}, false
 	}
 	if profile != nil {
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profile.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profile.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled).WithAuditor(s.m.audit)
 		prov = bindSideProvider(prov, cfg, id, profile.Name)
 	}
 	s.provByProfile[id] = &provEntry{prov: prov, cfg: cfg, jev: false}
@@ -1205,6 +1205,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/v1/security/policy", s.secSetRuntimePolicy)
 	mux.HandleFunc("GET /api/v1/security/decisions", s.secListDecisions)
 	mux.HandleFunc("GET /api/v1/security/decisions/summary", s.secDecisionSummary)
+
+	// Phase 3: append-only behaviour events (C03) — query, task timeline, chain
+	// verification, export and collection health.
+	mux.HandleFunc("GET /api/v1/security/events", s.secListEvents)
+	mux.HandleFunc("GET /api/v1/security/events/verify", s.secVerifyChain)
+	mux.HandleFunc("GET /api/v1/security/events/export", s.secExportEvents)
+	mux.HandleFunc("GET /api/v1/security/events/health", s.secAuditHealth)
+	mux.HandleFunc("GET /api/v1/security/tasks/{id}/timeline", s.secTaskTimeline)
 
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend (no JWT required; the optional Basic Auth gate wraps both). With the

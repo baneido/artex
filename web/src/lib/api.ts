@@ -17,8 +17,10 @@ import type {
   AssetInterceptRule,
   AssetInterceptRuleInput,
   Audit,
+  AuditHealth,
   BatchCategoryItem,
   BatchControlItem,
+  ChainVerification,
   ChatAttachment,
   CommandRecord,
   Company,
@@ -91,6 +93,7 @@ import type {
   RuleStatus,
   RuleVersion,
   RuntimePolicy,
+  SecurityEvent,
   SecuritySource,
   SessionTokenUsage,
   Settings,
@@ -1900,6 +1903,28 @@ export const api = {
     );
   },
   securityDecisionSummary: () => get<PolicyDecisionSummary>("/v1/security/decisions/summary"),
+  securityEvents: (opts?: { task?: string; trace?: string; type?: string; minSeverity?: string; limit?: number }) => {
+    const sp = new URLSearchParams();
+    if (opts?.task) sp.set("task", opts.task);
+    if (opts?.trace) sp.set("trace", opts.trace);
+    if (opts?.type) sp.set("type", opts.type);
+    if (opts?.minSeverity) sp.set("min_severity", opts.minSeverity);
+    if (opts?.limit) sp.set("limit", String(opts.limit));
+    const q = sp.toString();
+    return get<{ events: SecurityEvent[] }>(`/v1/security/events${q ? `?${q}` : ""}`).then((r) => arr(r.events));
+  },
+  securityTaskTimeline: (taskId: string) =>
+    get<{ task_id: string; events: SecurityEvent[] }>(`/v1/security/tasks/${encodeURIComponent(taskId)}/timeline`).then(
+      (r) => arr(r.events),
+    ),
+  securityVerifyChain: () => get<ChainVerification>("/v1/security/events/verify"),
+  securityAuditHealth: () => get<AuditHealth>("/v1/security/events/health"),
+  securityEventsExportUrl: (opts?: { task?: string; format?: "jsonl" | "csv" }) => {
+    const sp = new URLSearchParams();
+    if (opts?.task) sp.set("task", opts.task);
+    sp.set("format", opts?.format ?? "jsonl");
+    return `/api/v1/security/events/export?${sp}`;
+  },
   securityImportIndicators: (
     indicators: { type: ThreatIndicator["type"]; value: string; confidence?: number }[],
     sourceId?: number | null,

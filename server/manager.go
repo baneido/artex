@@ -22,6 +22,7 @@ import (
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/oast"
+	"github.com/Autumn-27/artex/security/audit"
 	"github.com/Autumn-27/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -282,6 +283,7 @@ type Manager struct {
 	oast        *oast.OAST             // out-of-band callback listener (nil unless ARTEX_OAST=1)
 	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
 	interceptor *intercept.Interceptor // user-configured tool-call interception rules
+	audit       *audit.Recorder        // behaviour-event recorder (C03)
 
 	companyMu sync.Mutex // serializes task/company-scope commits with live handle registration
 	// taskStateMu preserves commit order between PostgreSQL lifecycle writes and
@@ -652,7 +654,8 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err := pg.EnsureLLMUsageTable(); err != nil {
 		log.Printf("[llmusage] create table: %v", err)
 	}
-	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg),
+		audit: audit.NewRecorder(pg, 2048)}
 	if fp, ferr := newDynamicForwardProxy(func() string { return m.GlobalProxy() }); ferr == nil {
 		m.forwardProxy = fp
 		// An empty runtime route means direct egress, even when the persisted
@@ -1197,6 +1200,9 @@ func (m *Manager) Close() error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.audit != nil {
+		m.audit.Close()
+	}
 	if m.traffic != nil {
 		m.traffic.Close()
 	}
@@ -1218,6 +1224,7 @@ func (m *Manager) guardForTask() *guard.Guard {
 	if m.pg != nil {
 		g.WithRisk(guard.NewRiskEvaluator(m.pg))
 	}
+	g.WithAudit(m.audit)
 	return g
 }
 

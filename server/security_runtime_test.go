@@ -31,7 +31,8 @@ func TestSecurityRuntimePolicyAndDecisionsAPI(t *testing.T) {
 	}
 
 	body := `{"read_only_mode":true,"fail_closed":true,"risk_engine_enabled":true}`
-	if w := request(http.MethodPut, "/api/v1/security/policy", body); w.Code != http.StatusOK {
+	w = request(http.MethodPut, "/api/v1/security/policy", body)
+	if w.Code != http.StatusOK {
 		t.Fatalf("put policy status=%d body=%s", w.Code, w.Body)
 	}
 	var updated struct {

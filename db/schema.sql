@@ -1869,3 +1869,35 @@ CREATE INDEX IF NOT EXISTS idx_sec_decisions_task
 CREATE INDEX IF NOT EXISTS idx_sec_decisions_risky
     ON sec_policy_decisions(tenant_id, risk_level, id DESC)
     WHERE risk_level IN ('high','critical');
+
+-- =====================================================================
+-- P. Behaviour events (C03)
+-- Append-only. Each row chains to the previous one via prev_hash/integrity_hash
+-- so a deleted or edited row breaks verification. The chain is global per tenant
+-- and serialized by an advisory lock during append.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS sec_security_events (
+    id             BIGSERIAL PRIMARY KEY,
+    tenant_id      TEXT NOT NULL DEFAULT 'default',
+    trace_id       TEXT NOT NULL,
+    span_id        TEXT NOT NULL,
+    parent_span_id TEXT NOT NULL DEFAULT '',
+    task_id        TEXT NOT NULL DEFAULT '',
+    agent          TEXT NOT NULL DEFAULT '',
+    event_type     TEXT NOT NULL,
+    severity       TEXT NOT NULL DEFAULT 'info'
+                      CHECK (severity IN ('info','low','medium','high','critical')),
+    occurred_at    TIMESTAMPTZ NOT NULL,
+    attributes     JSONB NOT NULL DEFAULT '{}'::jsonb,
+    prev_hash      TEXT NOT NULL DEFAULT '',
+    integrity_hash TEXT NOT NULL,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sec_events_task
+    ON sec_security_events(tenant_id, task_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_sec_events_trace
+    ON sec_security_events(tenant_id, trace_id, id);
+CREATE INDEX IF NOT EXISTS idx_sec_events_time
+    ON sec_security_events(tenant_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sec_events_type
+    ON sec_security_events(tenant_id, event_type, id DESC);

@@ -18,6 +18,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import type {
+  AuditHealth,
+  ChainVerification,
   DetectionRule,
   PolicyDecision,
   PolicyDecisionSummary,
@@ -25,6 +27,7 @@ import type {
   RuleStatus,
   RuleVersion,
   RuntimePolicy,
+  SecurityEvent,
   SecuritySource,
   ThreatIndicator,
 } from "@/lib/types";
@@ -106,6 +109,9 @@ export default function ThreatIntelPage() {
   const [runtime, setRuntime] = React.useState<RuntimePolicy | null>(null);
   const [decisions, setDecisions] = React.useState<PolicyDecision[]>([]);
   const [riskSummary, setRiskSummary] = React.useState<PolicyDecisionSummary | null>(null);
+  const [events, setEvents] = React.useState<SecurityEvent[]>([]);
+  const [chain, setChain] = React.useState<ChainVerification | null>(null);
+  const [auditHealth, setAuditHealth] = React.useState<AuditHealth | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [sourceDialog, setSourceDialog] = React.useState(false);
   const [importDialog, setImportDialog] = React.useState(false);
@@ -114,7 +120,7 @@ export default function ThreatIntelPage() {
   const loadAll = React.useCallback(async () => {
     setLoading(true);
     try {
-      const [s, i, r, ind, pol, dec, sum] = await Promise.all([
+      const [s, i, r, ind, pol, dec, sum, ev, ch, ah] = await Promise.all([
         api.securitySources(),
         api.securityImports(),
         api.securityRules(),
@@ -122,6 +128,9 @@ export default function ThreatIntelPage() {
         api.securityRuntimePolicy(),
         api.securityDecisions({ limit: 100 }),
         api.securityDecisionSummary(),
+        api.securityEvents({ limit: 200 }),
+        api.securityVerifyChain(),
+        api.securityAuditHealth(),
       ]);
       setSources(s);
       setImports(i);
@@ -130,6 +139,9 @@ export default function ThreatIntelPage() {
       setRuntime(pol);
       setDecisions(dec);
       setRiskSummary(sum);
+      setEvents(ev);
+      setChain(ch);
+      setAuditHealth(ah);
     } catch (err) {
       toast.error((err as Error).message);
     } finally {
@@ -238,6 +250,7 @@ export default function ThreatIntelPage() {
             {t("tabs.indicators")} ({indicators.length})
           </TabsTrigger>
           <TabsTrigger value="runtime">{t("tabs.runtime")}</TabsTrigger>
+          <TabsTrigger value="timeline">{t("tabs.timeline")}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="sources" className="mt-3">
@@ -539,6 +552,89 @@ export default function ThreatIntelPage() {
                     <TableRow>
                       <TableCell colSpan={6} className="py-8 text-center text-muted-foreground text-sm">
                         {t("runtime.empty")}
+                      </TableCell>
+                    </TableRow>
+                  ) : null}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="timeline" className="mt-3 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-3">
+              <span className="font-medium">{t("timeline.title")}</span>
+              {chain ? (
+                <span
+                  className={`rounded-full px-2 py-0.5 font-medium text-[11px] ${
+                    chain.valid ? "bg-emerald-500/10 text-emerald-700" : "bg-red-500/10 text-red-700"
+                  }`}
+                >
+                  {chain.valid
+                    ? t("timeline.chainOk", { count: chain.checked })
+                    : t("timeline.chainBroken", { id: chain.broken_at ?? 0 })}
+                </span>
+              ) : null}
+              {auditHealth ? (
+                <span className="text-muted-foreground text-xs">
+                  {t("timeline.collector", {
+                    written: auditHealth.stats?.written ?? 0,
+                    dropped: auditHealth.stats?.dropped ?? 0,
+                  })}
+                </span>
+              ) : null}
+            </div>
+            <div className="flex gap-2">
+              <Button variant="outline" size="sm" asChild>
+                <a href={api.securityEventsExportUrl({ format: "jsonl" })} target="_blank" rel="noreferrer">
+                  {t("timeline.exportJsonl")}
+                </a>
+              </Button>
+              <Button variant="outline" size="sm" asChild>
+                <a href={api.securityEventsExportUrl({ format: "csv" })} target="_blank" rel="noreferrer">
+                  {t("timeline.exportCsv")}
+                </a>
+              </Button>
+            </div>
+          </div>
+
+          <Card>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>{t("timeline.time")}</TableHead>
+                    <TableHead>{t("timeline.severity")}</TableHead>
+                    <TableHead>{t("timeline.event")}</TableHead>
+                    <TableHead>{t("timeline.tool")}</TableHead>
+                    <TableHead>{t("timeline.trace")}</TableHead>
+                    <TableHead>{t("timeline.task")}</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {events.map((e) => (
+                    <TableRow key={e.id}>
+                      <TableCell className="whitespace-nowrap text-muted-foreground text-xs">
+                        {fmtTime(e.occurred_at)}
+                      </TableCell>
+                      <TableCell>
+                        <StatusPill value={e.severity} map={SEVERITY_BADGE} />
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">{e.event_type}</TableCell>
+                      <TableCell className="font-mono text-xs">
+                        {String((e.attributes as { tool?: unknown }).tool ?? "—")}
+                      </TableCell>
+                      <TableCell className="max-w-[180px] truncate font-mono text-muted-foreground text-xs">
+                        {e.trace_id}
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">{e.task_id || "—"}</TableCell>
+                    </TableRow>
+                  ))}
+                  {events.length === 0 && !loading ? (
+                    <TableRow>
+                      <TableCell colSpan={6} className="py-8 text-center text-muted-foreground text-sm">
+                        {t("timeline.empty")}
                       </TableCell>
                     </TableRow>
                   ) : null}

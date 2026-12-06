@@ -9,12 +9,15 @@ package guard
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"regexp"
 	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/security/audit"
 	"github.com/Autumn-27/artex/security/policy"
 	"github.com/Autumn-27/norma/hook"
 )
@@ -36,6 +39,7 @@ type Guard struct {
 	reg         *hook.Registry
 	interceptor *intercept.Interceptor // optional; nil disables user-configured rules
 	risk        RiskAssessor           // optional; nil disables §2.4 risk assessment
+	events      *audit.Recorder        // optional; nil disables C03 behaviour events
 	// onQuarantine pauses the whole task when a Critical assessment fires. nil =
 	// no quarantine handler (the call is still blocked, the task keeps running).
 	onQuarantine func(taskID, reason string)
@@ -74,6 +78,12 @@ func (g *Guard) WithQuarantine(fn func(taskID, reason string)) *Guard {
 	return g
 }
 
+// WithAudit wires the C03 behaviour-event recorder into the guard.
+func (g *Guard) WithAudit(r *audit.Recorder) *Guard {
+	g.events = r
+	return g
+}
+
 // Hooks returns the hook registry to attach to an agent session.
 func (g *Guard) Hooks() *hook.Registry { return g.reg }
 
@@ -98,10 +108,64 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 		cmd = in.Text
 	}
 	g.record(ev.ToolName, "allow", "", cmd)
+	g.emitEvent(ctx, audit.TypeToolRequested, audit.SeverityInfo, ev.ToolName, map[string]any{
+		"command": truncate(cmd, 200),
+	})
 	if res, decided := g.assessRisk(ctx, ev); decided {
+		if res.Decision == "block" {
+			g.emitEvent(ctx, audit.TypeToolBlocked, audit.SeverityHigh, ev.ToolName, map[string]any{
+				"reason": truncate(res.Message, 300),
+			})
+		}
 		return res
 	}
-	return g.applyIntercept(ctx, ev)
+	res := g.applyIntercept(ctx, ev)
+	if res.Decision == "block" {
+		g.emitEvent(ctx, audit.TypeToolBlocked, audit.SeverityMedium, ev.ToolName, map[string]any{
+			"reason": truncate(res.Message, 300),
+		})
+	} else {
+		g.emitEvent(ctx, audit.TypeToolAllowed, audit.SeverityInfo, ev.ToolName, nil)
+	}
+	return res
+}
+
+// emitEvent records one guard-side behaviour event. It is a no-op when no
+// recorder is wired, so the guard stays usable in tests without a database.
+func (g *Guard) emitEvent(ctx context.Context, typ audit.EventType, sev audit.Severity, tool string, attrs map[string]any) {
+	if g.events == nil {
+		return
+	}
+	if attrs == nil {
+		attrs = map[string]any{}
+	}
+	attrs["tool"] = tool
+	taskID, agentName := taskContext(ctx)
+	traceID := audit.TraceFrom(ctx)
+	if traceID == "" {
+		traceID = audit.NewTraceID()
+	}
+	g.events.Emit(ctx, &audit.Event{
+		TraceID: traceID, TaskID: taskID, Agent: agentName,
+		Type: typ, Severity: sev, Attributes: attrs,
+	})
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "…"
+}
+
+// digestBytes returns a short content hash so a timeline can reference a tool
+// result without storing the result itself.
+func digestBytes(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:8])
 }
 
 // assessRisk runs the §2.4 assessment and turns its verdict into a hook result.
@@ -222,7 +286,12 @@ var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit
 // postToolUse is the Observer failure-attribution hook (G5): it classifies tool
 // results into blocked / error / ok so the planner can change strategy instead
 // of giving up at a WAF.
-func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
+func (g *Guard) postToolUse(ctx context.Context, ev hook.Event) hook.Result {
+	g.emitEvent(ctx, audit.TypeToolCompleted, audit.SeverityInfo, ev.ToolName, map[string]any{
+		"error":      ev.IsError,
+		"result_len": len(ev.Result),
+		"result_sha": digestBytes(ev.Result),
+	})
 	if ev.ToolName != "Bash" {
 		return hook.Result{}
 	}
