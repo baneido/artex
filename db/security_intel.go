@@ -325,6 +325,194 @@ WHERE tenant_id=$1 AND source_id=$2 ORDER BY id DESC LIMIT $3`, DefaultTenant, s
 	return out, rows.Err()
 }
 
+// StixObject is one object from a parsed STIX bundle as stored in quarantine.
+type StixObject struct {
+	ID           int64      `json:"id"`
+	SourceID     *int64     `json:"source_id"`
+	SyncRunID    *int64     `json:"sync_run_id"`
+	StixID       string     `json:"stix_id"`
+	ObjectType   string     `json:"object_type"`
+	SpecVersion  string     `json:"spec_version"`
+	Status       string     `json:"status"`
+	Name         string     `json:"name"`
+	Description  string     `json:"description"`
+	Pattern      string     `json:"pattern"`
+	Confidence   float64    `json:"confidence"`
+	Revoked      bool       `json:"revoked"`
+	ValidFrom    *time.Time `json:"valid_from"`
+	ValidUntil   *time.Time `json:"valid_until"`
+	RejectReason string     `json:"reject_reason"`
+	ContentHash  string     `json:"content_hash"`
+	CreatedBy    string     `json:"created_by"`
+	CreatedAt    time.Time  `json:"created_at"`
+}
+
+// StixImportResult reports what one bundle produced. Rejected objects are kept
+// in quarantine with their reason, so a partially bad feed is visible rather
+// than silently trimmed.
+type StixImportResult struct {
+	BundleID    string `json:"bundle_id"`
+	Objects     int    `json:"objects"`
+	Accepted    int    `json:"accepted"`
+	Rejected    int    `json:"rejected"`
+	Indicators  int    `json:"indicators"`
+	Duplicate   bool   `json:"duplicate"`
+	FirstReject string `json:"first_reject,omitempty"`
+}
+
+const stixObjectCols = `id, source_id, sync_run_id, stix_id, object_type, spec_version, status,
+       name, description, pattern, confidence, revoked, valid_from, valid_until,
+       reject_reason, content_hash, created_by, created_at`
+
+func scanStixObject(row interface{ Scan(...any) error }) (StixObject, error) {
+	var o StixObject
+	err := row.Scan(&o.ID, &o.SourceID, &o.SyncRunID, &o.StixID, &o.ObjectType, &o.SpecVersion,
+		&o.Status, &o.Name, &o.Description, &o.Pattern, &o.Confidence, &o.Revoked,
+		&o.ValidFrom, &o.ValidUntil, &o.RejectReason, &o.ContentHash, &o.CreatedBy, &o.CreatedAt)
+	return o, err
+}
+
+// ImportStixBundle validates a STIX 2.1 bundle, files every object in quarantine
+// and folds the indicators it carries into the IOC table. A bundle-level error
+// leaves nothing behind; an object-level error only quarantines that object.
+func (d *DB) ImportStixBundle(sourceID int64, syncRunID *int64, content string, actor string) (*StixImportResult, error) {
+	if sourceID != 0 {
+		src, err := d.GetSecuritySource(sourceID)
+		if err != nil {
+			return nil, err
+		}
+		if src == nil {
+			return nil, ErrSecuritySourceNotFound
+		}
+	}
+	bundle, err := intel.ParseStixBundle([]byte(content))
+	if err != nil {
+		return nil, err
+	}
+	var srcArg, runArg any
+	if sourceID != 0 {
+		srcArg = sourceID
+	}
+	if syncRunID != nil {
+		runArg = *syncRunID
+	}
+
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	result := &StixImportResult{BundleID: bundle.ID, Objects: len(bundle.Objects) + len(bundle.Rejected)}
+	insert := func(o StixObject, status, reason string, raw []byte) error {
+		// content is JSONB, so invalid JSON (a malformed object we are about to
+		// reject) is preserved as a string instead of failing the whole import.
+		content := raw
+		if !json.Valid(raw) {
+			content, _ = json.Marshal(map[string]string{"raw": string(raw)})
+		}
+		_, err := tx.Exec(`
+INSERT INTO sec_stix_objects(tenant_id, source_id, sync_run_id, stix_id, object_type, spec_version,
+                             status, name, description, pattern, confidence, revoked,
+                             valid_from, valid_until, reject_reason, content, content_hash, created_by)
+VALUES ($1,$2,$3,$4,$5,'2.1',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+ON CONFLICT (tenant_id, stix_id, content_hash) DO NOTHING`,
+			DefaultTenant, srcArg, runArg, o.StixID, o.ObjectType, status, o.Name, o.Description,
+			o.Pattern, o.Confidence, o.Revoked, o.ValidFrom, o.ValidUntil, reason, content, o.ContentHash, actor)
+		return err
+	}
+
+	for _, o := range bundle.Objects {
+		if err := insert(StixObject{
+			StixID: o.StixID, ObjectType: o.Type, Name: o.Name, Description: o.Description,
+			Pattern: o.Pattern, Confidence: o.Confidence, Revoked: o.Revoked,
+			ValidFrom: o.ValidFrom, ValidUntil: o.ValidUntil, ContentHash: o.ContentHash,
+		}, "accepted", "", o.Raw); err != nil {
+			return nil, err
+		}
+		result.Accepted++
+	}
+	for _, r := range bundle.Rejected {
+		if result.FirstReject == "" {
+			result.FirstReject = r.Reason
+		}
+		if err := insert(StixObject{
+			StixID: r.StixID, ObjectType: r.Type, ContentHash: contentHashHex(string(r.Raw)),
+		}, "rejected", r.Reason, r.Raw); err != nil {
+			return nil, err
+		}
+		result.Rejected++
+	}
+	for _, ind := range bundle.Indicators {
+		if err := upsertIndicator(tx, srcArg, actor, IndicatorInput{
+			Type: ind.Kind, Value: ind.Value, Confidence: ind.Confidence,
+			ValidFrom: ind.ValidFrom, ValidUntil: ind.ValidUntil,
+		}); err != nil {
+			return nil, fmt.Errorf("indicator %s: %w", ind.Value, err)
+		}
+		result.Indicators++
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// upsertIndicator normalizes and stores one IOC. Shared by the manual importer
+// and the STIX adapter so both enforce exactly the same validation.
+func upsertIndicator(tx interface {
+	Exec(string, ...any) (sql.Result, error)
+}, sourceArg any, actor string, in IndicatorInput) error {
+	kind, value, hash, err := NormalizeIndicator(in)
+	if err != nil {
+		return err
+	}
+	if in.Confidence < 0 || in.Confidence > 1 {
+		return fmt.Errorf("confidence must be between 0 and 1")
+	}
+	validFrom := in.ValidFrom
+	if validFrom.IsZero() {
+		validFrom = time.Now().UTC()
+	}
+	_, err = tx.Exec(`
+INSERT INTO sec_threat_indicators(tenant_id, type, value, value_hash, confidence,
+                                  valid_from, valid_until, status, source_id, created_by)
+VALUES ($1,$2,$3,$4,$5,$6,$7,'active',$8,$9)
+ON CONFLICT (tenant_id, type, value_hash) DO UPDATE
+   SET confidence=EXCLUDED.confidence, valid_until=EXCLUDED.valid_until,
+       status='active', source_id=COALESCE(EXCLUDED.source_id, sec_threat_indicators.source_id)`,
+		DefaultTenant, kind, value, hash, in.Confidence, validFrom, in.ValidUntil, sourceArg, actor)
+	return err
+}
+
+// ListStixObjects returns quarantined objects, newest first. status="" means all.
+func (d *DB) ListStixObjects(status string, limit int) ([]*StixObject, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	query := `SELECT ` + stixObjectCols + ` FROM sec_stix_objects WHERE tenant_id=$1`
+	args := []any{DefaultTenant}
+	if status != "" {
+		query += ` AND status=$2`
+		args = append(args, status)
+	}
+	query += fmt.Sprintf(` ORDER BY id DESC LIMIT %d`, limit)
+	rows, err := d.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*StixObject{}
+	for rows.Next() {
+		o, err := scanStixObject(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, &o)
+	}
+	return out, rows.Err()
+}
+
 // RuleImport is one document in the quarantine area. Rejected documents stay
 // here with their reason so the failure is auditable rather than lost.
 type RuleImport struct {
@@ -945,25 +1133,7 @@ func (d *DB) ImportIndicators(sourceID int64, inputs []IndicatorInput, actor str
 	}
 	defer tx.Rollback() //nolint:errcheck
 	for _, in := range inputs {
-		kind, value, hash, normErr := NormalizeIndicator(in)
-		if normErr != nil {
-			return 0, normErr
-		}
-		if in.Confidence < 0 || in.Confidence > 1 {
-			return 0, fmt.Errorf("indicator %s: confidence must be between 0 and 1", value)
-		}
-		validFrom := in.ValidFrom
-		if validFrom.IsZero() {
-			validFrom = time.Now().UTC()
-		}
-		if _, err := tx.Exec(`
-INSERT INTO sec_threat_indicators(tenant_id, type, value, value_hash, confidence,
-                                  valid_from, valid_until, status, source_id, created_by)
-VALUES ($1,$2,$3,$4,$5,$6,$7,'active',$8,$9)
-ON CONFLICT (tenant_id, type, value_hash) DO UPDATE
-   SET confidence=EXCLUDED.confidence, valid_until=EXCLUDED.valid_until,
-       status='active', source_id=COALESCE(EXCLUDED.source_id, sec_threat_indicators.source_id)`,
-			DefaultTenant, kind, value, hash, in.Confidence, validFrom, in.ValidUntil, srcArg, actor); err != nil {
+		if err := upsertIndicator(tx, srcArg, actor, in); err != nil {
 			return 0, err
 		}
 		imported++

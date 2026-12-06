@@ -21,6 +21,24 @@ type Payload struct {
 	TestPlan      string `json:"test_plan"`
 	RollbackPlan  string `json:"rollback_plan"`
 	CreatedAt     string `json:"created_at"`
+	// Rules is the active detection-rule snapshot a node installs. It is
+	// omitted when empty so payloads signed before snapshots existed keep
+	// verifying byte-for-byte.
+	Rules []RuleSnapshot `json:"rules,omitempty"`
+}
+
+// RuleSnapshot is one immutable rule body at release time. A node writes these
+// verbatim; it never re-parses or re-fetches the rule, because the signed bytes
+// are the whole point.
+type RuleSnapshot struct {
+	RuleID      int64  `json:"rule_id"`
+	ExternalID  string `json:"external_id"`
+	Format      string `json:"format"`
+	Name        string `json:"name"`
+	Severity    string `json:"severity"`
+	Version     int    `json:"version"`
+	ContentHash string `json:"content_hash"`
+	Content     string `json:"content"`
 }
 
 // GenerateKey returns a fresh signing key pair.

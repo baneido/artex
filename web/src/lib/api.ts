@@ -112,6 +112,7 @@ import type {
   SSTask,
   Stats,
   SystemMetrics,
+  StixImportResult,
   Task,
   TaskArchive,
   TaskArchivePage,
@@ -1880,6 +1881,8 @@ export const api = {
       content,
       source_id: sourceId ?? null,
     }),
+  securityImportStix: (content: string, sourceId?: number | null) =>
+    post<StixImportResult>("/v1/security/stix/import", { content, source_id: sourceId ?? null }),
   securityPromoteImport: (id: number, changelog?: string) =>
     post<{ rule: DetectionRule; version: number }>(`/v1/security/imports/${id}/promote`, {
       changelog: changelog ?? "",
@@ -1966,6 +1969,7 @@ export const api = {
     get<{ gate: RegressionGate | null }>(`/v1/security/proposals/${id}/gate`).then((r) => r.gate),
   securityRunProposalGate: (id: number) => post<RegressionGate>(`/v1/security/proposals/${id}/gate`),
   securityReleaseDiff: (id: number) => get<ReleaseDiff>(`/v1/security/releases/${id}/diff`),
+  securityReleasePackageUrl: (id: number) => `/api/v1/security/releases/${id}/package`,
   securityRollbackRelease: (id: number) =>
     post<{ rolled_back: ReleasePackage; current: ReleasePackage | null }>(`/v1/security/releases/${id}/rollback`),
   securityEventsExportUrl: (opts?: { task?: string; format?: "jsonl" | "csv" }) => {

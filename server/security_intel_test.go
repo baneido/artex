@@ -155,6 +155,56 @@ detection:
 	if w := request(http.MethodPost, "/api/v1/security/indicators/import", `{"indicators":[{"type":"domain","value":"bad domain/x"}]}`); w.Code != http.StatusBadRequest {
 		t.Fatalf("invalid indicator status=%d body=%s", w.Code, w.Body)
 	}
+
+	// STIX 2.1: the bundle's indicator becomes an IOC, the malformed object is
+	// quarantined with a reason instead of being dropped.
+	ip := fmt.Sprintf("198.51.100.%d", stamp%200+1)
+	stixBody, _ := json.Marshal(map[string]any{"source_id": src.ID, "content": fmt.Sprintf(`{
+		"type":"bundle","id":"bundle--11111111-2222-3333-4444-555555555555","objects":[
+		  {"type":"indicator","spec_version":"2.1","id":"indicator--aaaaaaaa-2222-3333-4444-555555555555",
+		   "pattern":"[ipv4-addr:value = '%s']","valid_from":"2026-01-02T03:04:05Z"},
+		  {"type":"indicator","spec_version":"2.1","id":"indicator--bbbbbbbb-2222-3333-4444-555555555555",
+		   "pattern":"[url:value = 'http://evil.example/%d']"}
+		]}`, ip, stamp)})
+	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM sec_stix_objects WHERE source_id=$1`, src.ID) })
+	w = request(http.MethodPost, "/api/v1/security/stix/import", string(stixBody))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("stix import status=%d body=%s", w.Code, w.Body)
+	}
+	var stixRes struct {
+		Accepted    int    `json:"accepted"`
+		Rejected    int    `json:"rejected"`
+		Indicators  int    `json:"indicators"`
+		FirstReject string `json:"first_reject"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &stixRes); err != nil {
+		t.Fatal(err)
+	}
+	if stixRes.Accepted != 1 || stixRes.Rejected != 1 || stixRes.Indicators != 1 || stixRes.FirstReject == "" {
+		t.Fatalf("stix result=%+v", stixRes)
+	}
+	w = request(http.MethodGet, "/api/v1/security/stix/objects?status=rejected", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("stix objects status=%d body=%s", w.Code, w.Body)
+	}
+	var stixList struct {
+		Objects []struct {
+			StixID       string `json:"stix_id"`
+			RejectReason string `json:"reject_reason"`
+		} `json:"objects"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &stixList); err != nil {
+		t.Fatal(err)
+	}
+	if len(stixList.Objects) != 1 || stixList.Objects[0].RejectReason == "" {
+		t.Fatalf("stix objects=%+v", stixList.Objects)
+	}
+	if w := request(http.MethodGet, "/api/v1/security/indicators?type=ipv4&limit=500", ""); w.Code != http.StatusOK {
+		t.Fatalf("list stix indicators status=%d", w.Code)
+	}
+	if w := request(http.MethodPost, "/api/v1/security/stix/import", `{"content":"{\"type\":\"bundle\",\"objects\":[]}"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("empty stix bundle status=%d body=%s", w.Code, w.Body)
+	}
 }
 
 func TestSecurityIntelAPISyncRunRecordsRejections(t *testing.T) {

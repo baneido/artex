@@ -11,7 +11,7 @@
 | 能力 | 状态 | 证据 / 说明 |
 |---|---|---|
 | 情报源登记（名称/URL/许可证/可信等级） | missing | `db/schema.sql` 无 source 类表 |
-| STIX 2.1 导入 | missing | 全仓无 `stix` 依赖与代码 |
+| STIX 2.1 导入 | partial | `security/intel/stix.go` 解析 bundle 并抽取 ipv4/ipv6/domain/url/file hash 五类 IOC；关系、观测等对象只隔离存证，不参与判定 |
 | Sigma 解析/校验 | missing（产品内）；existing（仓库自带规则文件） | `detections/sigma/*.yml` 是给防守方的成品规则，产品不解析 Sigma |
 | YARA / Suricata 适配 | missing | `detections/suricata/artex.rules` 同上，仅静态文件 |
 | IOC 规范化/哈希去重/有效期 | missing | 无 `threat_indicators` 表 |

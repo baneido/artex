@@ -1199,6 +1199,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/security/rules/{id}/rollback", s.secRollbackRule)
 	mux.HandleFunc("GET /api/v1/security/indicators", s.secListIndicators)
 	mux.HandleFunc("POST /api/v1/security/indicators/import", s.secImportIndicators)
+	mux.HandleFunc("POST /api/v1/security/stix/import", s.secImportStix)
+	mux.HandleFunc("GET /api/v1/security/stix/objects", s.secListStixObjects)
 
 	// Phase 2: runtime risk policy (§2.4) and the decision log it produces.
 	mux.HandleFunc("GET /api/v1/security/policy", s.secGetRuntimePolicy)
@@ -1252,6 +1254,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/security/releases/{id}/rollback", s.secRollbackRelease)
 	mux.HandleFunc("GET /api/v1/security/releases/{id}/verify", s.secVerifyRelease)
 	mux.HandleFunc("GET /api/v1/security/releases/{id}/diff", s.secReleaseDiff)
+	mux.HandleFunc("GET /api/v1/security/releases/{id}/package", s.secReleasePackage)
 
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend (no JWT required; the optional Basic Auth gate wraps both). With the

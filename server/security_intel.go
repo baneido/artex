@@ -366,6 +366,68 @@ func (s *Server) secListRules(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"rules": rules})
 }
 
+// POST /api/v1/security/stix/import
+// A STIX bundle is a container of many objects, so it is filed separately from
+// Sigma's one-document quarantine. Object-level failures are reported and kept,
+// never silently dropped.
+func (s *Server) secImportStix(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var req struct {
+		SourceID *int64 `json:"source_id"`
+		Content  string `json:"content"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Content) == "" {
+		writeErr(w, 400, "STIX content is required")
+		return
+	}
+	if len(req.Content) > intel.MaxStixBytes {
+		writeErr(w, 400, "STIX bundle is too large")
+		return
+	}
+	var sourceID int64
+	if req.SourceID != nil {
+		sourceID = *req.SourceID
+	}
+	res, err := pg.ImportStixBundle(sourceID, nil, req.Content, securityActor(r))
+	if errors.Is(err, db.ErrSecuritySourceNotFound) {
+		writeErr(w, 404, errSecSourceMissing)
+		return
+	}
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 201, res)
+}
+
+// GET /api/v1/security/stix/objects?status=accepted|rejected|quarantined
+func (s *Server) secListStixObjects(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	switch status {
+	case "", "quarantined", "accepted", "rejected":
+	default:
+		writeErr(w, 400, errSecInvalidStatus+": "+status)
+		return
+	}
+	objects, err := pg.ListStixObjects(status, atoiDefault(r.URL.Query().Get("limit"), 100))
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"objects": objects})
+}
+
 // GET /api/v1/security/rules/{id}
 func (s *Server) secGetRule(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)

@@ -29,6 +29,20 @@
 | POST | `/api/v1/security/proposals/{id}/gate` | 主动评估门禁（不发布） |
 | GET | `/api/v1/security/proposals/{id}/gate` | 最近一次门禁结果 |
 | GET | `/api/v1/security/releases/{id}/diff` | 与上一版本的差异（含 `from_available`） |
+| GET | `/api/v1/security/releases/{id}/package` | 节点可下载的签名包（payload + 签名 + 公钥 + 哈希） |
+
+## 节点侧验签后加载
+
+发布包现在携带**启用规则快照**（`payload.rules`），不再只是建议元数据。
+节点拿到 `/package` 的输出后，用 `artex-release` 校验并落盘：
+
+```
+artex-release -package release-v3.json -dir /etc/artex/rules   # 验签 → 原子写入
+artex-release -package release-v3.json -verify                 # 只验签，不写盘
+```
+
+验签与哈希校验在**任何写入之前**完成；签名或哈希不匹配时目录保持原样、退出码非零。
+文件名由 `external_id` 白名单化，路径穿越（`../`）无法逃出目标目录。
 
 ## 测试
 
@@ -52,4 +66,4 @@ $ go test ./server -run 'TestRegressionGate|TestReleaseDiff|TestSecurityEvolutio
 
 - 门禁只覆盖**实验室场景**；尚未把 C05 验证计划的回归结果纳入门禁（当前可作为第二步扩展）。
 - 门禁是同步执行，场景很多时会拉长发布请求耗时；尚未做异步任务化。
-- 发布包仍只承载建议元数据与签名，节点侧"验签后加载"尚未实现。
+- 节点侧加载只覆盖**启用规则正文**；策略包（policy bundle）与证书轮换尚未纳入同一载荷。

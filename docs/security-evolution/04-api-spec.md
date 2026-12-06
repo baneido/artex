@@ -20,6 +20,8 @@
 | POST | `/rules/{id}/rollback` | 回滚到指定版本（追加新版本） |
 | GET | `/indicators?type=` | IOC 列表 |
 | POST | `/indicators/import` | 批量导入/刷新 IOC |
+| POST | `/stix/import` | 导入 STIX 2.1 bundle（对象级隔离 + IOC 归一化） |
+| GET | `/stix/objects?status=` | STIX 对象隔离区（`accepted`/`rejected`） |
 
 ## 错误语义
 
@@ -33,5 +35,7 @@
 ## 安全约束
 
 - Sigma 文档大小上限 `security/intel.MaxSigmaBytes`（256 KiB），在 handler 与解析器双层校验。
+- STIX bundle 上限 `security/intel.MaxStixBytes`（2 MiB）/ 5000 对象；对象级失败只隔离该对象，
+  并保留拒绝原因，不会丢弃整包。
 - 隔离区列表不返回正文，只有详情路径读取内容。
 - 不存在任何"直接写 active"的入口：`active` 只能经 `validated → approved → active`。

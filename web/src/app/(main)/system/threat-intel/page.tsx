@@ -1097,6 +1097,11 @@ export default function ThreatIntelPage() {
                         <Button size="sm" variant="ghost" onClick={() => void showDiff(r.id)}>
                           {t("evolution.diff")}
                         </Button>
+                        <Button asChild size="sm" variant="ghost">
+                          <a href={api.securityReleasePackageUrl(r.id)} target="_blank" rel="noreferrer">
+                            {t("evolution.downloadPackage")}
+                          </a>
+                        </Button>
                       </TableCell>
                     </TableRow>
                   ))}
@@ -1273,12 +1278,23 @@ function ImportRuleDialog(props: {
   const t = useTranslations("threatIntel");
   const [content, setContent] = React.useState("");
   const [sourceId, setSourceId] = React.useState<string>("none");
+  const [format, setFormat] = React.useState<"sigma" | "stix">("sigma");
   const [saving, setSaving] = React.useState(false);
 
   async function submit() {
     if (!content.trim()) return;
     setSaving(true);
     try {
+      if (format === "stix") {
+        const res = await api.securityImportStix(content, sourceId === "none" ? null : Number(sourceId));
+        toast.success(
+          t("imports.stixToast", { accepted: res.accepted, rejected: res.rejected, indicators: res.indicators }),
+        );
+        props.onImported();
+        props.onOpenChange(false);
+        setContent("");
+        return;
+      }
       const res = await api.securityImportRule(content, sourceId === "none" ? null : Number(sourceId));
       toast.success(res.duplicate ? t("imports.duplicateToast") : t("imports.queuedToast"));
       props.onImported();
@@ -1316,12 +1332,24 @@ function ImportRuleDialog(props: {
             </Select>
           </div>
           <div className="space-y-1">
-            <Label>Sigma YAML</Label>
+            <Label>{t("imports.format")}</Label>
+            <Select value={format} onValueChange={(v) => setFormat(v as "sigma" | "stix")}>
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="sigma">{t("imports.formatSigma")}</SelectItem>
+                <SelectItem value="stix">{t("imports.formatStix")}</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="space-y-1">
+            <Label>{format === "stix" ? "STIX 2.1 JSON" : "Sigma YAML"}</Label>
             <Textarea
               className="min-h-[260px] font-mono text-xs"
               value={content}
               onChange={(e) => setContent(e.target.value)}
-              placeholder={t("imports.placeholder")}
+              placeholder={format === "stix" ? t("imports.stixPlaceholder") : t("imports.placeholder")}
             />
           </div>
         </div>

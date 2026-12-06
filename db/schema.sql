@@ -1841,6 +1841,38 @@ CREATE INDEX IF NOT EXISTS idx_sec_indicators_type ON sec_threat_indicators(tena
 
 ALTER TABLE sec_rule_imports ADD COLUMN IF NOT EXISTS reviewed_by TEXT NOT NULL DEFAULT '';
 
+-- STIX 2.1 objects from a bundle. They are stored separately from Sigma
+-- imports because a bundle is a container of many objects, not one rule: each
+-- object keeps its own STIX id, raw body and validation verdict, and the
+-- indicators it carries flow into sec_threat_indicators through the same
+-- normalizer as every other IOC.
+CREATE TABLE IF NOT EXISTS sec_stix_objects (
+    id           BIGSERIAL PRIMARY KEY,
+    tenant_id    TEXT NOT NULL DEFAULT 'default',
+    source_id    BIGINT REFERENCES sec_sources(id) ON DELETE SET NULL,
+    sync_run_id  BIGINT REFERENCES sec_source_sync_runs(id) ON DELETE SET NULL,
+    stix_id      TEXT NOT NULL,
+    object_type  TEXT NOT NULL,
+    spec_version TEXT NOT NULL DEFAULT '2.1',
+    status       TEXT NOT NULL DEFAULT 'quarantined'
+                   CHECK (status IN ('quarantined','accepted','rejected')),
+    name         TEXT NOT NULL DEFAULT '',
+    description  TEXT NOT NULL DEFAULT '',
+    pattern      TEXT NOT NULL DEFAULT '',
+    confidence   REAL NOT NULL DEFAULT 0.5 CHECK (confidence >= 0 AND confidence <= 1),
+    revoked      BOOLEAN NOT NULL DEFAULT false,
+    valid_from   TIMESTAMPTZ,
+    valid_until  TIMESTAMPTZ,
+    reject_reason TEXT NOT NULL DEFAULT '',
+    content      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    content_hash TEXT NOT NULL,
+    created_by   TEXT NOT NULL DEFAULT '',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, stix_id, content_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_sec_stix_status ON sec_stix_objects(tenant_id, status, id DESC);
+CREATE INDEX IF NOT EXISTS idx_sec_stix_source ON sec_stix_objects(tenant_id, source_id, id DESC);
+
 -- =====================================================================
 -- O. Runtime policy decisions (C02 / §2.4)
 -- Every risk assessment that influenced a tool call is recorded here with its

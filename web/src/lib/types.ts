@@ -2308,3 +2308,13 @@ export interface ReleaseDiff {
   from_available: boolean;
   changes: { field: string; from: string; to: string }[];
 }
+
+export interface StixImportResult {
+  bundle_id: string;
+  objects: number;
+  accepted: number;
+  rejected: number;
+  indicators: number;
+  duplicate: boolean;
+  first_reject?: string;
+}

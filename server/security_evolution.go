@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -279,6 +280,38 @@ func (s *Server) secReleaseDiff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, diff)
+}
+
+// GET /api/v1/security/releases/{id}/package
+// The downloadable, verifiable form a node installs: payload bytes, signature,
+// public key and hash, all taken from the stored release row.
+func (s *Server) secReleasePackage(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok || id <= 0 {
+		writeErr(w, 400, "bad release id")
+		return
+	}
+	pkg, err := pg.GetReleasePackage(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if pkg == nil {
+		writeErr(w, 404, "release not found")
+		return
+	}
+	if len(pkg.Payload) == 0 {
+		writeErr(w, 409, "release predates stored payloads and cannot be loaded")
+		return
+	}
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="artex-release-v%d.json"`, pkg.Version))
+	writeJSON(w, 200, release.Package{
+		Payload: pkg.Payload, Signature: pkg.Signature, PublicKey: pkg.PublicKey, PackageHash: pkg.Hash,
+	})
 }
 
 // POST /api/v1/security/proposals/{id}/gate

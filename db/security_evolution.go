@@ -403,6 +403,11 @@ func (d *DB) CreateReleasePackage(proposalID int64, key ed25519.PrivateKey, crea
 		ChangeSummary: p.ChangeSummary, TestPlan: p.TestPlan, RollbackPlan: p.RollbackPlan,
 		CreatedAt: createdAt.UTC().Format(time.RFC3339),
 	}
+	// Freeze the active rule bodies into the signed payload. Without this the
+	// package names a version but carries nothing a node could install.
+	if payload.Rules, err = d.activeRuleSnapshots(); err != nil {
+		return nil, err
+	}
 	// Regression gate: a change that breaks a safety scenario is not shippable.
 	gate, err := d.EvaluateRegressionGate(proposalID)
 	if err != nil {
@@ -423,6 +428,13 @@ func (d *DB) CreateReleasePackage(proposalID int64, key ed25519.PrivateKey, crea
 	payloadRaw, err := release.Canonical(payload)
 	if err != nil {
 		return nil, err
+	}
+	// The node refuses anything above release.MaxPackageBytes. Refusing here,
+	// at signing time, keeps the two sides from disagreeing about what is
+	// installable and tells the operator which rule set is too large.
+	if len(payloadRaw) > release.MaxPackageBytes {
+		return nil, fmt.Errorf("release payload is %d bytes, above the %d-byte node limit",
+			len(payloadRaw), release.MaxPackageBytes)
 	}
 	pub := hex.EncodeToString(key.Public().(ed25519.PublicKey))
 	var pkg ReleasePackage
@@ -445,6 +457,32 @@ WHERE tenant_id=$1 AND id=$2`, DefaultTenant, p.FindingID); err != nil {
 		return nil, err
 	}
 	return &pkg, nil
+}
+
+// activeRuleSnapshots copies the body of every active rule. The release is a
+// point-in-time image: a later edit to a rule must not change what this
+// package installs, which is why the content is inlined rather than referenced.
+func (d *DB) activeRuleSnapshots() ([]release.RuleSnapshot, error) {
+	rows, err := d.Query(`
+SELECT r.id, r.external_id, r.format, r.name, r.severity, r.current_version, v.content_hash, v.content
+FROM sec_detection_rules r
+JOIN sec_rule_versions v ON v.rule_id = r.id AND v.version = r.current_version
+WHERE r.tenant_id=$1 AND r.status='active'
+ORDER BY r.id`, DefaultTenant)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []release.RuleSnapshot{}
+	for rows.Next() {
+		var s release.RuleSnapshot
+		if err := rows.Scan(&s.RuleID, &s.ExternalID, &s.Format, &s.Name, &s.Severity,
+			&s.Version, &s.ContentHash, &s.Content); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
 }
 
 func (d *DB) ListReleasePackages(limit int) ([]*ReleasePackage, error) {

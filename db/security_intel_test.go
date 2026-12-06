@@ -309,3 +309,92 @@ func TestIndicatorNormalizationAndImport(t *testing.T) {
 		t.Fatal("expected invalid indicator to fail the whole import")
 	}
 }
+
+func TestStixBundleImportQuarantinesAndNormalizes(t *testing.T) {
+	d := openSecurityTestDB(t)
+	defer d.Close()
+
+	tag := time.Now().UnixNano()
+	ip := fmt.Sprintf("203.0.113.%d", tag%200+1)
+	doc := fmt.Sprintf(`{
+  "type": "bundle",
+  "id": "bundle--11111111-2222-3333-4444-555555555555",
+  "objects": [
+    {"type":"indicator","spec_version":"2.1","id":"indicator--aaaaaaaa-2222-3333-4444-555555555555",
+     "pattern":"[ipv4-addr:value = '%s']","valid_from":"2026-01-02T03:04:05Z","confidence":90},
+    {"type":"indicator","spec_version":"2.1","id":"indicator--bbbbbbbb-2222-3333-4444-555555555555",
+     "pattern":"[url:value = 'http://evil.example/%d']"}
+  ]
+}`, ip, tag)
+
+	src, err := d.CreateSecuritySource(SecuritySourceInput{Name: uniqueSourceName("stix"), SourceType: "manual"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM sec_stix_objects WHERE source_id=$1`, src.ID)
+		_, _ = d.Exec(`DELETE FROM sec_threat_indicators WHERE source_id=$1`, src.ID)
+		_, _ = d.Exec(`DELETE FROM sec_sources WHERE id=$1`, src.ID)
+	})
+
+	res, err := d.ImportStixBundle(src.ID, nil, doc, "analyst")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Accepted != 1 || res.Rejected != 1 || res.Indicators != 1 {
+		t.Fatalf("result=%+v", res)
+	}
+	if res.FirstReject == "" {
+		t.Fatal("a rejected object must explain itself")
+	}
+
+	accepted, err := d.ListStixObjects("accepted", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(accepted) != 1 || accepted[0].StixID != "indicator--aaaaaaaa-2222-3333-4444-555555555555" {
+		t.Fatalf("accepted=%+v", accepted)
+	}
+	rejected, err := d.ListStixObjects("rejected", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rejected) != 1 || rejected[0].RejectReason == "" {
+		t.Fatalf("rejected=%+v", rejected)
+	}
+
+	indicators, err := d.ListThreatIndicators("ipv4", 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, ind := range indicators {
+		if ind.Value == ip {
+			found = true
+			// confidence is REAL (float4) in the schema, so compare with tolerance.
+			if ind.Confidence < 0.89 || ind.Confidence > 0.91 {
+				t.Fatalf("confidence=%v, want 0.9", ind.Confidence)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("STIX indicator %s was not normalized into the IOC table", ip)
+	}
+
+	// Re-importing the same bundle is idempotent: objects are not duplicated and
+	// the indicator is refreshed in place.
+	if res, err := d.ImportStixBundle(src.ID, nil, doc, "analyst"); err != nil || res.Accepted != 1 {
+		t.Fatalf("re-import=%+v err=%v", res, err)
+	}
+	accepted, err = d.ListStixObjects("accepted", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(accepted) != 1 {
+		t.Fatalf("re-import duplicated objects: %d", len(accepted))
+	}
+
+	if _, err := d.ImportStixBundle(src.ID, nil, `{"type":"bundle","objects":[]}`, "analyst"); err == nil {
+		t.Fatal("expected an empty bundle to be rejected")
+	}
+}

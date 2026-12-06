@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/security/release"
 )
 
 // createApprovedProposal is the shared setup for the gate/diff tests.
@@ -173,5 +176,99 @@ func TestReleaseDiffComparesSignedPayloads(t *testing.T) {
 	w = request(http.MethodGet, fmt.Sprintf("/api/v1/security/releases/%d/diff", firstID), "")
 	if w.Code != http.StatusOK {
 		t.Fatalf("first diff status=%d", w.Code)
+	}
+}
+
+// The package a node downloads must verify and install the active rules. This
+// is the end of the C06 chain: proposal → release → node load.
+func TestReleasePackageLoadsVerifiedRules(t *testing.T) {
+	s, _, request := trafficEvidenceServer(t)
+	pg := s.m.pg
+	proposalID, _, cleanup := createApprovedProposal(t, "load")
+	defer cleanup()
+
+	stamp := time.Now().UnixNano()
+	doc := fmt.Sprintf(`title: Load Rule %d
+id: load-rule-%d
+level: high
+logsource:
+  product: linux
+detection:
+  selection:
+    CommandLine|contains:
+      - 'load-token-%d'
+  condition: selection
+`, stamp, stamp, stamp)
+	body, _ := json.Marshal(map[string]any{"content": doc})
+	w := request(http.MethodPost, "/api/v1/security/rules/import", string(body))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("import status=%d body=%s", w.Code, w.Body)
+	}
+	var imp struct {
+		Import struct {
+			ID int64 `json:"id"`
+		} `json:"import"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &imp); err != nil {
+		t.Fatal(err)
+	}
+	w = request(http.MethodPost, fmt.Sprintf("/api/v1/security/imports/%d/promote", imp.Import.ID), "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("promote status=%d body=%s", w.Code, w.Body)
+	}
+	var promote struct {
+		Rule struct {
+			ID int64 `json:"id"`
+		} `json:"rule"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &promote); err != nil {
+		t.Fatal(err)
+	}
+	var ruleID int64
+	ruleID = promote.Rule.ID
+	if ruleID == 0 {
+		t.Fatalf("promote did not return a rule: %s", w.Body)
+	}
+	t.Cleanup(func() {
+		_, _ = pg.Exec(`DELETE FROM sec_rule_versions WHERE rule_id=$1`, ruleID)
+		_, _ = pg.Exec(`DELETE FROM sec_detection_rules WHERE id=$1`, ruleID)
+	})
+	// Promotion already lands the rule in `validated`; walk the rest of the
+	// review pipeline from there.
+	for _, status := range []string{"approved", "active"} {
+		if w := request(http.MethodPost, fmt.Sprintf("/api/v1/security/rules/%d/transition", ruleID),
+			fmt.Sprintf(`{"status":%q}`, status)); w.Code != http.StatusOK {
+			t.Fatalf("transition %s status=%d body=%s", status, w.Code, w.Body)
+		}
+	}
+
+	w = request(http.MethodPost, "/api/v1/security/releases", fmt.Sprintf(`{"proposal_id":%d}`, proposalID))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("release status=%d body=%s", w.Code, w.Body)
+	}
+	var pkg struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &pkg); err != nil {
+		t.Fatal(err)
+	}
+
+	w = request(http.MethodGet, fmt.Sprintf("/api/v1/security/releases/%d/package", pkg.ID), "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("package status=%d body=%s", w.Code, w.Body)
+	}
+	dir := filepath.Join(t.TempDir(), "node-rules")
+	res, err := release.VerifyAndLoad(w.Body.Bytes(), dir)
+	if err != nil {
+		t.Fatalf("node could not load the package: %v", err)
+	}
+	found := false
+	for _, installed := range res.Rules {
+		if installed.ExternalID == fmt.Sprintf("load-rule-%d", stamp) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the active rule is not in the loaded package: %+v", res.Rules)
 	}
 }

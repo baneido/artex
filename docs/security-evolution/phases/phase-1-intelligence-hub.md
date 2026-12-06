@@ -10,6 +10,8 @@
 |---|---|
 | `security/intel/sigma.go` | Sigma YAML 解析与校验（唯一处理不可信内容的边界） |
 | `security/intel/sigma_test.go` | 解析器单元测试（合法/缺字段/空选择器/超大输入） |
+| `security/intel/stix.go` | STIX 2.1 bundle 解析与 IOC 抽取（对象级校验） |
+| `security/intel/stix_test.go` | STIX 解析单元测试（IOC 抽取/对象拒绝/超大输入） |
 | `db/security_intel.go` | 源、同步运行、隔离区、规则、版本、状态机、IOC 的存储层 |
 | `db/security_intel_test.go` | 存储层集成测试（PG） |
 | `db/schema.sql` | 新增第 N 章 `sec_*` 表（幂等 DDL） |
@@ -41,7 +43,9 @@ $ cd web && npm run build:static                  # 生成 /system/threat-intel
 ## 已知限制
 
 1. **无网络抓取器**：`/sources/{id}/sync` 接收操作者提供的文档批次，不主动拉取 git/http 源。这是刻意的：任务书要求"不得自动执行导入仓库中的脚本"，Phase 1 先保证导入链路与审计可信。
-2. **仅 Sigma**：STIX / YARA / Suricata / TAXII 未实现，未宣称支持。
+2. **规则格式仅 Sigma**：STIX 2.1 的**情报对象/IOC** 已支持（`security/intel/stix.go`），
+   YARA / Suricata / TAXII 未实现，未宣称支持。STIX 中的 `indicator` 只抽取
+   ipv4/ipv6/domain/url/file hash 五类 IOC；关系、观测等对象仅隔离存证，不参与判定。
 3. **无签名发布包**：规则发布包签名与节点分发属 Phase 5。
 4. **无租户 UI**：`tenant_id` 已在 schema 预留，接口固定单租户。
 5. **规则未接入运行时**：`active` 规则目前只是登记状态，尚未被 `guard/intercept` 消费（Phase 2 联动）。
