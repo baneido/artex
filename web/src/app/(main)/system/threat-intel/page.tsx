@@ -26,6 +26,8 @@ import type {
   LabSummary,
   PolicyDecision,
   PolicyDecisionSummary,
+  RegressionGate,
+  ReleaseDiff,
   ReleasePackage,
   RuleImport,
   RuleStatus,
@@ -128,6 +130,8 @@ export default function ThreatIntelPage() {
   const [findings, setFindings] = React.useState<SecurityFinding[]>([]);
   const [proposals, setProposals] = React.useState<UpgradeProposal[]>([]);
   const [releases, setReleases] = React.useState<ReleasePackage[]>([]);
+  const [gates, setGates] = React.useState<Record<number, RegressionGate | null>>({});
+  const [diff, setDiff] = React.useState<ReleaseDiff | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [sourceDialog, setSourceDialog] = React.useState(false);
   const [importDialog, setImportDialog] = React.useState(false);
@@ -182,6 +186,13 @@ export default function ThreatIntelPage() {
         }),
       );
       setPlanReports(rep);
+      const gateMap: Record<number, RegressionGate | null> = {};
+      await Promise.all(
+        propList.map(async (p) => {
+          gateMap[p.id] = await api.securityProposalGate(p.id);
+        }),
+      );
+      setGates(gateMap);
     } catch (err) {
       toast.error((err as Error).message);
     } finally {
@@ -278,6 +289,28 @@ export default function ThreatIntelPage() {
     try {
       await api.securityDecideProposal(id, approve);
       await loadAll();
+    } catch (err) {
+      toast.error((err as Error).message);
+    }
+  }
+
+  async function runGate(proposalId: number) {
+    try {
+      const gate = await api.securityRunProposalGate(proposalId);
+      setGates((prev) => ({ ...prev, [proposalId]: gate }));
+      if (gate.status === "pass") {
+        toast.success(t("evolution.gatePass", { total: gate.total }));
+      } else {
+        toast.error(t("evolution.gateFail", { failed: gate.failed, total: gate.total }));
+      }
+    } catch (err) {
+      toast.error((err as Error).message);
+    }
+  }
+
+  async function showDiff(id: number) {
+    try {
+      setDiff(await api.securityReleaseDiff(id));
     } catch (err) {
       toast.error((err as Error).message);
     }
@@ -957,6 +990,7 @@ export default function ThreatIntelPage() {
                     const rel = prop
                       ? releases.find((r) => r.proposal_id === prop.id && r.status === "released")
                       : undefined;
+                    const gate = prop ? gates[prop.id] : undefined;
                     return (
                       <TableRow key={f.id}>
                         <TableCell>
@@ -971,6 +1005,23 @@ export default function ThreatIntelPage() {
                         </TableCell>
                         <TableCell>
                           {prop ? <StatusPill value={prop.status} /> : "—"}
+                          {gate ? (
+                            <div className="mt-1">
+                              <StatusPill
+                                value={gate.status}
+                                map={{
+                                  pass: "bg-emerald-500/10 text-emerald-700",
+                                  fail: "bg-red-500/10 text-red-700",
+                                }}
+                              />
+                              <div className="text-muted-foreground text-xs">
+                                {t("evolution.gateCount", {
+                                  failed: gate.failed,
+                                  total: gate.total,
+                                })}
+                              </div>
+                            </div>
+                          ) : null}
                           {rel ? <div className="text-muted-foreground text-xs">v{rel.version}</div> : null}
                         </TableCell>
                         <TableCell>
@@ -986,9 +1037,14 @@ export default function ThreatIntelPage() {
                               </>
                             ) : null}
                             {prop?.status === "approved" ? (
-                              <Button size="sm" variant="outline" onClick={() => void cutRelease(prop.id)}>
-                                {t("evolution.release")}
-                              </Button>
+                              <>
+                                <Button size="sm" variant="ghost" onClick={() => void runGate(prop.id)}>
+                                  {t("evolution.runGate")}
+                                </Button>
+                                <Button size="sm" variant="outline" onClick={() => void cutRelease(prop.id)}>
+                                  {t("evolution.release")}
+                                </Button>
+                              </>
                             ) : null}
                             {rel ? (
                               <Button size="sm" variant="ghost" onClick={() => void rollbackRelease(rel.id)}>
@@ -1025,6 +1081,7 @@ export default function ThreatIntelPage() {
                     <TableHead>{t("evolution.hash")}</TableHead>
                     <TableHead>{t("evolution.status")}</TableHead>
                     <TableHead>{t("evolution.releasedAt")}</TableHead>
+                    <TableHead className="w-24" />
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -1036,11 +1093,16 @@ export default function ThreatIntelPage() {
                         <StatusPill value={r.status} />
                       </TableCell>
                       <TableCell className="text-muted-foreground text-xs">{fmtTime(r.released_at)}</TableCell>
+                      <TableCell>
+                        <Button size="sm" variant="ghost" onClick={() => void showDiff(r.id)}>
+                          {t("evolution.diff")}
+                        </Button>
+                      </TableCell>
                     </TableRow>
                   ))}
                   {releases.length === 0 && !loading ? (
                     <TableRow>
-                      <TableCell colSpan={4} className="py-6 text-center text-muted-foreground text-sm">
+                      <TableCell colSpan={5} className="py-6 text-center text-muted-foreground text-sm">
                         {t("evolution.noReleases")}
                       </TableCell>
                     </TableRow>
@@ -1051,6 +1113,47 @@ export default function ThreatIntelPage() {
           </Card>
         </TabsContent>
       </Tabs>
+
+      <Dialog open={diff !== null} onOpenChange={(open) => !open && setDiff(null)}>
+        <DialogContent className="sm:max-w-3xl">
+          <DialogHeader>
+            <DialogTitle>{t("evolution.diffTitle")}</DialogTitle>
+          </DialogHeader>
+          {diff ? (
+            <div className="space-y-3">
+              <div className="text-muted-foreground text-sm">
+                {diff.from
+                  ? t("evolution.diffFromTo", { from: diff.from.version, to: diff.to.version })
+                  : t("evolution.diffFirst", { to: diff.to.version })}
+              </div>
+              {!diff.from_available && diff.from ? (
+                <div className="text-muted-foreground text-sm">{t("evolution.diffUnavailable")}</div>
+              ) : diff.changes.length === 0 ? (
+                <div className="text-muted-foreground text-sm">{t("evolution.diffNone")}</div>
+              ) : (
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>{t("evolution.diffField")}</TableHead>
+                      <TableHead>{t("evolution.diffFrom")}</TableHead>
+                      <TableHead>{t("evolution.diffTo")}</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {diff.changes.map((c) => (
+                      <TableRow key={c.field}>
+                        <TableCell className="font-mono text-xs">{c.field}</TableCell>
+                        <TableCell className="max-w-[280px] text-xs">{c.from || "—"}</TableCell>
+                        <TableCell className="max-w-[280px] text-xs">{c.to || "—"}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )}
+            </div>
+          ) : null}
+        </DialogContent>
+      </Dialog>
 
       <AddSourceDialog open={sourceDialog} onOpenChange={setSourceDialog} onCreated={() => void loadAll()} />
       <ImportRuleDialog

@@ -295,15 +295,89 @@ RETURNING `+upgradeProposalCols, DefaultTenant, id, status, approve, actor))
 
 // ReleasePackage is a signed release.
 type ReleasePackage struct {
-	ID           int64      `json:"id"`
-	ProposalID   int64      `json:"proposal_id"`
-	Version      int        `json:"version"`
-	Hash         string     `json:"package_hash"`
-	Signature    string     `json:"signature"`
-	PublicKey    string     `json:"public_key"`
-	Status       string     `json:"status"`
-	ReleasedAt   time.Time  `json:"released_at"`
-	RolledBackAt *time.Time `json:"rolled_back_at"`
+	ID           int64           `json:"id"`
+	ProposalID   int64           `json:"proposal_id"`
+	Version      int             `json:"version"`
+	Hash         string          `json:"package_hash"`
+	Signature    string          `json:"signature"`
+	PublicKey    string          `json:"public_key"`
+	Status       string          `json:"status"`
+	Payload      json.RawMessage `json:"payload"`
+	ReleasedAt   time.Time       `json:"released_at"`
+	RolledBackAt *time.Time      `json:"rolled_back_at"`
+}
+
+// RegressionGate is one evaluation of the lab suite for a proposal.
+type RegressionGate struct {
+	ID         int64           `json:"id"`
+	ProposalID int64           `json:"proposal_id"`
+	Status     string          `json:"status"`
+	Total      int             `json:"total"`
+	Failed     int             `json:"failed"`
+	Failures   json.RawMessage `json:"failures"`
+	CreatedAt  time.Time       `json:"created_at"`
+}
+
+// EvaluateRegressionGate runs every enabled lab scenario and records the result.
+// It runs the suite fresh: a cached "last run" would let a scenario that passed
+// weeks ago vouch for a change made today.
+func (d *DB) EvaluateRegressionGate(proposalID int64) (*RegressionGate, error) {
+	if p, err := d.GetUpgradeProposal(proposalID); err != nil {
+		return nil, err
+	} else if p == nil {
+		return nil, fmt.Errorf("proposal not found")
+	}
+	runs, err := d.RunAllLabScenarios()
+	if err != nil {
+		return nil, err
+	}
+	type failure struct {
+		Scenario string `json:"scenario"`
+		Status   string `json:"status"`
+		Detail   string `json:"detail"`
+	}
+	failures := []failure{}
+	for _, run := range runs {
+		if run.Status == "pass" {
+			continue
+		}
+		failures = append(failures, failure{Scenario: run.ScenarioName, Status: run.Status, Detail: run.Detail})
+	}
+	status := "pass"
+	if len(failures) > 0 {
+		status = "fail"
+	}
+	raw, err := json.Marshal(failures)
+	if err != nil {
+		return nil, err
+	}
+	var gate RegressionGate
+	err = d.QueryRow(`
+INSERT INTO sec_regression_gates(tenant_id, proposal_id, status, total, failed, failures)
+VALUES ($1,$2,$3,$4,$5,$6)
+RETURNING id, proposal_id, status, total, failed, failures, created_at`,
+		DefaultTenant, proposalID, status, len(runs), len(failures), raw).
+		Scan(&gate.ID, &gate.ProposalID, &gate.Status, &gate.Total, &gate.Failed, &gate.Failures, &gate.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &gate, nil
+}
+
+func (d *DB) LastRegressionGate(proposalID int64) (*RegressionGate, error) {
+	var gate RegressionGate
+	err := d.QueryRow(`
+SELECT id, proposal_id, status, total, failed, failures, created_at
+FROM sec_regression_gates WHERE tenant_id=$1 AND proposal_id=$2 ORDER BY id DESC LIMIT 1`,
+		DefaultTenant, proposalID).
+		Scan(&gate.ID, &gate.ProposalID, &gate.Status, &gate.Total, &gate.Failed, &gate.Failures, &gate.CreatedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &gate, nil
 }
 
 // CreateReleasePackage signs an approved proposal. Refusing drafts is deliberate:
@@ -329,6 +403,15 @@ func (d *DB) CreateReleasePackage(proposalID int64, key ed25519.PrivateKey, crea
 		ChangeSummary: p.ChangeSummary, TestPlan: p.TestPlan, RollbackPlan: p.RollbackPlan,
 		CreatedAt: createdAt.UTC().Format(time.RFC3339),
 	}
+	// Regression gate: a change that breaks a safety scenario is not shippable.
+	gate, err := d.EvaluateRegressionGate(proposalID)
+	if err != nil {
+		return nil, err
+	}
+	if gate.Status != "pass" {
+		return nil, fmt.Errorf("regression gate failed: %d/%d scenarios failing (%s)",
+			gate.Failed, gate.Total, string(gate.Failures))
+	}
 	hash, err := release.Hash(payload)
 	if err != nil {
 		return nil, err
@@ -337,15 +420,19 @@ func (d *DB) CreateReleasePackage(proposalID int64, key ed25519.PrivateKey, crea
 	if err != nil {
 		return nil, err
 	}
+	payloadRaw, err := release.Canonical(payload)
+	if err != nil {
+		return nil, err
+	}
 	pub := hex.EncodeToString(key.Public().(ed25519.PublicKey))
 	var pkg ReleasePackage
 	err = d.QueryRow(`
-INSERT INTO sec_release_packages(tenant_id, proposal_id, version, package_hash, signature, public_key, released_at)
-VALUES ($1,$2,$3,$4,$5,$6,$7)
-RETURNING id, proposal_id, version, package_hash, signature, public_key, status, released_at, rolled_back_at`,
-		DefaultTenant, proposalID, version, hash, sig, pub, createdAt.UTC()).
+INSERT INTO sec_release_packages(tenant_id, proposal_id, version, package_hash, signature, public_key, payload, released_at)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+RETURNING id, proposal_id, version, package_hash, signature, public_key, payload, status, released_at, rolled_back_at`,
+		DefaultTenant, proposalID, version, hash, sig, pub, payloadRaw, createdAt.UTC()).
 		Scan(&pkg.ID, &pkg.ProposalID, &pkg.Version, &pkg.Hash, &pkg.Signature, &pkg.PublicKey,
-			&pkg.Status, &pkg.ReleasedAt, &pkg.RolledBackAt)
+			&pkg.Payload, &pkg.Status, &pkg.ReleasedAt, &pkg.RolledBackAt)
 	if err != nil {
 		return nil, err
 	}
@@ -365,7 +452,7 @@ func (d *DB) ListReleasePackages(limit int) ([]*ReleasePackage, error) {
 		limit = 200
 	}
 	rows, err := d.Query(`
-SELECT id, proposal_id, version, package_hash, signature, public_key, status, released_at, rolled_back_at
+SELECT id, proposal_id, version, package_hash, signature, public_key, payload, status, released_at, rolled_back_at
 FROM sec_release_packages WHERE tenant_id=$1 ORDER BY version DESC LIMIT $2`, DefaultTenant, limit)
 	if err != nil {
 		return nil, err
@@ -374,10 +461,12 @@ FROM sec_release_packages WHERE tenant_id=$1 ORDER BY version DESC LIMIT $2`, De
 	out := []*ReleasePackage{}
 	for rows.Next() {
 		var pkg ReleasePackage
+		var payload []byte
 		if err := rows.Scan(&pkg.ID, &pkg.ProposalID, &pkg.Version, &pkg.Hash, &pkg.Signature,
-			&pkg.PublicKey, &pkg.Status, &pkg.ReleasedAt, &pkg.RolledBackAt); err != nil {
+			&pkg.PublicKey, &payload, &pkg.Status, &pkg.ReleasedAt, &pkg.RolledBackAt); err != nil {
 			return nil, err
 		}
+		pkg.Payload = json.RawMessage(payload)
 		out = append(out, &pkg)
 	}
 	return out, rows.Err()
@@ -385,17 +474,19 @@ FROM sec_release_packages WHERE tenant_id=$1 ORDER BY version DESC LIMIT $2`, De
 
 func (d *DB) GetReleasePackage(id int64) (*ReleasePackage, error) {
 	var pkg ReleasePackage
+	var payload []byte
 	err := d.QueryRow(`
-SELECT id, proposal_id, version, package_hash, signature, public_key, status, released_at, rolled_back_at
+SELECT id, proposal_id, version, package_hash, signature, public_key, payload, status, released_at, rolled_back_at
 FROM sec_release_packages WHERE tenant_id=$1 AND id=$2`, DefaultTenant, id).
 		Scan(&pkg.ID, &pkg.ProposalID, &pkg.Version, &pkg.Hash, &pkg.Signature,
-			&pkg.PublicKey, &pkg.Status, &pkg.ReleasedAt, &pkg.RolledBackAt)
+			&pkg.PublicKey, &payload, &pkg.Status, &pkg.ReleasedAt, &pkg.RolledBackAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	pkg.Payload = json.RawMessage(payload)
 	return &pkg, nil
 }
 
@@ -417,19 +508,21 @@ WHERE tenant_id=$1 AND id=$2`, DefaultTenant, id); err != nil {
 		return nil, nil, err
 	}
 	var previous ReleasePackage
+	var prevPayload []byte
 	err = d.QueryRow(`
-SELECT id, proposal_id, version, package_hash, signature, public_key, status, released_at, rolled_back_at
+SELECT id, proposal_id, version, package_hash, signature, public_key, payload, status, released_at, rolled_back_at
 FROM sec_release_packages
 WHERE tenant_id=$1 AND status='released' AND version < $2
 ORDER BY version DESC LIMIT 1`, DefaultTenant, pkg.Version).
 		Scan(&previous.ID, &previous.ProposalID, &previous.Version, &previous.Hash, &previous.Signature,
-			&previous.PublicKey, &previous.Status, &previous.ReleasedAt, &previous.RolledBackAt)
+			&previous.PublicKey, &prevPayload, &previous.Status, &previous.ReleasedAt, &previous.RolledBackAt)
 	if err == sql.ErrNoRows {
 		return pkg, nil, nil
 	}
 	if err != nil {
 		return nil, nil, err
 	}
+	previous.Payload = json.RawMessage(prevPayload)
 	rolled, err := d.GetReleasePackage(id)
 	return rolled, &previous, err
 }
@@ -437,3 +530,74 @@ ORDER BY version DESC LIMIT 1`, DefaultTenant, pkg.Version).
 // ValidationReportForRun is declared in security_validation.go; this alias keeps
 // the evolution code readable without importing the validation package's types.
 var _ = validation.CaseResult{}
+
+// ReleaseChange is one field that differs between two releases.
+type ReleaseChange struct {
+	Field string `json:"field"`
+	From  string `json:"from"`
+	To    string `json:"to"`
+}
+
+// ReleaseDiff compares a release with the immediately previous version. It
+// compares the *signed* payloads, so the diff reflects exactly what each node
+// would verify — not the proposal's current, editable text.
+type ReleaseDiff struct {
+	From *ReleasePackage `json:"from"`
+	To   *ReleasePackage `json:"to"`
+	// FromAvailable is false for a release created before payloads were stored;
+	// the diff then compares nothing rather than inventing a baseline.
+	FromAvailable bool            `json:"from_available"`
+	Changes       []ReleaseChange `json:"changes"`
+}
+
+func (d *DB) ReleaseDiff(id int64) (*ReleaseDiff, error) {
+	to, err := d.GetReleasePackage(id)
+	if err != nil {
+		return nil, err
+	}
+	if to == nil {
+		return nil, fmt.Errorf("release not found")
+	}
+	var from ReleasePackage
+	var prevPayload []byte
+	err = d.QueryRow(`
+SELECT id, proposal_id, version, package_hash, signature, public_key, payload, status, released_at, rolled_back_at
+FROM sec_release_packages WHERE tenant_id=$1 AND version < $2
+ORDER BY version DESC LIMIT 1`, DefaultTenant, to.Version).
+		Scan(&from.ID, &from.ProposalID, &from.Version, &from.Hash, &from.Signature,
+			&from.PublicKey, &prevPayload, &from.Status, &from.ReleasedAt, &from.RolledBackAt)
+	if err == sql.ErrNoRows {
+		from = ReleasePackage{}
+	} else if err != nil {
+		return nil, err
+	} else {
+		from.Payload = json.RawMessage(prevPayload)
+	}
+
+	diff := &ReleaseDiff{To: to, Changes: []ReleaseChange{}}
+	if from.ID == 0 {
+		return diff, nil
+	}
+	diff.From = &from
+	if len(from.Payload) == 0 || string(from.Payload) == "{}" {
+		return diff, nil
+	}
+	diff.FromAvailable = true
+	var a, b release.Payload
+	if err := json.Unmarshal(from.Payload, &a); err != nil {
+		return nil, fmt.Errorf("previous release payload is corrupt: %w", err)
+	}
+	if err := json.Unmarshal(to.Payload, &b); err != nil {
+		return nil, fmt.Errorf("release payload is corrupt: %w", err)
+	}
+	add := func(field, x, y string) {
+		if x != y {
+			diff.Changes = append(diff.Changes, ReleaseChange{Field: field, From: x, To: y})
+		}
+	}
+	add("change_summary", a.ChangeSummary, b.ChangeSummary)
+	add("test_plan", a.TestPlan, b.TestPlan)
+	add("rollback_plan", a.RollbackPlan, b.RollbackPlan)
+	add("finding_id", fmt.Sprint(a.FindingID), fmt.Sprint(b.FindingID))
+	return diff, nil
+}

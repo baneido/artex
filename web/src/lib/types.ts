@@ -2291,3 +2291,20 @@ export interface ReleasePackage {
   released_at: string;
   rolled_back_at: string | null;
 }
+
+export interface RegressionGate {
+  id: number;
+  proposal_id: number;
+  status: "pass" | "fail";
+  total: number;
+  failed: number;
+  failures: { scenario: string; status: string; detail: string }[];
+  created_at: string;
+}
+
+export interface ReleaseDiff {
+  from: ReleasePackage | null;
+  to: ReleasePackage;
+  from_available: boolean;
+  changes: { field: string; from: string; to: string }[];
+}

@@ -92,8 +92,13 @@ func TestSecurityEvolutionLifecycle(t *testing.T) {
 		t.Fatalf("signature did not verify: %s", w.Body)
 	}
 
-	// Tampering with the proposal must invalidate the signature.
-	if _, err := pg.Exec(`UPDATE sec_upgrade_proposals SET change_summary='tampered' WHERE id=$1`, proposal.ID); err != nil {
+	// Tampering with the *stored payload* must invalidate verification: that is
+	// the exact byte sequence a node would load.
+	var original []byte
+	if err := pg.QueryRow(`SELECT payload FROM sec_release_packages WHERE id=$1`, pkg.ID).Scan(&original); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.Exec(`UPDATE sec_release_packages SET payload=jsonb_set(payload,'{change_summary}','"tampered"') WHERE id=$1`, pkg.ID); err != nil {
 		t.Fatal(err)
 	}
 	w = request(http.MethodGet, fmt.Sprintf("/api/v1/security/releases/%d/verify", pkg.ID), "")
@@ -102,9 +107,9 @@ func TestSecurityEvolutionLifecycle(t *testing.T) {
 	}
 	_ = json.Unmarshal(w.Body.Bytes(), &tampered)
 	if tampered.Valid {
-		t.Fatal("tampered release still verified")
+		t.Fatal("tampered release payload still verified")
 	}
-	if _, err := pg.Exec(`UPDATE sec_upgrade_proposals SET change_summary='lower threshold for ssh failures' WHERE id=$1`, proposal.ID); err != nil {
+	if _, err := pg.Exec(`UPDATE sec_release_packages SET payload=$2 WHERE id=$1`, pkg.ID, original); err != nil {
 		t.Fatal(err)
 	}
 

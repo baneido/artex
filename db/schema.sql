@@ -2078,3 +2078,25 @@ CREATE TABLE IF NOT EXISTS sec_release_packages (
     rolled_back_at TIMESTAMPTZ,
     UNIQUE (tenant_id, version)
 );
+
+-- =====================================================================
+-- T. Regression gate (C06)
+-- A release is refused when any enabled lab scenario regresses. The evaluation
+-- is recorded per proposal so a refused release leaves evidence behind.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS sec_regression_gates (
+    id          BIGSERIAL PRIMARY KEY,
+    tenant_id   TEXT NOT NULL DEFAULT 'default',
+    proposal_id BIGINT NOT NULL REFERENCES sec_upgrade_proposals(id) ON DELETE CASCADE,
+    status      TEXT NOT NULL CHECK (status IN ('pass','fail')),
+    total       INTEGER NOT NULL DEFAULT 0,
+    failed      INTEGER NOT NULL DEFAULT 0,
+    failures    JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sec_gates_proposal ON sec_regression_gates(proposal_id, id DESC);
+
+-- The signed payload is stored verbatim so verification does not depend on the
+-- proposal's current (editable) text, and a version diff compares the exact
+-- bytes that were signed.
+ALTER TABLE sec_release_packages ADD COLUMN IF NOT EXISTS payload JSONB NOT NULL DEFAULT '{}'::jsonb;

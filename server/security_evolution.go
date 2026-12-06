@@ -234,27 +234,89 @@ func (s *Server) secVerifyRelease(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "release not found")
 		return
 	}
-	proposal, err := pg.GetUpgradeProposal(pkg.ProposalID)
-	if err != nil || proposal == nil {
-		writeErr(w, 500, "proposal for this release is missing")
+	// Verify against the payload stored at release time. Rebuilding it from the
+	// proposal would break verification whenever a reviewer legitimately edits
+	// the proposal afterwards, and would let an edit pass unnoticed.
+	var payload release.Payload
+	if len(pkg.Payload) == 0 {
+		writeErr(w, 500, "release payload is missing")
 		return
 	}
-	payload := release.Payload{
-		ProposalID: proposal.ID, FindingID: proposal.FindingID, Version: pkg.Version,
-		ChangeSummary: proposal.ChangeSummary, TestPlan: proposal.TestPlan,
-		RollbackPlan: proposal.RollbackPlan,
+	if err := json.Unmarshal(pkg.Payload, &payload); err != nil {
+		writeErr(w, 500, "release payload is corrupt")
+		return
 	}
-	// The signed timestamp is part of the payload; recover it from the release row
-	// so verification does not depend on a client-supplied value.
-	payload.CreatedAt = pkg.ReleasedAt.UTC().Format(time.RFC3339)
 	if err := release.Verify(pkg.PublicKey, pkg.Signature, payload); err != nil {
 		writeJSON(w, 200, map[string]any{"valid": false, "reason": err.Error()})
 		return
 	}
-	hash, _ := release.Hash(payload)
+	hash, err := release.Hash(payload)
+	if err != nil {
+		writeErr(w, 500, "cannot hash release payload")
+		return
+	}
 	if hash != pkg.Hash {
 		writeJSON(w, 200, map[string]any{"valid": false, "reason": "package hash mismatch"})
 		return
 	}
 	writeJSON(w, 200, map[string]any{"valid": true, "version": pkg.Version})
+}
+
+// GET /api/v1/security/releases/{id}/diff
+func (s *Server) secReleaseDiff(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok || id <= 0 {
+		writeErr(w, 400, "bad release id")
+		return
+	}
+	diff, err := pg.ReleaseDiff(id)
+	if err != nil {
+		writeErr(w, 404, err.Error())
+		return
+	}
+	writeJSON(w, 200, diff)
+}
+
+// POST /api/v1/security/proposals/{id}/gate
+// Evaluates the regression gate without cutting a release, so a reviewer can see
+// the suite state before approving.
+func (s *Server) secRunRegressionGate(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok || id <= 0 {
+		writeErr(w, 400, "bad proposal id")
+		return
+	}
+	gate, err := pg.EvaluateRegressionGate(id)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 200, gate)
+}
+
+// GET /api/v1/security/proposals/{id}/gate
+func (s *Server) secGetRegressionGate(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok || id <= 0 {
+		writeErr(w, 400, "bad proposal id")
+		return
+	}
+	gate, err := pg.LastRegressionGate(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"gate": gate})
 }
