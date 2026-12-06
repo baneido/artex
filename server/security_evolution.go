@@ -239,7 +239,7 @@ func (s *Server) secVerifyRelease(w http.ResponseWriter, r *http.Request) {
 	// proposal would break verification whenever a reviewer legitimately edits
 	// the proposal afterwards, and would let an edit pass unnoticed.
 	var payload release.Payload
-	if len(pkg.Payload) == 0 {
+	if isEmptyPayload(pkg.Payload) {
 		writeErr(w, 500, "release payload is missing")
 		return
 	}
@@ -304,7 +304,7 @@ func (s *Server) secReleasePackage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "release not found")
 		return
 	}
-	if len(pkg.Payload) == 0 {
+	if isEmptyPayload(pkg.Payload) {
 		writeErr(w, 409, "release predates stored payloads and cannot be loaded")
 		return
 	}
@@ -312,6 +312,14 @@ func (s *Server) secReleasePackage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, release.Package{
 		Payload: pkg.Payload, Signature: pkg.Signature, PublicKey: pkg.PublicKey, PackageHash: pkg.Hash,
 	})
+}
+
+// isEmptyPayload reports the stored '{}' default left on releases created before
+// payloads were recorded. Such a release has nothing to verify or install and
+// must not be mistaken for a package whose signature simply does not match.
+func isEmptyPayload(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return trimmed == "" || trimmed == "{}" || trimmed == "null"
 }
 
 // POST /api/v1/security/proposals/{id}/gate
