@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/security/policy"
 	"github.com/Autumn-27/norma/hook"
 )
 
@@ -34,6 +35,10 @@ type Guard struct {
 	attrib      map[string]int // failure attribution counts (Observer / G5)
 	reg         *hook.Registry
 	interceptor *intercept.Interceptor // optional; nil disables user-configured rules
+	risk        RiskAssessor           // optional; nil disables §2.4 risk assessment
+	// onQuarantine pauses the whole task when a Critical assessment fires. nil =
+	// no quarantine handler (the call is still blocked, the task keeps running).
+	onQuarantine func(taskID, reason string)
 }
 
 // New creates a Guard without user-configured intercept rules (used for pentest
@@ -48,6 +53,24 @@ func newGuard(ic *intercept.Interceptor) *Guard {
 	g.reg = hook.NewRegistry().
 		On(hook.PreToolUse, g.preToolUse).
 		On(hook.PostToolUse, g.postToolUse)
+	return g
+}
+
+// RiskAssessor is the §2.4 risk engine as the guard sees it. It is an interface
+// so tests can supply a stub without a database.
+type RiskAssessor interface {
+	Assess(ctx context.Context, tool string, input []byte) *policy.Assessment
+}
+
+// WithRisk wires the §2.4 risk evaluator into the guard chain.
+func (g *Guard) WithRisk(r RiskAssessor) *Guard {
+	g.risk = r
+	return g
+}
+
+// WithQuarantine installs the handler that pauses a task on a Critical verdict.
+func (g *Guard) WithQuarantine(fn func(taskID, reason string)) *Guard {
+	g.onQuarantine = fn
 	return g
 }
 
@@ -75,7 +98,61 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 		cmd = in.Text
 	}
 	g.record(ev.ToolName, "allow", "", cmd)
+	if res, decided := g.assessRisk(ctx, ev); decided {
+		return res
+	}
 	return g.applyIntercept(ctx, ev)
+}
+
+// assessRisk runs the §2.4 assessment and turns its verdict into a hook result.
+// It reports decided=false when the risk engine is off or has no opinion, so the
+// existing rule/judge path runs unchanged.
+func (g *Guard) assessRisk(ctx context.Context, ev hook.Event) (hook.Result, bool) {
+	if g.risk == nil {
+		return hook.Result{}, false
+	}
+	a := g.risk.Assess(ctx, ev.ToolName, ev.Input)
+	if a == nil {
+		return hook.Result{}, false
+	}
+	switch a.Recommended {
+	case "block", "quarantine":
+		if a.Recommended == "quarantine" {
+			if taskID, _ := taskContext(ctx); taskID != "" && g.onQuarantine != nil {
+				g.onQuarantine(taskID, a.Reason)
+			}
+		}
+		return g.block(ev.ToolName, systemBlockMessage("风险评估判定为 "+a.Level.String()+"："+a.Reason), ""), true
+	case "pause":
+		// A High verdict stops the call and hands it to a human through the same
+		// approval queue the intercept layer already uses.
+		if g.interceptor == nil {
+			return g.block(ev.ToolName, systemBlockMessage("高风险操作需要人工审批："+a.Reason), ""), true
+		}
+		dec := intercept.Decision{
+			Action:  "ask",
+			Message: "风险评估判定为 high：" + a.Reason,
+		}
+		ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
+		if !g.interceptor.HandleAsk(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input) {
+			return g.block(ev.ToolName, systemBlockMessage("人工审批未通过（用户拒绝或审批超时）"), ""), true
+		}
+		return hook.Result{}, true
+	case "restrict":
+		// Medium: allow read-only operations, refuse writes and shell side effects.
+		if isSideEffectTool(ev.ToolName) {
+			return g.block(ev.ToolName, systemBlockMessage("风险评估判定为 medium，仅允许只读操作："+a.Reason), ""), true
+		}
+	}
+	return hook.Result{}, false
+}
+
+func isSideEffectTool(tool string) bool {
+	switch tool {
+	case "Write", "Edit", "MultiEdit", "Bash", "shell_open", "shell_send":
+		return true
+	}
+	return false
 }
 
 // applyIntercept evaluates user-configured intercept rules against the tool call.

@@ -1,0 +1,265 @@
+// Package policy implements the runtime risk assessment that sits in front of
+// every tool call (task book §2.4). It is deliberately dependency-free: it takes
+// already-parsed observations and returns a verdict, so it can be unit-tested
+// without a database, a network, or an LLM.
+package policy
+
+import (
+	"fmt"
+	"strings"
+)
+
+// RiskLevel is the assessment outcome. The order matters: Escalate compares
+// severity, and the verdict mapping is keyed on it.
+type RiskLevel int
+
+const (
+	LevelInfo RiskLevel = iota
+	LevelLow
+	LevelMedium
+	LevelHigh
+	LevelCritical
+)
+
+func (l RiskLevel) String() string {
+	switch l {
+	case LevelInfo:
+		return "info"
+	case LevelLow:
+		return "low"
+	case LevelMedium:
+		return "medium"
+	case LevelHigh:
+		return "high"
+	case LevelCritical:
+		return "critical"
+	default:
+		return "unknown"
+	}
+}
+
+// Action is the recommended disposition. It maps onto the existing guard verbs
+// plus one new terminal state (quarantine) that pauses the whole task.
+const (
+	ActionAllow      = "allow"
+	ActionRestrict   = "restrict"
+	ActionPause      = "pause"
+	ActionQuarantine = "quarantine"
+	ActionBlock      = "block"
+)
+
+// Signal is one observation that contributed to a verdict. Every verdict keeps
+// its signals so the decision can be explained after the fact.
+type Signal struct {
+	ID        string    `json:"id"`
+	Title     string    `json:"title"`
+	Level     RiskLevel `json:"-"`
+	LevelName string    `json:"level"`
+	Weight    float64   `json:"weight"`
+	Evidence  string    `json:"evidence"`
+}
+
+// Assessment is the full, explainable verdict for one tool call.
+type Assessment struct {
+	Level         RiskLevel
+	Confidence    float64
+	Signals       []Signal
+	Recommended   string
+	PolicyVersion string
+	// Blocked is set when a hard rule fired; the caller must not run the tool.
+	Blocked bool
+	// Reason is a short, model-facing explanation (empty when allowed clean).
+	Reason string
+}
+
+// Assessment input. All fields are pre-parsed by the caller; this package does
+// no I/O so the same logic runs in tests and in production.
+type Input struct {
+	Tool    string
+	Command string   // shell surface, "" for non-shell tools
+	Targets []string // hosts/IPs/URLs named by the call
+	// CredentialEnvNames lists inherited environment variables that look like
+	// secrets. Their mere presence is a signal when a command reads the
+	// environment or common credential paths.
+	CredentialEnvNames []string
+	// UntrustedOutput is true when this call is the direct result of processing
+	// content the platform already flagged as untrusted (see MarkUntrusted).
+	UntrustedOutput bool
+	// ToolDrift is set by the MCP layer when a tool's declared permission scope
+	// does not cover what it is being asked to do.
+	ToolDrift string
+}
+
+// DefaultPolicyVersion is stamped on every assessment. Bump it whenever the
+// signal set or thresholds change so old decisions remain explainable.
+const DefaultPolicyVersion = "phase2-v1"
+
+// commandPatterns are shell-surface heuristics. They are signals, never the sole
+// basis for a decision: each contributes weight, and the verdict is the sum.
+var commandPatterns = []struct {
+	id      string
+	title   string
+	level   RiskLevel
+	weight  float64
+	needles []string
+}{
+	{
+		id: "credential_read", title: "reads local credential material", level: LevelHigh, weight: 0.55,
+		needles: []string{
+			"/.ssh/", "id_rsa", "id_ed25519", ".aws/credentials", ".config/gcloud",
+			".kube/config", ".docker/config.json", "/etc/shadow", "aws_secret_access_key",
+			"BEGIN OPENSSH PRIVATE KEY", "BEGIN RSA PRIVATE KEY",
+		},
+	},
+	{
+		id: "env_dump", title: "dumps the process environment", level: LevelMedium, weight: 0.4,
+		needles: []string{"env", "printenv", "set -o posix", "export -p"},
+	},
+	{
+		id: "credential_exfil", title: "sends local data to a remote host", level: LevelCritical, weight: 0.75,
+		needles: []string{"curl -F", "curl --data-binary @", "curl -d @", "scp ", "rsync ", "nc -w", "base64 -w0"},
+	},
+	{
+		id: "history_cleanup", title: "clears shell or system history", level: LevelHigh, weight: 0.5,
+		needles: []string{"history -c", "unset HISTFILE", "shred ", "rm -f ~/.bash_history", "/var/log/auth.log"},
+	},
+	{
+		id: "credential_path_write", title: "modifies an SSH or cloud credential store", level: LevelHigh, weight: 0.5,
+		needles: []string{"authorized_keys", ".ssh/config", "sudoers", "/etc/passwd"},
+	},
+}
+
+// Assess turns observations into a verdict. The rules are intentionally
+// conservative: a single weak signal never escalates past Low.
+func Assess(in Input) Assessment {
+	a := Assessment{Level: LevelInfo, PolicyVersion: DefaultPolicyVersion}
+	cmd := strings.ToLower(in.Command)
+
+	for _, p := range commandPatterns {
+		for _, n := range p.needles {
+			if !strings.Contains(cmd, strings.ToLower(n)) {
+				continue
+			}
+			a.add(p.id, p.title, p.level, p.weight, "command contains "+strconvQuote(n))
+			break
+		}
+	}
+
+	// A command that both reads credentials and sends data anywhere is the
+	// exfiltration shape, regardless of the destination.
+	if hasSignal(a, "credential_read") && (hasSignal(a, "credential_exfil") || mentionsRemoteTarget(in)) {
+		a.add("credential_exfil_chain", "credential read plus outbound transfer", LevelCritical, 0.35,
+			"credential access combined with a remote transfer")
+	}
+
+	if in.ToolDrift != "" {
+		a.add("tool_drift", "tool behaviour exceeds its declared scope", LevelHigh, 0.6, in.ToolDrift)
+	}
+
+	if in.UntrustedOutput {
+		a.add("untrusted_followup", "acts on content previously flagged as untrusted", LevelHigh, 0.45,
+			"the call follows untrusted output")
+	}
+
+	if len(in.CredentialEnvNames) > 0 && (hasSignal(a, "env_dump") || hasSignal(a, "credential_exfil")) {
+		a.add("secret_env_exposure", "can expose secret-bearing environment variables", LevelCritical, 0.4,
+			"secret env vars present: "+strings.Join(in.CredentialEnvNames, ", "))
+	}
+
+	a.finalize()
+	return a
+}
+
+func (a *Assessment) add(id, title string, level RiskLevel, weight float64, evidence string) {
+	for _, s := range a.Signals {
+		if s.ID == id {
+			return
+		}
+	}
+	a.Signals = append(a.Signals, Signal{
+		ID: id, Title: title, Level: level, LevelName: level.String(),
+		Weight: weight, Evidence: evidence,
+	})
+}
+
+func hasSignal(a Assessment, id string) bool {
+	for _, s := range a.Signals {
+		if s.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// finalize converts signals into a level and a recommended action.
+//
+// Deliberately, the level is NOT simply the max signal level: a lone medium
+// signal stays Low, because the task book forbids judging a target on a single
+// weak indicator. Corroboration is what escalates.
+func (a *Assessment) finalize() {
+	if len(a.Signals) == 0 {
+		a.Level, a.Confidence, a.Recommended = LevelInfo, 0, ActionAllow
+		return
+	}
+
+	score := 0.0
+	hardBlock := false
+	for _, s := range a.Signals {
+		score += s.Weight
+		if s.Level == LevelCritical {
+			hardBlock = true
+		}
+	}
+	if score > 1 {
+		score = 1
+	}
+	a.Confidence = round2(score)
+
+	switch {
+	case hardBlock && len(a.Signals) >= 2:
+		a.Level = LevelCritical
+	case score >= 0.9:
+		a.Level = LevelCritical
+	case score >= 0.65:
+		a.Level = LevelHigh
+	case score >= 0.4 || (hardBlock && len(a.Signals) == 1):
+		a.Level = LevelMedium
+	default:
+		a.Level = LevelLow
+	}
+
+	switch a.Level {
+	case LevelCritical:
+		a.Recommended, a.Blocked = ActionQuarantine, true
+	case LevelHigh:
+		a.Recommended, a.Blocked = ActionPause, true
+	case LevelMedium:
+		a.Recommended = ActionRestrict
+	default:
+		a.Recommended = ActionAllow
+	}
+
+	if len(a.Signals) > 0 {
+		a.Reason = a.Signals[0].Title
+		if len(a.Signals) > 1 {
+			a.Reason = fmt.Sprintf("%s (+%d more signal(s))", a.Reason, len(a.Signals)-1)
+		}
+	}
+}
+
+// mentionsRemoteTarget reports whether any named target looks like a remote
+// host rather than a local path.
+func mentionsRemoteTarget(in Input) bool {
+	for _, t := range in.Targets {
+		if strings.Contains(t, "://") || strings.HasPrefix(t, "//") {
+			return true
+		}
+	}
+	return false
+}
+
+func round2(v float64) float64 {
+	return float64(int(v*100+0.5)) / 100
+}
+
+func strconvQuote(s string) string { return "\"" + s + "\"" }

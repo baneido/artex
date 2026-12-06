@@ -71,6 +71,12 @@ func taskInfoFromCtx(ctx context.Context) (taskID, agentName string) {
 	return "", ""
 }
 
+// TaskInfo exposes the task id and agent name WithTaskContext attached, for
+// other layers (the guard's risk evaluator) that audit the same call.
+func TaskInfo(ctx context.Context) (taskID, agentName string) {
+	return taskInfoFromCtx(ctx)
+}
+
 func taskEmitFromCtx(ctx context.Context) func(db.Activity) {
 	f, _ := ctx.Value(taskEmitCtxKey).(func(db.Activity))
 	return f

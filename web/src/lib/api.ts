@@ -79,6 +79,8 @@ import type {
   NotificationDelivery,
   NotificationFilter,
   NotificationMeta,
+  PolicyDecision,
+  PolicyDecisionSummary,
   PromptVar,
   PromptVersion,
   ProxyPoolEntry,
@@ -88,6 +90,7 @@ import type {
   RuleImport,
   RuleStatus,
   RuleVersion,
+  RuntimePolicy,
   SecuritySource,
   SessionTokenUsage,
   Settings,
@@ -1884,6 +1887,19 @@ export const api = {
     const q = type ? `?type=${type}` : "";
     return get<{ indicators: ThreatIndicator[] }>(`/v1/security/indicators${q}`).then((r) => arr(r.indicators));
   },
+  securityRuntimePolicy: () => get<RuntimePolicy>("/v1/security/policy"),
+  setSecurityRuntimePolicy: (policy: RuntimePolicy) => put<RuntimePolicy>("/v1/security/policy", policy),
+  securityDecisions: (opts?: { task?: string; minRisk?: string; limit?: number }) => {
+    const sp = new URLSearchParams();
+    if (opts?.task) sp.set("task", opts.task);
+    if (opts?.minRisk) sp.set("min_risk", opts.minRisk);
+    if (opts?.limit) sp.set("limit", String(opts.limit));
+    const q = sp.toString();
+    return get<{ decisions: PolicyDecision[] }>(`/v1/security/decisions${q ? `?${q}` : ""}`).then((r) =>
+      arr(r.decisions),
+    );
+  },
+  securityDecisionSummary: () => get<PolicyDecisionSummary>("/v1/security/decisions/summary"),
   securityImportIndicators: (
     indicators: { type: ThreatIndicator["type"]; value: string; confidence?: number }[],
     sourceId?: number | null,

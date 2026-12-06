@@ -12,11 +12,22 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import type { DetectionRule, RuleImport, RuleStatus, RuleVersion, SecuritySource, ThreatIndicator } from "@/lib/types";
+import type {
+  DetectionRule,
+  PolicyDecision,
+  PolicyDecisionSummary,
+  RuleImport,
+  RuleStatus,
+  RuleVersion,
+  RuntimePolicy,
+  SecuritySource,
+  ThreatIndicator,
+} from "@/lib/types";
 
 const STATUS_BADGE: Record<string, string> = {
   draft: "bg-slate-500/10 text-slate-600",
@@ -41,6 +52,26 @@ const SEVERITY_BADGE: Record<string, string> = {
   high: "bg-orange-500/10 text-orange-700",
   critical: "bg-red-500/10 text-red-700",
 };
+
+const DECISION_BADGE: Record<string, string> = {
+  allow: "bg-emerald-500/10 text-emerald-700",
+  restrict: "bg-amber-500/10 text-amber-700",
+  pause: "bg-orange-500/10 text-orange-700",
+  quarantine: "bg-red-500/10 text-red-700",
+  block: "bg-red-500/10 text-red-700",
+};
+
+function RuntimeToggle(props: { label: string; hint: string; checked: boolean; onChange: (v: boolean) => void }) {
+  return (
+    <div className="flex items-start justify-between gap-4 rounded-lg border px-3 py-2">
+      <div>
+        <div className="font-medium text-sm">{props.label}</div>
+        <div className="text-muted-foreground text-xs">{props.hint}</div>
+      </div>
+      <Switch checked={props.checked} onCheckedChange={props.onChange} />
+    </div>
+  );
+}
 
 function StatusPill(props: { value: string; map?: Record<string, string> }) {
   const cls = (props.map ?? STATUS_BADGE)[props.value] ?? "bg-muted text-muted-foreground";
@@ -72,6 +103,9 @@ export default function ThreatIntelPage() {
   const [imports, setImports] = React.useState<RuleImport[]>([]);
   const [rules, setRules] = React.useState<DetectionRule[]>([]);
   const [indicators, setIndicators] = React.useState<ThreatIndicator[]>([]);
+  const [runtime, setRuntime] = React.useState<RuntimePolicy | null>(null);
+  const [decisions, setDecisions] = React.useState<PolicyDecision[]>([]);
+  const [riskSummary, setRiskSummary] = React.useState<PolicyDecisionSummary | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [sourceDialog, setSourceDialog] = React.useState(false);
   const [importDialog, setImportDialog] = React.useState(false);
@@ -80,16 +114,22 @@ export default function ThreatIntelPage() {
   const loadAll = React.useCallback(async () => {
     setLoading(true);
     try {
-      const [s, i, r, ind] = await Promise.all([
+      const [s, i, r, ind, pol, dec, sum] = await Promise.all([
         api.securitySources(),
         api.securityImports(),
         api.securityRules(),
         api.securityIndicators(),
+        api.securityRuntimePolicy(),
+        api.securityDecisions({ limit: 100 }),
+        api.securityDecisionSummary(),
       ]);
       setSources(s);
       setImports(i);
       setRules(r);
       setIndicators(ind);
+      setRuntime(pol);
+      setDecisions(dec);
+      setRiskSummary(sum);
     } catch (err) {
       toast.error((err as Error).message);
     } finally {
@@ -155,6 +195,15 @@ export default function ThreatIntelPage() {
     }
   }
 
+  async function saveRuntime(policy: RuntimePolicy) {
+    try {
+      setRuntime(await api.setSecurityRuntimePolicy(policy));
+      toast.success(t("runtime.saved"));
+    } catch (err) {
+      toast.error((err as Error).message);
+    }
+  }
+
   return (
     <div className="space-y-4 p-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -188,6 +237,7 @@ export default function ThreatIntelPage() {
           <TabsTrigger value="indicators">
             {t("tabs.indicators")} ({indicators.length})
           </TabsTrigger>
+          <TabsTrigger value="runtime">{t("tabs.runtime")}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="sources" className="mt-3">
@@ -399,6 +449,96 @@ export default function ThreatIntelPage() {
                     <TableRow>
                       <TableCell colSpan={5} className="py-8 text-center text-muted-foreground text-sm">
                         {t("indicators.empty")}
+                      </TableCell>
+                    </TableRow>
+                  ) : null}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="runtime" className="mt-3 space-y-3">
+          <Card>
+            <CardContent className="space-y-4 p-4">
+              <div>
+                <div className="font-medium">{t("runtime.policyTitle")}</div>
+                <p className="mt-1 text-muted-foreground text-sm">{t("runtime.policyHint")}</p>
+              </div>
+              {runtime ? (
+                <div className="space-y-3">
+                  <RuntimeToggle
+                    label={t("runtime.readOnly")}
+                    hint={t("runtime.readOnlyHint")}
+                    checked={runtime.read_only_mode}
+                    onChange={(v) => void saveRuntime({ ...runtime, read_only_mode: v })}
+                  />
+                  <RuntimeToggle
+                    label={t("runtime.failClosed")}
+                    hint={t("runtime.failClosedHint")}
+                    checked={runtime.fail_closed}
+                    onChange={(v) => void saveRuntime({ ...runtime, fail_closed: v })}
+                  />
+                  <RuntimeToggle
+                    label={t("runtime.engine")}
+                    hint={t("runtime.engineHint")}
+                    checked={runtime.risk_engine_enabled}
+                    onChange={(v) => void saveRuntime({ ...runtime, risk_engine_enabled: v })}
+                  />
+                </div>
+              ) : null}
+            </CardContent>
+          </Card>
+
+          {riskSummary ? (
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+              {(["critical", "high", "medium", "low", "info"] as const).map((level) => (
+                <div key={level} className="rounded-lg border px-3 py-2">
+                  <div className="text-muted-foreground text-xs">{level}</div>
+                  <div className="mt-0.5 font-semibold text-lg tabular-nums">{riskSummary.by_level[level] ?? 0}</div>
+                </div>
+              ))}
+            </div>
+          ) : null}
+
+          <Card>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>{t("runtime.risk")}</TableHead>
+                    <TableHead>{t("runtime.decision")}</TableHead>
+                    <TableHead>{t("runtime.tool")}</TableHead>
+                    <TableHead>{t("runtime.reason")}</TableHead>
+                    <TableHead>{t("runtime.task")}</TableHead>
+                    <TableHead>{t("runtime.time")}</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {decisions.map((d) => (
+                    <TableRow key={d.id}>
+                      <TableCell>
+                        <StatusPill value={d.risk_level} map={SEVERITY_BADGE} />
+                      </TableCell>
+                      <TableCell>
+                        <StatusPill value={d.decision} map={DECISION_BADGE} />
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">{d.tool_name}</TableCell>
+                      <TableCell className="max-w-[420px]">
+                        <div>{d.reason || "—"}</div>
+                        <div className="mt-0.5 text-muted-foreground text-xs">
+                          {d.signals.map((s) => s.id).join(", ")}
+                          {d.confidence ? ` · conf ${d.confidence.toFixed(2)}` : ""}
+                        </div>
+                      </TableCell>
+                      <TableCell className="font-mono text-xs">{d.task_id || "—"}</TableCell>
+                      <TableCell className="text-muted-foreground text-xs">{fmtTime(d.created_at)}</TableCell>
+                    </TableRow>
+                  ))}
+                  {decisions.length === 0 && !loading ? (
+                    <TableRow>
+                      <TableCell colSpan={6} className="py-8 text-center text-muted-foreground text-sm">
+                        {t("runtime.empty")}
                       </TableCell>
                     </TableRow>
                   ) : null}

@@ -1840,3 +1840,32 @@ CREATE TRIGGER trg_sec_indicators_upd BEFORE UPDATE ON sec_threat_indicators
 CREATE INDEX IF NOT EXISTS idx_sec_indicators_type ON sec_threat_indicators(tenant_id, type, id DESC);
 
 ALTER TABLE sec_rule_imports ADD COLUMN IF NOT EXISTS reviewed_by TEXT NOT NULL DEFAULT '';
+
+-- =====================================================================
+-- O. Runtime policy decisions (C02 / §2.4)
+-- Every risk assessment that influenced a tool call is recorded here with its
+-- signals, so a decision can be explained after the fact. `decision` uses the
+-- existing guard verbs plus `quarantine` (task paused, credentials revoked).
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS sec_policy_decisions (
+    id               BIGSERIAL PRIMARY KEY,
+    tenant_id        TEXT NOT NULL DEFAULT 'default',
+    task_id          TEXT NOT NULL DEFAULT '',
+    agent_name       TEXT NOT NULL DEFAULT '',
+    tool_name        TEXT NOT NULL,
+    risk_level       TEXT NOT NULL
+                        CHECK (risk_level IN ('info','low','medium','high','critical')),
+    confidence       REAL NOT NULL DEFAULT 0 CHECK (confidence >= 0 AND confidence <= 1),
+    decision         TEXT NOT NULL
+                        CHECK (decision IN ('allow','restrict','pause','quarantine','block')),
+    reason           TEXT NOT NULL DEFAULT '',
+    signals          JSONB NOT NULL DEFAULT '[]'::jsonb,
+    input_digest     TEXT NOT NULL DEFAULT '',
+    policy_version   TEXT NOT NULL DEFAULT '',
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sec_decisions_task
+    ON sec_policy_decisions(tenant_id, task_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_sec_decisions_risky
+    ON sec_policy_decisions(tenant_id, risk_level, id DESC)
+    WHERE risk_level IN ('high','critical');

@@ -2106,3 +2106,40 @@ export interface ThreatIndicator {
   source_id: number | null;
   created_at: string;
 }
+
+// ---- Runtime risk policy (C02 / §2.4) ----
+
+export interface RuntimePolicy {
+  read_only_mode: boolean;
+  fail_closed: boolean;
+  risk_engine_enabled: boolean;
+}
+
+export interface PolicySignal {
+  id: string;
+  title: string;
+  level: string;
+  weight: number;
+  evidence: string;
+}
+
+export interface PolicyDecision {
+  id: number;
+  task_id: string;
+  agent_name: string;
+  tool_name: string;
+  risk_level: "info" | "low" | "medium" | "high" | "critical";
+  confidence: number;
+  decision: "allow" | "restrict" | "pause" | "quarantine" | "block";
+  reason: string;
+  signals: PolicySignal[];
+  input_digest: string;
+  policy_version: string;
+  created_at: string;
+}
+
+export interface PolicyDecisionSummary {
+  total: number;
+  by_level: Record<string, number>;
+  by_action: Record<string, number>;
+}

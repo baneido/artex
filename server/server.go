@@ -1200,6 +1200,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/security/indicators", s.secListIndicators)
 	mux.HandleFunc("POST /api/v1/security/indicators/import", s.secImportIndicators)
 
+	// Phase 2: runtime risk policy (§2.4) and the decision log it produces.
+	mux.HandleFunc("GET /api/v1/security/policy", s.secGetRuntimePolicy)
+	mux.HandleFunc("PUT /api/v1/security/policy", s.secSetRuntimePolicy)
+	mux.HandleFunc("GET /api/v1/security/decisions", s.secListDecisions)
+	mux.HandleFunc("GET /api/v1/security/decisions/summary", s.secDecisionSummary)
+
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend (no JWT required; the optional Basic Auth gate wraps both). With the
 	// no-embed build the webui handler just 404s (run `next dev` separately).
