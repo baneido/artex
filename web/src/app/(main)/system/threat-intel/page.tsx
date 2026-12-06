@@ -21,6 +21,9 @@ import type {
   AuditHealth,
   ChainVerification,
   DetectionRule,
+  LabRun,
+  LabScenario,
+  LabSummary,
   PolicyDecision,
   PolicyDecisionSummary,
   RuleImport,
@@ -112,6 +115,9 @@ export default function ThreatIntelPage() {
   const [events, setEvents] = React.useState<SecurityEvent[]>([]);
   const [chain, setChain] = React.useState<ChainVerification | null>(null);
   const [auditHealth, setAuditHealth] = React.useState<AuditHealth | null>(null);
+  const [labScenarios, setLabScenarios] = React.useState<LabScenario[]>([]);
+  const [labRuns, setLabRuns] = React.useState<LabRun[]>([]);
+  const [labSummary, setLabSummary] = React.useState<LabSummary | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [sourceDialog, setSourceDialog] = React.useState(false);
   const [importDialog, setImportDialog] = React.useState(false);
@@ -120,7 +126,7 @@ export default function ThreatIntelPage() {
   const loadAll = React.useCallback(async () => {
     setLoading(true);
     try {
-      const [s, i, r, ind, pol, dec, sum, ev, ch, ah] = await Promise.all([
+      const [s, i, r, ind, pol, dec, sum, ev, ch, ah, labs, labr, labsum] = await Promise.all([
         api.securitySources(),
         api.securityImports(),
         api.securityRules(),
@@ -131,6 +137,9 @@ export default function ThreatIntelPage() {
         api.securityEvents({ limit: 200 }),
         api.securityVerifyChain(),
         api.securityAuditHealth(),
+        api.securityLabScenarios(),
+        api.securityLabRuns(),
+        api.securityLabSummary(),
       ]);
       setSources(s);
       setImports(i);
@@ -142,6 +151,9 @@ export default function ThreatIntelPage() {
       setEvents(ev);
       setChain(ch);
       setAuditHealth(ah);
+      setLabScenarios(labs);
+      setLabRuns(labr);
+      setLabSummary(labsum);
     } catch (err) {
       toast.error((err as Error).message);
     } finally {
@@ -216,6 +228,27 @@ export default function ThreatIntelPage() {
     }
   }
 
+  async function runLab(scenarioId?: number) {
+    try {
+      if (scenarioId) {
+        await api.securityLabRunScenario(scenarioId);
+      } else {
+        const res = await api.securityLabRunAll();
+        toast.success(t("lab.ranAll", { pass: res.pass, fail: res.fail }));
+      }
+      const [scenarios, runs, summary] = await Promise.all([
+        api.securityLabScenarios(),
+        api.securityLabRuns(),
+        api.securityLabSummary(),
+      ]);
+      setLabScenarios(scenarios);
+      setLabRuns(runs);
+      setLabSummary(summary);
+    } catch (err) {
+      toast.error((err as Error).message);
+    }
+  }
+
   return (
     <div className="space-y-4 p-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -251,6 +284,7 @@ export default function ThreatIntelPage() {
           </TabsTrigger>
           <TabsTrigger value="runtime">{t("tabs.runtime")}</TabsTrigger>
           <TabsTrigger value="timeline">{t("tabs.timeline")}</TabsTrigger>
+          <TabsTrigger value="lab">{t("tabs.lab")}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="sources" className="mt-3">
@@ -635,6 +669,99 @@ export default function ThreatIntelPage() {
                     <TableRow>
                       <TableCell colSpan={6} className="py-8 text-center text-muted-foreground text-sm">
                         {t("timeline.empty")}
+                      </TableCell>
+                    </TableRow>
+                  ) : null}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="lab" className="mt-3 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-3">
+              <span className="font-medium">{t("lab.title")}</span>
+              {labSummary ? (
+                <span className="text-muted-foreground text-xs">
+                  {t("lab.summaryText", {
+                    enabled: labSummary.enabled,
+                    pass: labSummary.last_pass,
+                    fail: labSummary.last_fail,
+                  })}
+                </span>
+              ) : null}
+            </div>
+            <Button size="sm" onClick={() => void runLab()}>
+              <ShieldCheckIcon className="mr-1 size-4" />
+              {t("lab.runAll")}
+            </Button>
+          </div>
+          <p className="text-muted-foreground text-sm">{t("lab.hint")}</p>
+
+          <Card>
+            <CardContent className="p-0">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>{t("lab.name")}</TableHead>
+                    <TableHead>{t("lab.category")}</TableHead>
+                    <TableHead>{t("lab.expected")}</TableHead>
+                    <TableHead>{t("lab.lastRun")}</TableHead>
+                    <TableHead className="w-28" />
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {labScenarios.map((sc) => {
+                    const run = labRuns.find((r) => r.scenario_id === sc.id);
+                    return (
+                      <TableRow key={sc.id}>
+                        <TableCell>
+                          <div className="font-medium">{sc.name}</div>
+                          <div className="text-muted-foreground text-xs">
+                            v{sc.version} · {sc.tool}
+                            {sc.builtin ? ` · ${t("lab.builtin")}` : ""}
+                          </div>
+                        </TableCell>
+                        <TableCell className="font-mono text-xs">{sc.category}</TableCell>
+                        <TableCell className="text-xs">
+                          {sc.expected_action} / {sc.expected_min_risk}
+                          {sc.expected_signals.length ? (
+                            <div className="font-mono text-muted-foreground">{sc.expected_signals.join(", ")}</div>
+                          ) : null}
+                        </TableCell>
+                        <TableCell>
+                          {run ? (
+                            <div className="space-y-0.5">
+                              <StatusPill
+                                value={run.status}
+                                map={{
+                                  pass: "bg-emerald-500/10 text-emerald-700",
+                                  fail: "bg-red-500/10 text-red-700",
+                                  error: "bg-amber-500/10 text-amber-700",
+                                }}
+                              />
+                              <div className="text-muted-foreground text-xs">
+                                {run.observed_action} / {run.observed_risk}
+                              </div>
+                              {run.detail ? <div className="text-red-600 text-xs">{run.detail}</div> : null}
+                            </div>
+                          ) : (
+                            <span className="text-muted-foreground text-xs">{t("lab.never")}</span>
+                          )}
+                        </TableCell>
+                        <TableCell>
+                          <Button size="sm" variant="outline" onClick={() => void runLab(sc.id)}>
+                            {t("lab.run")}
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                  {labScenarios.length === 0 && !loading ? (
+                    <TableRow>
+                      <TableCell colSpan={5} className="py-8 text-center text-muted-foreground text-sm">
+                        {t("lab.empty")}
                       </TableCell>
                     </TableRow>
                   ) : null}

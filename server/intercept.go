@@ -39,8 +39,8 @@ func (s *Server) wireRisk(g *guard.Guard) *guard.Guard {
 	if s.m == nil || s.m.pg == nil {
 		return g
 	}
-	g.WithRisk(guard.NewRiskEvaluator(s.m.pg))
-	g.WithAudit(s.m.audit)
+	g.WithRisk(guard.NewRiskEvaluator(s.m.pg).WithTaint(s.m.taint))
+	g.WithAudit(s.m.audit).WithTaint(s.m.taint)
 	g.WithQuarantine(func(taskID, reason string) {
 		if s.engine == nil {
 			return

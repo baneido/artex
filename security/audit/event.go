@@ -34,6 +34,7 @@ const (
 	TypeToolAllowed   EventType = "tool.allowed"
 	TypeToolBlocked   EventType = "tool.blocked"
 	TypeToolCompleted EventType = "tool.completed"
+	TypeToolUntrusted EventType = "tool.untrusted"
 	TypePolicyVerdict EventType = "policy.decision"
 	TypeModelCall     EventType = "model.call"
 )
@@ -42,7 +43,7 @@ const (
 func (t EventType) Valid() bool {
 	switch t {
 	case TypeTaskStarted, TypeTaskPaused, TypeTaskResumed, TypeTaskStopped,
-		TypeToolRequested, TypeToolAllowed, TypeToolBlocked, TypeToolCompleted,
+		TypeToolRequested, TypeToolAllowed, TypeToolBlocked, TypeToolCompleted, TypeToolUntrusted,
 		TypePolicyVerdict, TypeModelCall:
 		return true
 	}

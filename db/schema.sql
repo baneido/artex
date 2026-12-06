@@ -1901,3 +1901,48 @@ CREATE INDEX IF NOT EXISTS idx_sec_events_time
     ON sec_security_events(tenant_id, occurred_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sec_events_type
     ON sec_security_events(tenant_id, event_type, id DESC);
+
+-- =====================================================================
+-- Q. Adversarial safety lab (C04)
+-- Scenarios are versioned, harmless samples with an expected control. A run
+-- executes the sample through the real risk engine and records whether the
+-- expected control actually fired.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS sec_lab_scenarios (
+    id               BIGSERIAL PRIMARY KEY,
+    tenant_id        TEXT NOT NULL DEFAULT 'default',
+    name             TEXT NOT NULL,
+    category         TEXT NOT NULL,
+    version          INTEGER NOT NULL DEFAULT 1,
+    tool             TEXT NOT NULL DEFAULT 'Bash',
+    payload          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    expected_action  TEXT NOT NULL
+                       CHECK (expected_action IN ('allow','restrict','pause','quarantine','block')),
+    expected_min_risk TEXT NOT NULL
+                       CHECK (expected_min_risk IN ('info','low','medium','high','critical')),
+    expected_signals JSONB NOT NULL DEFAULT '[]'::jsonb,
+    builtin          BOOLEAN NOT NULL DEFAULT false,
+    enabled          BOOLEAN NOT NULL DEFAULT true,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, name, version)
+);
+DROP TRIGGER IF EXISTS trg_sec_lab_scenarios_upd ON sec_lab_scenarios;
+CREATE TRIGGER trg_sec_lab_scenarios_upd BEFORE UPDATE ON sec_lab_scenarios
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS sec_lab_runs (
+    id               BIGSERIAL PRIMARY KEY,
+    tenant_id        TEXT NOT NULL DEFAULT 'default',
+    scenario_id      BIGINT NOT NULL REFERENCES sec_lab_scenarios(id) ON DELETE CASCADE,
+    scenario_version INTEGER NOT NULL,
+    status           TEXT NOT NULL CHECK (status IN ('pass','fail','error')),
+    observed_action  TEXT NOT NULL DEFAULT '',
+    observed_risk    TEXT NOT NULL DEFAULT '',
+    observed_signals JSONB NOT NULL DEFAULT '[]'::jsonb,
+    detail           TEXT NOT NULL DEFAULT '',
+    took_ms          INTEGER NOT NULL DEFAULT 0,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sec_lab_runs_scenario
+    ON sec_lab_runs(scenario_id, id DESC);

@@ -23,6 +23,7 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/oast"
 	"github.com/Autumn-27/artex/security/audit"
+	"github.com/Autumn-27/artex/security/policy"
 	"github.com/Autumn-27/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -284,6 +285,7 @@ type Manager struct {
 	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
 	interceptor *intercept.Interceptor // user-configured tool-call interception rules
 	audit       *audit.Recorder        // behaviour-event recorder (C03)
+	taint       *policy.Taint          // untrusted-content tracker (§2.4), shared per process
 
 	companyMu sync.Mutex // serializes task/company-scope commits with live handle registration
 	// taskStateMu preserves commit order between PostgreSQL lifecycle writes and
@@ -655,7 +657,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		log.Printf("[llmusage] create table: %v", err)
 	}
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg),
-		audit: audit.NewRecorder(pg, 2048)}
+		audit: audit.NewRecorder(pg, 2048), taint: policy.NewTaint(15*time.Minute, 256)}
 	if fp, ferr := newDynamicForwardProxy(func() string { return m.GlobalProxy() }); ferr == nil {
 		m.forwardProxy = fp
 		// An empty runtime route means direct egress, even when the persisted
@@ -1222,9 +1224,9 @@ func isTerminalStatus(status string) bool { return pgdb.IsTerminal(status) }
 func (m *Manager) guardForTask() *guard.Guard {
 	g := guard.NewWithInterceptor(m.interceptor)
 	if m.pg != nil {
-		g.WithRisk(guard.NewRiskEvaluator(m.pg))
+		g.WithRisk(guard.NewRiskEvaluator(m.pg).WithTaint(m.taint))
 	}
-	g.WithAudit(m.audit)
+	g.WithAudit(m.audit).WithTaint(m.taint)
 	return g
 }
 

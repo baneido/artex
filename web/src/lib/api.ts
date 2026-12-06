@@ -65,6 +65,9 @@ import type {
   InterceptRule,
   JudgeConfig,
   JudgeUsage,
+  LabRun,
+  LabScenario,
+  LabSummary,
   LLMPoolStatus,
   LLMProfile,
   LLMRecordDetail,
@@ -1919,6 +1922,17 @@ export const api = {
     ),
   securityVerifyChain: () => get<ChainVerification>("/v1/security/events/verify"),
   securityAuditHealth: () => get<AuditHealth>("/v1/security/events/health"),
+  securityLabScenarios: () =>
+    get<{ scenarios: LabScenario[] }>("/v1/security/lab/scenarios").then((r) => arr(r.scenarios)),
+  securityLabRuns: (scenarioId?: number) =>
+    get<{ runs: LabRun[] }>(`/v1/security/lab/runs${scenarioId ? `?scenario=${scenarioId}` : ""}`).then((r) =>
+      arr(r.runs),
+    ),
+  securityLabRunAll: () => post<{ pass: number; fail: number; runs: LabRun[] }>("/v1/security/lab/run-all"),
+  securityLabRunScenario: (id: number) => post<LabRun>(`/v1/security/lab/scenarios/${id}/run`),
+  securityLabSetEnabled: (id: number, enabled: boolean) =>
+    post<LabScenario>(`/v1/security/lab/scenarios/${id}/enabled`, { enabled }),
+  securityLabSummary: () => get<LabSummary>("/v1/security/lab/summary"),
   securityEventsExportUrl: (opts?: { task?: string; format?: "jsonl" | "csv" }) => {
     const sp = new URLSearchParams();
     if (opts?.task) sp.set("task", opts.task);

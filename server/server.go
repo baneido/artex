@@ -1214,6 +1214,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/security/events/health", s.secAuditHealth)
 	mux.HandleFunc("GET /api/v1/security/tasks/{id}/timeline", s.secTaskTimeline)
 
+	// Phase 4: adversarial safety lab (C04) — versioned scenarios run against the
+	// real risk engine, plus the run history.
+	mux.HandleFunc("GET /api/v1/security/lab/scenarios", s.secListLabScenarios)
+	mux.HandleFunc("POST /api/v1/security/lab/scenarios", s.secCreateLabScenario)
+	mux.HandleFunc("POST /api/v1/security/lab/scenarios/{id}/enabled", s.secSetLabScenarioEnabled)
+	mux.HandleFunc("POST /api/v1/security/lab/scenarios/{id}/run", s.secRunLabScenario)
+	mux.HandleFunc("POST /api/v1/security/lab/run-all", s.secRunAllLab)
+	mux.HandleFunc("GET /api/v1/security/lab/runs", s.secListLabRuns)
+	mux.HandleFunc("GET /api/v1/security/lab/summary", s.secLabSummary)
+
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend (no JWT required; the optional Basic Auth gate wraps both). With the
 	// no-embed build the webui handler just 404s (run `next dev` separately).

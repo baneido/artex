@@ -59,6 +59,11 @@ func TestSecurityEventChainAndVerification(t *testing.T) {
 	if _, err := d.Exec(`UPDATE sec_security_events SET severity='critical' WHERE id=$1`, ids[2]); err != nil {
 		t.Fatal(err)
 	}
+	// Restore even if an assertion below fails, so one bad run cannot leave the
+	// shared dev database's chain permanently broken for other packages.
+	defer func() {
+		_, _ = d.Exec(`UPDATE sec_security_events SET severity='info' WHERE id=$1`, ids[2])
+	}()
 	res, err = d.VerifySecurityChain(100000)
 	if err != nil {
 		t.Fatal(err)

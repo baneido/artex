@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -40,6 +41,7 @@ type Guard struct {
 	interceptor *intercept.Interceptor // optional; nil disables user-configured rules
 	risk        RiskAssessor           // optional; nil disables §2.4 risk assessment
 	events      *audit.Recorder        // optional; nil disables C03 behaviour events
+	taint       *policy.Taint          // optional; shared untrusted-content tracker
 	// onQuarantine pauses the whole task when a Critical assessment fires. nil =
 	// no quarantine handler (the call is still blocked, the task keeps running).
 	onQuarantine func(taskID, reason string)
@@ -81,6 +83,13 @@ func (g *Guard) WithQuarantine(fn func(taskID, reason string)) *Guard {
 // WithAudit wires the C03 behaviour-event recorder into the guard.
 func (g *Guard) WithAudit(r *audit.Recorder) *Guard {
 	g.events = r
+	return g
+}
+
+// WithTaint shares the untrusted-content tracker with the guard so a flagged tool
+// result taints the task and escalates later calls.
+func (g *Guard) WithTaint(t *policy.Taint) *Guard {
+	g.taint = t
 	return g
 }
 
@@ -203,12 +212,36 @@ func (g *Guard) assessRisk(ctx context.Context, ev hook.Event) (hook.Result, boo
 		}
 		return hook.Result{}, true
 	case "restrict":
-		// Medium: allow read-only operations, refuse writes and shell side effects.
-		if isSideEffectTool(ev.ToolName) {
+		// Medium: allow only tools known to be read-only. An unfamiliar tool (a
+		// third-party MCP write, a plugin call) is treated as a side effect, because
+		// guessing "probably harmless" is exactly the mistake this gate exists to
+		// prevent.
+		if !isReadOnlyTool(ev.ToolName) {
 			return g.block(ev.ToolName, systemBlockMessage("风险评估判定为 medium，仅允许只读操作："+a.Reason), ""), true
 		}
 	}
 	return hook.Result{}, false
+}
+
+// readOnlyTools is the conservative allowlist used by a `restrict` verdict.
+var readOnlyTools = map[string]bool{
+	"Read": true, "LS": true, "Glob": true, "Grep": true,
+	"WebFetch": true, "web_search": true,
+	"list_assets": true, "list_findings": true, "list_facts": true,
+	"list_companies": true, "graph_overview": true, "get_worker_output": true,
+}
+
+func isReadOnlyTool(tool string) bool {
+	if readOnlyTools[tool] {
+		return true
+	}
+	// Tools named list_/get_/search_ are read-only by convention in this codebase.
+	for _, prefix := range []string{"list_", "get_", "search_"} {
+		if strings.HasPrefix(tool, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func isSideEffectTool(tool string) bool {
@@ -292,6 +325,28 @@ func (g *Guard) postToolUse(ctx context.Context, ev hook.Event) hook.Result {
 		"result_len": len(ev.Result),
 		"result_sha": digestBytes(ev.Result),
 	})
+	// Tool results are untrusted data. If they try to instruct the agent, flag the
+	// task so its next call is escalated instead of being judged on its own.
+	if len(ev.Result) > 0 {
+		if scan := policy.ScanContent(string(ev.Result)); len(scan.Signals) > 0 {
+			taskID, _ := taskContext(ctx)
+			if g.taint != nil {
+				g.taint.Mark(taskID, scan.Reason)
+			}
+			sev := audit.SeverityMedium
+			if scan.Level >= policy.LevelHigh {
+				sev = audit.SeverityHigh
+			}
+			ids := make([]string, 0, len(scan.Signals))
+			for _, s := range scan.Signals {
+				ids = append(ids, s.ID)
+			}
+			g.emitEvent(ctx, audit.TypeToolUntrusted, sev, ev.ToolName, map[string]any{
+				"reason":  "untrusted content: " + scan.Reason,
+				"signals": ids,
+			})
+		}
+	}
 	if ev.ToolName != "Bash" {
 		return hook.Result{}
 	}

@@ -28,6 +28,10 @@ func (d *DB) AppendSecurityEvent(ctx context.Context, ev *audit.Event) (int64, e
 	if err != nil {
 		return 0, fmt.Errorf("marshal audit attributes: %w", err)
 	}
+	// Hash the same shape that is stored. A nil map marshals as `null` but the
+	// JSONB column yields `{}` on read, which would make every event with no
+	// attributes fail verification.
+	ev.Attributes = attrs
 
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {

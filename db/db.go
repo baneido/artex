@@ -166,6 +166,9 @@ func Open(dsn string) (*DB, error) {
 		if err := d.seedBuiltins(); err != nil {
 			return fmt.Errorf("seed builtins: %w", err)
 		}
+		if err := d.seedLabScenarios(); err != nil {
+			return fmt.Errorf("seed lab scenarios: %w", err)
+		}
 		return nil
 	})
 	if err != nil {

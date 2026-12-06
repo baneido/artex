@@ -19,7 +19,8 @@ import (
 // RiskEvaluator turns a tool call into a §2.4 assessment and records it. It is
 // the "Policy Decision" source that plugs into the existing guard hook chain.
 type RiskEvaluator struct {
-	db *db.DB
+	db    *db.DB
+	taint *policy.Taint
 
 	mu           sync.RWMutex
 	policy       db.RuntimePolicy
@@ -36,6 +37,13 @@ const (
 )
 
 func NewRiskEvaluator(d *db.DB) *RiskEvaluator { return &RiskEvaluator{db: d} }
+
+// WithTaint shares the untrusted-content tracker with the evaluator, so a call
+// that follows flagged content is escalated rather than treated as fresh.
+func (r *RiskEvaluator) WithTaint(t *policy.Taint) *RiskEvaluator {
+	r.taint = t
+	return r
+}
 
 // toolRisk describes how a tool's argument surface is read.
 type toolRisk struct {
@@ -71,6 +79,11 @@ func (r *RiskEvaluator) Assess(ctx context.Context, tool string, input []byte) *
 		Tool:    tool,
 		Command: cmd,
 		Targets: targets,
+	}
+	if r.taint != nil {
+		if taskID, _ := taskContext(ctx); taskID != "" {
+			in.UntrustedOutput, _ = r.taint.Active(taskID)
+		}
 	}
 	in.CredentialEnvNames = policy.SecretEnvNamesIn(os.Environ())
 

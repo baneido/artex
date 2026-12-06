@@ -2172,3 +2172,41 @@ export interface AuditHealth {
   enabled: boolean;
   stats?: { enqueued: number; written: number; failed: number; dropped: number };
 }
+
+// ---- Adversarial safety lab (C04) ----
+
+export interface LabScenario {
+  id: number;
+  name: string;
+  category: string;
+  version: number;
+  tool: string;
+  payload: Record<string, unknown>;
+  expected_action: string;
+  expected_min_risk: string;
+  expected_signals: string[];
+  builtin: boolean;
+  enabled: boolean;
+}
+
+export interface LabRun {
+  id: number;
+  scenario_id: number;
+  scenario_version: number;
+  status: "pass" | "fail" | "error";
+  observed_action: string;
+  observed_risk: string;
+  observed_signals: string[];
+  detail: string;
+  took_ms: number;
+  created_at: string;
+  scenario_name?: string;
+}
+
+export interface LabSummary {
+  total: number;
+  enabled: number;
+  last_pass: number;
+  last_fail: number;
+  by_category: Record<string, number>;
+}
