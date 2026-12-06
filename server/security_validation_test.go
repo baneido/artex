@@ -203,3 +203,59 @@ func TestValidationConnectorImport(t *testing.T) {
 		t.Fatalf("bad export status=%d body=%s", w.Code, w.Body)
 	}
 }
+
+// A running test must be stoppable with a recorded reason, and stopping twice
+// must not look successful.
+func TestValidationRunCanBeCancelled(t *testing.T) {
+	s, _, request := trafficEvidenceServer(t)
+	pg := s.m.pg
+	stamp := time.Now().UnixNano()
+	start := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
+	end := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+	body := fmt.Sprintf(`{"name":"cancel-%d","owner":"soc","window_start":%q,"window_end":%q,
+		"stop_conditions":"stop on impact","cases":[{"name":"case one","expected_alert":true}]}`, stamp, start, end)
+	w := request(http.MethodPost, "/api/v1/security/validation/plans", body)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create plan status=%d body=%s", w.Code, w.Body)
+	}
+	var plan struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &plan); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM sec_validation_plans WHERE id=$1`, plan.ID) })
+	if w := request(http.MethodPost, fmt.Sprintf("/api/v1/security/validation/plans/%d/approve", plan.ID), ""); w.Code != http.StatusOK {
+		t.Fatalf("approve status=%d", w.Code)
+	}
+	w = request(http.MethodPost, fmt.Sprintf("/api/v1/security/validation/plans/%d/run", plan.ID), "")
+	if w.Code != http.StatusCreated {
+		t.Fatalf("run status=%d body=%s", w.Code, w.Body)
+	}
+	var run struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &run); err != nil {
+		t.Fatal(err)
+	}
+	if w := request(http.MethodPost, fmt.Sprintf("/api/v1/security/validation/runs/%d/cancel", run.ID), `{"reason":""}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("cancel without reason status=%d", w.Code)
+	}
+	w = request(http.MethodPost, fmt.Sprintf("/api/v1/security/validation/runs/%d/cancel", run.ID), `{"reason":"target showed production traffic"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("cancel status=%d body=%s", w.Code, w.Body)
+	}
+	var cancelled struct {
+		Status string `json:"status"`
+		Notes  string `json:"notes"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &cancelled); err != nil {
+		t.Fatal(err)
+	}
+	if cancelled.Status != "cancelled" || cancelled.Notes == "" {
+		t.Fatalf("cancelled=%+v", cancelled)
+	}
+	if w := request(http.MethodPost, fmt.Sprintf("/api/v1/security/validation/runs/%d/cancel", run.ID), `{"reason":"again"}`); w.Code != http.StatusConflict {
+		t.Fatalf("second cancel status=%d body=%s", w.Code, w.Body)
+	}
+}

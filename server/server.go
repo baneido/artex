@@ -1237,6 +1237,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/security/validation/plans/{id}/runs", s.secListValidationRuns)
 	mux.HandleFunc("POST /api/v1/security/validation/runs/{id}/results", s.secImportValidationResults)
 	mux.HandleFunc("POST /api/v1/security/validation/runs/{id}/import", s.secImportValidationExport)
+	mux.HandleFunc("POST /api/v1/security/validation/runs/{id}/cancel", s.secCancelValidationRun)
 	mux.HandleFunc("GET /api/v1/security/validation/runs/{id}/report", s.secValidationReport)
 
 	// Phase 6: security evolution (C06) — findings, proposals, approval, signed

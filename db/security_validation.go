@@ -221,6 +221,44 @@ RETURNING id, plan_id, status, started_at, finished_at, notes`, DefaultTenant, p
 	return &run, nil
 }
 
+// CancelValidationRun stops a running test. A cancellation must say why: the
+// stop condition is part of the evidence trail, and an unexplained stop is
+// indistinguishable from a crash. Results collected so far are kept.
+func (d *DB) CancelValidationRun(runID int64, reason string) (*ValidationRun, error) {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return nil, fmt.Errorf("a cancellation reason is required")
+	}
+	run, err := d.GetValidationRun(runID)
+	if err != nil {
+		return nil, err
+	}
+	if run == nil {
+		return nil, fmt.Errorf("validation run not found")
+	}
+	if run.Status != "running" {
+		return nil, fmt.Errorf("run is %s, not running", run.Status)
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if _, err := tx.Exec(`
+UPDATE sec_validation_runs SET status='cancelled', finished_at=now(), notes=$3
+WHERE tenant_id=$1 AND id=$2`, DefaultTenant, runID, reason); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE sec_validation_plans SET status='cancelled'
+WHERE tenant_id=$1 AND id=$2`, DefaultTenant, run.PlanID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return d.GetValidationRun(runID)
+}
+
 func (d *DB) GetValidationRun(id int64) (*ValidationRun, error) {
 	var run ValidationRun
 	err := d.QueryRow(`

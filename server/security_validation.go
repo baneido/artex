@@ -250,6 +250,36 @@ func (s *Server) secImportValidationExport(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, 200, map[string]any{"run": run, "accepted": len(records), "rejected": rejected})
 }
 
+// POST /api/v1/security/validation/runs/{id}/cancel
+func (s *Server) secCancelValidationRun(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok || id <= 0 {
+		writeErr(w, 400, "bad run id")
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Reason) == "" {
+		writeErr(w, 400, "a cancellation reason is required")
+		return
+	}
+	run, err := pg.CancelValidationRun(id, req.Reason)
+	if err != nil {
+		writeErr(w, 409, err.Error())
+		return
+	}
+	writeJSON(w, 200, run)
+}
+
 // GET /api/v1/security/validation/runs/{id}/report
 func (s *Server) secValidationReport(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)

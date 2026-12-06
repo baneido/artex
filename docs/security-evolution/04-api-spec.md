@@ -24,6 +24,7 @@
 | GET | `/stix/objects?status=` | STIX 对象隔离区（`accepted`/`rejected`） |
 | GET | `/releases/{id}/package` | 签名发布包，供节点验签后加载 |
 | POST | `/validation/runs/{id}/import` | CSV / JSONL / Syslog 导出导入（按行返回拒绝原因） |
+| POST | `/validation/runs/{id}/cancel` | 中止运行（必须给原因，重复中止 409） |
 
 ## 错误语义
 
