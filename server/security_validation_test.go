@@ -120,3 +120,86 @@ func TestValidationPlanApprovalRequiresCompleteDefinition(t *testing.T) {
 		t.Fatalf("incomplete plan approved: status=%d body=%s", w.Code, w.Body)
 	}
 }
+
+// A syslog/CSV export from a SIEM must be able to drive a run without a
+// hand-written JSON payload. Unreadable lines are reported, not silently lost.
+func TestValidationConnectorImport(t *testing.T) {
+	s, _, request := trafficEvidenceServer(t)
+	pg := s.m.pg
+	stamp := time.Now().UnixNano()
+	start := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
+	end := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+
+	body := fmt.Sprintf(`{
+		"name":"connector-%d","owner":"soc","asset_scope":"lab",
+		"window_start":%q,"window_end":%q,"stop_conditions":"stop on impact",
+		"cases":[{"name":"credential dump","technique":"T1003","expected_alert":true}]}`,
+		stamp, start, end)
+	w := request(http.MethodPost, "/api/v1/security/validation/plans", body)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create plan status=%d body=%s", w.Code, w.Body)
+	}
+	var plan struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &plan); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM sec_validation_plans WHERE id=$1`, plan.ID) })
+	if w := request(http.MethodPost, fmt.Sprintf("/api/v1/security/validation/plans/%d/approve", plan.ID), ""); w.Code != http.StatusOK {
+		t.Fatalf("approve status=%d body=%s", w.Code, w.Body)
+	}
+	w = request(http.MethodPost, fmt.Sprintf("/api/v1/security/validation/plans/%d/run", plan.ID), "")
+	if w.Code != http.StatusCreated {
+		t.Fatalf("run status=%d body=%s", w.Code, w.Body)
+	}
+	var run struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &run); err != nil {
+		t.Fatal(err)
+	}
+
+	export := "<34>1 2026-01-02T03:04:05Z host siem 1 ID47 [case=\"credential dump\" observed=\"true\" alert_ref=\"SIEM-9\" severity=\"high\" latency_ms=\"800\" evidence=\"rule 7\"] hit\n" +
+		"<34>1 2026-01-02T03:04:05Z host siem 1 ID47 - line without fields\n"
+	reqBody, _ := json.Marshal(map[string]any{"format": "syslog", "content": export, "notes": "syslog relay"})
+	w = request(http.MethodPost, fmt.Sprintf("/api/v1/security/validation/runs/%d/import", run.ID), string(reqBody))
+	if w.Code != http.StatusOK {
+		t.Fatalf("connector import status=%d body=%s", w.Code, w.Body)
+	}
+	var res struct {
+		Accepted int `json:"accepted"`
+		Rejected []struct {
+			Line   int    `json:"line"`
+			Reason string `json:"reason"`
+		} `json:"rejected"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.Accepted != 1 || len(res.Rejected) != 1 || res.Rejected[0].Reason == "" {
+		t.Fatalf("import result=%+v", res)
+	}
+
+	w = request(http.MethodGet, fmt.Sprintf("/api/v1/security/validation/runs/%d/report", run.ID), "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("report status=%d body=%s", w.Code, w.Body)
+	}
+	var report struct {
+		Report struct {
+			DetectionRate float64 `json:"detection_rate"`
+		} `json:"report"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Report.DetectionRate != 1 {
+		t.Fatalf("detection rate=%v, want 1", report.Report.DetectionRate)
+	}
+
+	// A malformed export is rejected before anything is written.
+	if w := request(http.MethodPost, fmt.Sprintf("/api/v1/security/validation/runs/%d/import", run.ID),
+		`{"format":"csv","content":"case,observed\n,true\n"}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad export status=%d body=%s", w.Code, w.Body)
+	}
+}

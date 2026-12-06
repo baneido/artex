@@ -22,6 +22,8 @@
 | POST | `/indicators/import` | 批量导入/刷新 IOC |
 | POST | `/stix/import` | 导入 STIX 2.1 bundle（对象级隔离 + IOC 归一化） |
 | GET | `/stix/objects?status=` | STIX 对象隔离区（`accepted`/`rejected`） |
+| GET | `/releases/{id}/package` | 签名发布包，供节点验签后加载 |
+| POST | `/validation/runs/{id}/import` | CSV / JSONL / Syslog 导出导入（按行返回拒绝原因） |
 
 ## 错误语义
 

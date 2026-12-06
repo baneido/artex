@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/security/validation"
 )
 
 // GET /api/v1/security/validation/plans
@@ -200,6 +201,53 @@ func (s *Server) secImportValidationResults(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	writeJSON(w, 200, run)
+}
+
+// POST /api/v1/security/validation/runs/{id}/import
+// Imports a connector export (csv / jsonl / syslog). Lines that cannot be read
+// are reported back instead of being dropped, and the run is only closed when
+// at least one record was accepted.
+func (s *Server) secImportValidationExport(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, ok := pathInt(r, "id")
+	if !ok || id <= 0 {
+		writeErr(w, 400, "bad run id")
+		return
+	}
+	var req struct {
+		Format  string `json:"format"`
+		Content string `json:"content"`
+		Notes   string `json:"notes"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	records, rejected, err := validation.ParseRecords(strings.ToLower(strings.TrimSpace(req.Format)), []byte(req.Content))
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if len(records) == 0 {
+		writeJSON(w, 400, map[string]any{"error": "no readable records", "rejected": rejected})
+		return
+	}
+	imported := make([]db.ImportedResult, 0, len(records))
+	for _, rec := range records {
+		imported = append(imported, db.ImportedResult{
+			CaseName: rec.Case, Observed: rec.Observed, AlertRef: rec.AlertRef,
+			Severity: rec.Severity, LatencyMs: rec.LatencyMs, Evidence: rec.Evidence,
+		})
+	}
+	run, err := pg.ImportValidationResults(id, imported, req.Notes)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"run": run, "accepted": len(records), "rejected": rejected})
 }
 
 // GET /api/v1/security/validation/runs/{id}/report
