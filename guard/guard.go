@@ -47,6 +47,10 @@ type Guard struct {
 	// bypasses the proxy choke point can be refused instead of silently leaking.
 	egressEnforce   atomic.Bool
 	egressAllowsAll atomic.Bool
+	// emergencyStop freezes every tool call (the kill switch). Checked first so a
+	// running task cannot slip a call through while the operator is stopping it.
+	emergencyStop   atomic.Bool
+	emergencyStopFn func() bool
 	// onQuarantine pauses the whole task when a Critical assessment fires. nil =
 	// no quarantine handler (the call is still blocked, the task keeps running).
 	onQuarantine func(taskID, reason string)
@@ -106,10 +110,37 @@ func (g *Guard) WithEgressPolicy(enforce, allowsAll bool) *Guard {
 	return g
 }
 
+// WithEmergencyStop mirrors the operator kill switch. When set, every tool call
+// is refused until the switch is cleared; the guard re-reads it per call so no
+// restart is needed.
+func (g *Guard) WithEmergencyStop(stop bool) *Guard {
+	g.emergencyStop.Store(stop)
+	return g
+}
+
+// WithEmergencyStopFunc reads the kill switch live, so a long-running task's
+// existing guard sees the operator's change on its next call instead of
+// requiring the task to be rebuilt.
+func (g *Guard) WithEmergencyStopFunc(fn func() bool) *Guard {
+	g.emergencyStopFn = fn
+	return g
+}
+
 // Hooks returns the hook registry to attach to an agent session.
 func (g *Guard) Hooks() *hook.Registry { return g.reg }
 
 func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
+	stopped := g.emergencyStop.Load()
+	if g.emergencyStopFn != nil {
+		stopped = g.emergencyStopFn()
+	}
+	if stopped {
+		g.emitEvent(ctx, audit.TypeToolBlocked, audit.SeverityCritical, ev.ToolName, map[string]any{
+			"reason": "emergency stop is active",
+		})
+		return g.block(ev.ToolName,
+			systemBlockMessage("紧急停止已启用：所有工具调用被冻结，需管理员解除后才能继续。"), "")
+	}
 	// Extract the shell-command surface for the audit log: Bash + the interactive-shell
 	// tools (shell_open's command, shell_send's text). Destructive/exfil gating is no
 	// longer hard-coded here — it now lives in the DB intercept rules, evaluated by

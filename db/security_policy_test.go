@@ -13,7 +13,7 @@ func TestRuntimePolicyRoundTrip(t *testing.T) {
 		_ = d.SetRuntimePolicy(RuntimePolicy{FailClosed: true, RiskEngineEnabled: true, EgressMode: "off"})
 	})
 
-	want := RuntimePolicy{ReadOnlyMode: true, FailClosed: false, RiskEngineEnabled: true, EgressMode: "enforce", EgressAllow: "example.com, 10.0.0.0/8"}
+	want := RuntimePolicy{ReadOnlyMode: true, FailClosed: false, RiskEngineEnabled: true, EgressMode: "enforce", EgressAllow: "example.com, 10.0.0.0/8", SessionEpoch: 1}
 	if err := d.SetRuntimePolicy(want); err != nil {
 		t.Fatal(err)
 	}

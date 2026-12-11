@@ -80,6 +80,9 @@ func requiredPermission(r *http.Request) rolePerm {
 	if strings.HasPrefix(p, "/api/v1/security/users") {
 		return permAdmin
 	}
+	if strings.HasSuffix(p, "/emergency-stop") {
+		return permAdmin
+	}
 	if strings.HasPrefix(p, "/api/v1/security/") {
 		if read {
 			return permRead

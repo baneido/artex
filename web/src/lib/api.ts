@@ -1922,6 +1922,11 @@ export const api = {
   },
   securityRuntimePolicy: () => get<RuntimePolicy>("/v1/security/policy"),
   setSecurityRuntimePolicy: (policy: RuntimePolicy) => put<RuntimePolicy>("/v1/security/policy", policy),
+  securityEmergencyStop: (stop: boolean, reason = "") =>
+    post<{ emergency_stop: boolean; paused_tasks: number; session_epoch: number }>("/v1/security/emergency-stop", {
+      stop,
+      reason,
+    }),
   securityDecisions: (opts?: { task?: string; minRisk?: string; limit?: number }) => {
     const sp = new URLSearchParams();
     if (opts?.task) sp.set("task", opts.task);

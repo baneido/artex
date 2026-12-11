@@ -45,6 +45,9 @@ func newRBACRig(t *testing.T) *rbacRig {
 	mux.HandleFunc("POST /api/v1/security/proposals/{id}/approve", s.secDecideProposal)
 	mux.HandleFunc("POST /api/v1/security/proposals/{id}/reject", s.secDecideProposal)
 	mux.HandleFunc("GET /api/v1/security/proposals", s.secListProposals)
+	mux.HandleFunc("GET /api/v1/security/policy", s.secGetRuntimePolicy)
+	mux.HandleFunc("PUT /api/v1/security/policy", s.secSetRuntimePolicy)
+	mux.HandleFunc("POST /api/v1/security/emergency-stop", s.secEmergencyStop)
 
 	hash, err := bcrypt.GenerateFromPassword([]byte("admin-pass-123"), bcrypt.DefaultCost)
 	if err != nil {
@@ -236,5 +239,56 @@ func TestNamedUserPasswordChangeInvalidatesOldTokens(t *testing.T) {
 	}
 	if rec := rig.do(http.MethodGet, "/api/auth/me", body.Token, ""); rec.Code != http.StatusOK {
 		t.Fatalf("new token after reset = %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestEmergencyStopFreezesPolicyAndRevokesSessions(t *testing.T) {
+	rig := newRBACRig(t)
+	t.Cleanup(func() {
+		_, _ = rig.pg.Exec(`DELETE FROM settings WHERE key IN ('sec_emergency_stop','sec_session_epoch')`)
+	})
+
+	rec := rig.do(http.MethodPost, "/api/v1/security/emergency-stop", rig.token, `{"stop":true,"reason":"test drill"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("emergency stop = %d %s", rec.Code, rec.Body)
+	}
+	var out struct {
+		Stop  bool  `json:"emergency_stop"`
+		Epoch int64 `json:"session_epoch"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	if !out.Stop || out.Epoch < 2 {
+		t.Fatalf("emergency stop body = %s", rec.Body)
+	}
+	// The token used to hit the switch is itself revoked: that is the point.
+	if rec := rig.do(http.MethodGet, "/api/auth/me", rig.token, ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("pre-stop token = %d, want 401", rec.Code)
+	}
+	// Logging in again mints a token at the new epoch and shows the policy frozen.
+	fresh := rig.login(t, "ARTEX", "admin-pass-123")
+	rec = rig.do(http.MethodGet, "/api/v1/security/policy", fresh, "")
+	var pol struct {
+		EmergencyStop bool  `json:"emergency_stop"`
+		Epoch         int64 `json:"session_epoch"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &pol)
+	if !pol.EmergencyStop || pol.Epoch != out.Epoch {
+		t.Fatalf("policy after stop = %s", rec.Body)
+	}
+	// A policy PUT that echoes the document must not silently clear the switch.
+	rec = rig.do(http.MethodPut, "/api/v1/security/policy", fresh,
+		`{"read_only_mode":false,"fail_closed":true,"risk_engine_enabled":true,"egress_mode":"off","egress_allow":""}`)
+	_ = json.Unmarshal(rec.Body.Bytes(), &pol)
+	if !pol.EmergencyStop {
+		t.Fatal("policy PUT cleared the emergency stop")
+	}
+	// Clearing is explicit.
+	rec = rig.do(http.MethodPost, "/api/v1/security/emergency-stop", fresh, `{"stop":false}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear emergency stop = %d %s", rec.Code, rec.Body)
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &pol)
+	if pol.EmergencyStop {
+		t.Fatal("emergency stop not cleared")
 	}
 }

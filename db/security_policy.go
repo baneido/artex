@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -15,6 +16,8 @@ const (
 	settingRiskEngineEnabled = "sec_risk_engine_enabled"
 	settingEgressMode        = "sec_egress_mode"
 	settingEgressAllow       = "sec_egress_allow"
+	settingEmergencyStop     = "sec_emergency_stop"
+	settingSessionEpoch      = "sec_session_epoch"
 )
 
 // RuntimePolicy is the operator-facing configuration of the Phase 2 guard.
@@ -32,6 +35,12 @@ type RuntimePolicy struct {
 	// EgressAllow is the comma/newline separated allowlist: exact hosts,
 	// .suffix, CIDR, or "*".
 	EgressAllow string `json:"egress_allow"`
+	// EmergencyStop freezes every tool call and pauses running tasks. It is the
+	// kill switch: the guard reads it on each call, so it takes effect without a
+	// restart.
+	EmergencyStop bool `json:"emergency_stop"`
+	// SessionEpoch invalidates every session issued before the value changed.
+	SessionEpoch int64 `json:"session_epoch"`
 }
 
 func (d *DB) GetRuntimePolicy() RuntimePolicy {
@@ -41,6 +50,8 @@ func (d *DB) GetRuntimePolicy() RuntimePolicy {
 		RiskEngineEnabled: d.GetBool(settingRiskEngineEnabled, true),
 		EgressMode:        d.GetSettingString(settingEgressMode, "off"),
 		EgressAllow:       d.GetSettingString(settingEgressAllow, ""),
+		EmergencyStop:     d.GetBool(settingEmergencyStop, false),
+		SessionEpoch:      d.GetInt64(settingSessionEpoch, 1),
 	}
 	if p.EgressMode != "enforce" {
 		p.EgressMode = "off"
@@ -74,7 +85,36 @@ func (d *DB) SetRuntimePolicy(p RuntimePolicy) error {
 	if err := d.SetSetting(settingEgressMode, mode); err != nil {
 		return err
 	}
-	return d.SetSetting(settingEgressAllow, p.EgressAllow)
+	if err := d.SetSetting(settingEgressAllow, p.EgressAllow); err != nil {
+		return err
+	}
+	return d.SetBool(settingEmergencyStop, p.EmergencyStop)
+}
+
+// GetInt64 returns an integer setting, or def when unset/unparseable.
+func (d *DB) GetInt64(key string, def int64) int64 {
+	v, ok, err := d.GetSetting(key)
+	if err != nil || !ok {
+		return def
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+	if err != nil {
+		return def
+	}
+	return n
+}
+
+// SessionEpoch returns the current revocation counter.
+func (d *DB) SessionEpoch() int64 { return d.GetInt64(settingSessionEpoch, 1) }
+
+// BumpSessionEpoch revokes every token issued so far: tokens carry the epoch
+// they were minted under, and identityForToken rejects a stale value.
+func (d *DB) BumpSessionEpoch() (int64, error) {
+	next := d.SessionEpoch() + 1
+	if err := d.SetSetting(settingSessionEpoch, strconv.FormatInt(next, 10)); err != nil {
+		return 0, err
+	}
+	return next, nil
 }
 
 func boolString(v bool) string {

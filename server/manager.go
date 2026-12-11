@@ -1277,6 +1277,7 @@ func (m *Manager) guardForTask() *guard.Guard {
 	if m.pg != nil {
 		pol := m.pg.GetRuntimePolicy()
 		g.WithEgressPolicy(pol.EgressMode == "enforce", strings.Contains(pol.EgressAllow, "*"))
+		g.WithEmergencyStopFunc(func() bool { return m.pg.GetRuntimePolicy().EmergencyStop })
 	}
 	return g
 }

@@ -43,6 +43,7 @@ func (s *Server) wireRisk(g *guard.Guard) *guard.Guard {
 	g.WithAudit(s.m.audit).WithTaint(s.m.taint)
 	pol := s.m.pg.GetRuntimePolicy()
 	g.WithEgressPolicy(pol.EgressMode == "enforce", strings.Contains(pol.EgressAllow, "*"))
+	g.WithEmergencyStopFunc(func() bool { return s.m.pg.GetRuntimePolicy().EmergencyStop })
 	g.WithQuarantine(func(taskID, reason string) {
 		if s.engine == nil {
 			return

@@ -1214,6 +1214,7 @@ func (s *Server) Handler() http.Handler {
 	// Phase 2: runtime risk policy (§2.4) and the decision log it produces.
 	mux.HandleFunc("GET /api/v1/security/policy", s.secGetRuntimePolicy)
 	mux.HandleFunc("PUT /api/v1/security/policy", s.secSetRuntimePolicy)
+	mux.HandleFunc("POST /api/v1/security/emergency-stop", s.secEmergencyStop)
 	mux.HandleFunc("GET /api/v1/security/decisions", s.secListDecisions)
 	mux.HandleFunc("GET /api/v1/security/decisions/summary", s.secDecisionSummary)
 

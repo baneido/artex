@@ -290,6 +290,16 @@ export default function ThreatIntelPage() {
     }
   }
 
+  async function toggleEmergencyStop(stop: boolean) {
+    try {
+      const res = await api.securityEmergencyStop(stop);
+      setRuntime(await api.securityRuntimePolicy());
+      toast.success(stop ? t("runtime.emergencyStopped", { tasks: res.paused_tasks }) : t("runtime.emergencyCleared"));
+    } catch (e) {
+      toast.error((e as Error).message);
+    }
+  }
+
   async function approvePlan(id: number) {
     try {
       await api.securityApproveValidationPlan(id);
@@ -659,6 +669,18 @@ export default function ThreatIntelPage() {
               </div>
               {runtime ? (
                 <div className="space-y-3">
+                  <div className="rounded-lg border border-destructive/40 bg-destructive/5 px-3 py-2">
+                    <div className="flex items-start justify-between gap-4">
+                      <div>
+                        <div className="font-medium text-sm">{t("runtime.emergencyStop")}</div>
+                        <div className="text-muted-foreground text-xs">{t("runtime.emergencyStopHint")}</div>
+                        {runtime.emergency_stop ? (
+                          <div className="mt-1 text-destructive text-xs">{t("runtime.emergencyActive")}</div>
+                        ) : null}
+                      </div>
+                      <Switch checked={runtime.emergency_stop} onCheckedChange={(v) => void toggleEmergencyStop(v)} />
+                    </div>
+                  </div>
                   <RuntimeToggle
                     label={t("runtime.readOnly")}
                     hint={t("runtime.readOnlyHint")}

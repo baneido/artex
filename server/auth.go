@@ -92,16 +92,28 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 
 // signJWT issues a 7-day HS256 token for the built-in ARTEX admin.
 func signJWT(key []byte) (string, error) {
-	return signJWTAs(key, "ARTEX", "admin")
+	return signJWTAs(key, "ARTEX", "admin", 1)
+}
+
+// mintToken signs a token carrying the current session epoch, so a later
+// emergency revocation invalidates it.
+func (s *Server) mintToken(key []byte, username, role string) (string, error) {
+	epoch := int64(1)
+	if s.m != nil && s.m.pg != nil {
+		epoch = s.m.pg.SessionEpoch()
+	}
+	return signJWTAs(key, username, role, epoch)
 }
 
 // signJWTAs issues a 7-day HS256 token for an account. The role claim is
 // informational; identityForToken re-reads named accounts so a demotion or
-// disable takes effect on the next request instead of at token expiry.
-func signJWTAs(key []byte, username, role string) (string, error) {
+// disable takes effect on the next request instead of at token expiry. epoch is
+// the session revocation counter: bumping it invalidates every token at once.
+func signJWTAs(key []byte, username, role string, epoch int64) (string, error) {
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"sub":  username,
 		"role": role,
+		"ep":   epoch,
 		"exp":  jwt.NewNumericDate(time.Now().Add(jwtTTL)),
 		"iat":  jwt.NewNumericDate(time.Now()),
 	}).SignedString(key)
@@ -134,6 +146,17 @@ func (s *Server) identityForToken(tok string) (authIdentity, bool) {
 	subject, _ := claims["sub"].(string)
 	if subject == "" {
 		return authIdentity{}, false
+	}
+	// A token minted before the last emergency revocation carries an older epoch
+	// and must not be accepted, whichever account it names. Tokens minted before
+	// this feature carry no epoch; they stay valid only while no revocation has
+	// happened (epoch 1), so upgrading does not log everyone out.
+	if s.m != nil && s.m.pg != nil {
+		current := s.m.pg.SessionEpoch()
+		epoch, has := claims["ep"].(float64)
+		if (!has && current != 1) || (has && int64(epoch) != current) {
+			return authIdentity{}, false
+		}
 	}
 	if subject == "ARTEX" {
 		if verifyJWT(tok, s.jwtKey) {
@@ -263,7 +286,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		writeProductError(w, 403, "password_already_set", "password already set", nil)
 		return
 	}
-	tok, err := signJWT(s.jwtKey)
+	tok, err := s.mintToken(s.jwtKey, "ARTEX", "admin")
 	if err != nil {
 		writeProductError(w, 500, "token_failed", "token generation failed", nil)
 		return
@@ -361,7 +384,7 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		writeProductError(w, 401, "invalid_credentials", "incorrect username or password", nil)
 		return
 	}
-	tok, err := signJWT(s.jwtKey)
+	tok, err := s.mintToken(s.jwtKey, "ARTEX", "admin")
 	if err != nil {
 		writeProductError(w, 500, "token_failed", "token generation failed", nil)
 		return
@@ -394,7 +417,7 @@ func (s *Server) changeUserPassword(w http.ResponseWriter, pg *db.DB, id authIde
 		writeProductError(w, 500, "save_failed", "save failed: "+err.Error(), nil)
 		return
 	}
-	tok, err := signJWTAs(s.userSigningKey(string(newHash)), u.Username, u.Role)
+	tok, err := s.mintToken(s.userSigningKey(string(newHash)), u.Username, u.Role)
 	if err != nil {
 		writeProductError(w, 500, "token_failed", "token generation failed", nil)
 		return
@@ -416,7 +439,7 @@ func (s *Server) loginNamedUser(w http.ResponseWriter, pg *db.DB, username, pass
 		writeProductError(w, 401, "invalid_credentials", "incorrect username or password", nil)
 		return
 	}
-	tok, err := signJWTAs(s.userSigningKey(u.PasswordHash), u.Username, u.Role)
+	tok, err := s.mintToken(s.userSigningKey(u.PasswordHash), u.Username, u.Role)
 	if err != nil {
 		writeProductError(w, 500, "token_failed", "token generation failed", nil)
 		return
