@@ -48,6 +48,7 @@ const STATUS_BADGE: Record<string, string> = {
   quarantined: "bg-amber-500/10 text-amber-700",
   validated: "bg-sky-500/10 text-sky-700",
   approved: "bg-violet-500/10 text-violet-700",
+  pending_approval: "bg-amber-500/10 text-amber-700",
   active: "bg-emerald-500/10 text-emerald-700",
   disabled: "bg-slate-500/10 text-slate-500",
   revoked: "bg-red-500/10 text-red-700",
@@ -91,7 +92,7 @@ function StatusPill(props: { value: string; map?: Record<string, string> }) {
   const cls = (props.map ?? STATUS_BADGE)[props.value] ?? "bg-muted text-muted-foreground";
   return (
     <span className={`inline-flex items-center rounded-full px-2 py-0.5 font-medium text-[11px] ${cls}`}>
-      {props.value}
+      {props.value.replace(/_/g, " ")}
     </span>
   );
 }
@@ -142,27 +143,45 @@ export default function ThreatIntelPage() {
   const loadAll = React.useCallback(async () => {
     setLoading(true);
     try {
-      const [s, i, r, ind, pol, dec, sum, ev, ch, ah, labs, labr, labsum, planList, findingList, propList, relList, keyInfo] =
-        await Promise.all([
-          api.securitySources(),
-          api.securityImports(),
-          api.securityRules(),
-          api.securityIndicators(),
-          api.securityRuntimePolicy(),
-          api.securityDecisions({ limit: 100 }),
-          api.securityDecisionSummary(),
-          api.securityEvents({ limit: 200 }),
-          api.securityVerifyChain(),
-          api.securityAuditHealth(),
-          api.securityLabScenarios(),
-          api.securityLabRuns(),
-          api.securityLabSummary(),
-          api.securityValidationPlans(),
-          api.securityFindings(),
-          api.securityProposals(),
-          api.securityReleases(),
-          api.securityReleaseKey(),
-        ]);
+      const [
+        s,
+        i,
+        r,
+        ind,
+        pol,
+        dec,
+        sum,
+        ev,
+        ch,
+        ah,
+        labs,
+        labr,
+        labsum,
+        planList,
+        findingList,
+        propList,
+        relList,
+        keyInfo,
+      ] = await Promise.all([
+        api.securitySources(),
+        api.securityImports(),
+        api.securityRules(),
+        api.securityIndicators(),
+        api.securityRuntimePolicy(),
+        api.securityDecisions({ limit: 100 }),
+        api.securityDecisionSummary(),
+        api.securityEvents({ limit: 200 }),
+        api.securityVerifyChain(),
+        api.securityAuditHealth(),
+        api.securityLabScenarios(),
+        api.securityLabRuns(),
+        api.securityLabSummary(),
+        api.securityValidationPlans(),
+        api.securityFindings(),
+        api.securityProposals(),
+        api.securityReleases(),
+        api.securityReleaseKey(),
+      ]);
       setSources(s);
       setImports(i);
       setRules(r);
@@ -956,9 +975,11 @@ export default function ThreatIntelPage() {
                         </TableCell>
                         <TableCell>
                           <div className="flex gap-1">
-                            {plan.status === "draft" ? (
+                            {plan.status === "draft" || plan.status === "pending_approval" ? (
                               <Button size="sm" variant="outline" onClick={() => void approvePlan(plan.id)}>
-                                {t("evolution.approve")}
+                                {plan.status === "pending_approval"
+                                  ? t("evolution.secondApproval")
+                                  : t("evolution.approve")}
                               </Button>
                             ) : null}
                             {plan.status === "approved" ? (
@@ -1041,10 +1062,12 @@ export default function ThreatIntelPage() {
                         </TableCell>
                         <TableCell>
                           <div className="flex flex-wrap gap-1">
-                            {prop?.status === "draft" ? (
+                            {prop?.status === "draft" || prop?.status === "pending_approval" ? (
                               <>
                                 <Button size="sm" variant="outline" onClick={() => void decideProposal(prop.id, true)}>
-                                  {t("evolution.approve")}
+                                  {prop?.status === "pending_approval"
+                                    ? t("evolution.secondApproval")
+                                    : t("evolution.approve")}
                                 </Button>
                                 <Button size="sm" variant="ghost" onClick={() => void decideProposal(prop.id, false)}>
                                   {t("evolution.reject")}
@@ -1094,8 +1117,7 @@ export default function ThreatIntelPage() {
                     <code className="font-mono">{releaseKey?.current_fingerprint ?? "—"}</code>
                   </span>
                   <span>
-                    {t("evolution.nextKey")}{" "}
-                    <code className="font-mono">{releaseKey?.next_fingerprint ?? "—"}</code>
+                    {t("evolution.nextKey")} <code className="font-mono">{releaseKey?.next_fingerprint ?? "—"}</code>
                   </span>
                   <span className="text-muted-foreground">
                     {t("evolution.rotationsCount", { count: releaseKey?.rotations.length ?? 0 })}

@@ -102,7 +102,9 @@ import type {
   RuntimePolicy,
   SecurityEvent,
   SecurityFinding,
+  SecurityRole,
   SecuritySource,
+  SecurityUser,
   SessionTokenUsage,
   Settings,
   Severity,
@@ -489,10 +491,21 @@ export const api = {
 
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean }>("/auth/status"),
+  me: () => get<{ username: string; role: SecurityRole }>("/auth/me"),
   login: (username: string, password: string) => post<{ token: string }>("/auth/login", { username, password }),
   initPassword: (password: string) => post<{ token: string }>("/auth/init", { password }),
   changePassword: (oldPassword: string, newPassword: string) =>
     post<{ ok: boolean }>("/auth/change-password", { old_password: oldPassword, new_password: newPassword }),
+
+  // ---- RBAC users (admin only) ----
+  securityUsers: () => get<{ users: SecurityUser[]; roles: SecurityRole[]; builtin: string }>("/v1/security/users"),
+  createSecurityUser: (input: { username: string; password: string; role: SecurityRole }) =>
+    post<SecurityUser>("/v1/security/users", input),
+  updateSecurityUser: (id: number, input: { role: SecurityRole; enabled: boolean }) =>
+    patch<SecurityUser>(`/v1/security/users/${id}`, input),
+  resetSecurityUserPassword: (id: number, password: string) =>
+    post<{ ok: boolean }>(`/v1/security/users/${id}/password`, { password }),
+  deleteSecurityUser: (id: number) => del<{ deleted: number }>(`/v1/security/users/${id}`),
 
   // ---- tasks ----
   tasks: () =>

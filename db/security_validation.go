@@ -21,6 +21,7 @@ type ValidationPlan struct {
 	WindowEnd      *time.Time `json:"window_end"`
 	StopConditions string     `json:"stop_conditions"`
 	Status         string     `json:"status"`
+	CreatedBy      string     `json:"created_by"`
 	ApprovedBy     string     `json:"approved_by"`
 	ApprovedAt     *time.Time `json:"approved_at"`
 	CreatedAt      time.Time  `json:"created_at"`
@@ -28,12 +29,12 @@ type ValidationPlan struct {
 }
 
 const validationPlanCols = `id, name, owner, asset_scope, window_start, window_end,
-       stop_conditions, status, approved_by, approved_at, created_at, updated_at`
+       stop_conditions, status, created_by, approved_by, approved_at, created_at, updated_at`
 
 func scanValidationPlan(row interface{ Scan(...any) error }) (ValidationPlan, error) {
 	var p ValidationPlan
 	err := row.Scan(&p.ID, &p.Name, &p.Owner, &p.AssetScope, &p.WindowStart, &p.WindowEnd,
-		&p.StopConditions, &p.Status, &p.ApprovedBy, &p.ApprovedAt, &p.CreatedAt, &p.UpdatedAt)
+		&p.StopConditions, &p.Status, &p.CreatedBy, &p.ApprovedBy, &p.ApprovedAt, &p.CreatedAt, &p.UpdatedAt)
 	return p, err
 }
 
@@ -46,10 +47,10 @@ func (d *DB) CreateValidationPlan(p ValidationPlan) (*ValidationPlan, error) {
 	}
 	saved, err := scanValidationPlan(d.QueryRow(`
 INSERT INTO sec_validation_plans(tenant_id, name, owner, asset_scope, window_start,
-                                 window_end, stop_conditions)
-VALUES ($1,$2,$3,$4,$5,$6,$7)
+                                 window_end, stop_conditions, created_by)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 RETURNING `+validationPlanCols,
-		DefaultTenant, p.Name, p.Owner, p.AssetScope, p.WindowStart, p.WindowEnd, p.StopConditions))
+		DefaultTenant, p.Name, p.Owner, p.AssetScope, p.WindowStart, p.WindowEnd, p.StopConditions, p.CreatedBy))
 	if err != nil {
 		return nil, err
 	}
@@ -97,8 +98,8 @@ func (d *DB) ApproveValidationPlan(id int64, actor string) (*ValidationPlan, err
 	if plan == nil {
 		return nil, fmt.Errorf("validation plan not found")
 	}
-	if plan.Status != "draft" {
-		return nil, fmt.Errorf("plan is %s, not draft", plan.Status)
+	if plan.Status != "draft" && plan.Status != "pending_approval" {
+		return nil, fmt.Errorf("plan is %s, not awaiting approval", plan.Status)
 	}
 	if strings.TrimSpace(plan.Owner) == "" {
 		return nil, fmt.Errorf("plan has no owner")
@@ -114,9 +115,36 @@ func (d *DB) ApproveValidationPlan(id int64, actor string) (*ValidationPlan, err
 	} else if n == 0 {
 		return nil, fmt.Errorf("plan has no cases")
 	}
+	dual, err := d.DualApprovalRequired()
+	if err != nil {
+		return nil, err
+	}
+	if dual {
+		if plan.CreatedBy != "" && strings.EqualFold(plan.CreatedBy, actor) {
+			return nil, fmt.Errorf("the author cannot approve their own plan; a second approver is required")
+		}
+		if plan.Status == "pending_approval" && strings.EqualFold(plan.ApprovedBy, actor) {
+			return nil, fmt.Errorf("a second, different approver is required")
+		}
+		votes, err := d.RecordApproval("validation_plan", id, actor, true, "")
+		if err != nil {
+			return nil, err
+		}
+		if votes < 2 {
+			return d.setValidationPlanStatus(id, "pending_approval", actor)
+		}
+		return d.setValidationPlanStatus(id, "approved", actor)
+	}
+	if _, err := d.RecordApproval("validation_plan", id, actor, true, ""); err != nil {
+		return nil, err
+	}
+	return d.setValidationPlanStatus(id, "approved", actor)
+}
+
+func (d *DB) setValidationPlanStatus(id int64, status, actor string) (*ValidationPlan, error) {
 	saved, err := scanValidationPlan(d.QueryRow(`
-UPDATE sec_validation_plans SET status='approved', approved_by=$3, approved_at=now()
-WHERE tenant_id=$1 AND id=$2 RETURNING `+validationPlanCols, DefaultTenant, id, actor))
+UPDATE sec_validation_plans SET status=$3, approved_by=$4, approved_at=now()
+WHERE tenant_id=$1 AND id=$2 RETURNING `+validationPlanCols, DefaultTenant, id, status, actor))
 	if err != nil {
 		return nil, err
 	}

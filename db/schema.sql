@@ -359,6 +359,32 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- =====================================================================
+-- RBAC users
+-- The legacy ARTEX admin (password in settings.auth.password_hash) stays the
+-- built-in admin and is not stored here. Every additional operator gets a row
+-- with an explicit role; disabling a row takes effect on the next request.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS sec_users (
+    id            BIGSERIAL PRIMARY KEY,
+    username      TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    role          TEXT NOT NULL DEFAULT 'viewer'
+                     CHECK (role IN ('admin','security_admin','security_operator','approver','operator','auditor','viewer')),
+    enabled       BOOLEAN NOT NULL DEFAULT true,
+    token_version BIGINT NOT NULL DEFAULT 1,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sec_users_role ON sec_users(role);
+ALTER TABLE sec_users ADD COLUMN IF NOT EXISTS token_version BIGINT NOT NULL DEFAULT 1;
+ALTER TABLE sec_users DROP CONSTRAINT IF EXISTS sec_users_role_check;
+ALTER TABLE sec_users ADD CONSTRAINT sec_users_role_check
+    CHECK (role IN ('admin','security_admin','security_operator','approver','operator','auditor','viewer'));
+DROP TRIGGER IF EXISTS trg_sec_users_upd ON sec_users;
+CREATE TRIGGER trg_sec_users_upd BEFORE UPDATE ON sec_users
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
 CREATE TABLE IF NOT EXISTS llm_profiles (
     id               BIGSERIAL PRIMARY KEY,
     name             TEXT NOT NULL UNIQUE,
@@ -2002,11 +2028,13 @@ CREATE TABLE IF NOT EXISTS sec_validation_plans (
     stop_conditions TEXT NOT NULL DEFAULT '',
     -- draft / approved / running / completed / cancelled
     status          TEXT NOT NULL DEFAULT 'draft',
+    created_by      TEXT NOT NULL DEFAULT '',
     approved_by     TEXT NOT NULL DEFAULT '',
     approved_at     TIMESTAMPTZ,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE sec_validation_plans ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_sec_plans_status ON sec_validation_plans(tenant_id, status, id DESC);
 DROP TRIGGER IF EXISTS trg_sec_validation_plans_upd ON sec_validation_plans;
 CREATE TRIGGER trg_sec_validation_plans_upd BEFORE UPDATE ON sec_validation_plans
@@ -2092,7 +2120,8 @@ CREATE TABLE IF NOT EXISTS sec_upgrade_proposals (
     test_plan      TEXT NOT NULL DEFAULT '',
     rollback_plan  TEXT NOT NULL DEFAULT '',
     status         TEXT NOT NULL DEFAULT 'draft'
-                      CHECK (status IN ('draft','approved','rejected','released')),
+                      CHECK (status IN ('draft','pending_approval','approved','rejected','released')),
+    created_by     TEXT NOT NULL DEFAULT '',
     approved_by    TEXT NOT NULL DEFAULT '',
     approved_at    TIMESTAMPTZ,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -2101,6 +2130,36 @@ CREATE TABLE IF NOT EXISTS sec_upgrade_proposals (
 DROP TRIGGER IF EXISTS trg_sec_proposals_upd ON sec_upgrade_proposals;
 CREATE TRIGGER trg_sec_proposals_upd BEFORE UPDATE ON sec_upgrade_proposals
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+ALTER TABLE sec_upgrade_proposals ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT '';
+-- Older installs created the status check without pending_approval; rebuild it.
+ALTER TABLE sec_upgrade_proposals DROP CONSTRAINT IF EXISTS sec_upgrade_proposals_status_check;
+DO $$
+DECLARE cname text;
+BEGIN
+  SELECT conname INTO cname FROM pg_constraint
+   WHERE conrelid='sec_upgrade_proposals'::regclass AND contype='c'
+     AND pg_get_constraintdef(oid) LIKE '%status%';
+  IF cname IS NOT NULL THEN
+    EXECUTE format('ALTER TABLE sec_upgrade_proposals DROP CONSTRAINT %I', cname);
+  END IF;
+END $$;
+ALTER TABLE sec_upgrade_proposals ADD CONSTRAINT sec_upgrade_proposals_status_check
+    CHECK (status IN ('draft','pending_approval','approved','rejected','released'));
+
+-- Two-person approval votes. A row is unique per approver, so the same account
+-- cannot satisfy both halves of a dual approval.
+CREATE TABLE IF NOT EXISTS sec_approvals (
+    id           BIGSERIAL PRIMARY KEY,
+    tenant_id    TEXT NOT NULL DEFAULT 'default',
+    subject_kind TEXT NOT NULL CHECK (subject_kind IN ('proposal','validation_plan')),
+    subject_id   BIGINT NOT NULL,
+    actor        TEXT NOT NULL,
+    decision     TEXT NOT NULL CHECK (decision IN ('approve','reject')),
+    note         TEXT NOT NULL DEFAULT '',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, subject_kind, subject_id, actor)
+);
+CREATE INDEX IF NOT EXISTS idx_sec_approvals_subject ON sec_approvals(tenant_id, subject_kind, subject_id);
 
 CREATE TABLE IF NOT EXISTS sec_release_packages (
     id            BIGSERIAL PRIMARY KEY,

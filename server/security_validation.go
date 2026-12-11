@@ -49,7 +49,7 @@ func (s *Server) secCreateValidationPlan(w http.ResponseWriter, r *http.Request)
 	plan, err := pg.CreateValidationPlan(db.ValidationPlan{
 		Name: req.Name, Owner: req.Owner, AssetScope: req.AssetScope,
 		WindowStart: req.WindowStart, WindowEnd: req.WindowEnd,
-		StopConditions: req.StopConditions,
+		StopConditions: req.StopConditions, CreatedBy: securityActor(r),
 	})
 	if err != nil {
 		writeErr(w, 400, err.Error())

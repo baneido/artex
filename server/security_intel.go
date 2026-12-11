@@ -23,10 +23,12 @@ const (
 	errSecInvalidStatus   = "unknown status"
 )
 
-// securityActor names the operator recorded in the audit trail. ARTEX has a
-// single admin account, so this is a constant: trusting a client-supplied
-// header here would let anyone with a token forge the audit trail.
-func securityActor(*http.Request) string { return "admin" }
+// securityActor names the operator recorded in the audit trail. It comes from
+// the verified token, never from a client-supplied header, so a token holder
+// cannot forge someone else's identity.
+func securityActor(r *http.Request) string {
+	return identityFrom(r).Username
+}
 
 // POST /api/v1/security/sources
 func (s *Server) secCreateSource(w http.ResponseWriter, r *http.Request) {

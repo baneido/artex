@@ -170,18 +170,19 @@ type UpgradeProposal struct {
 	TestPlan      string     `json:"test_plan"`
 	RollbackPlan  string     `json:"rollback_plan"`
 	Status        string     `json:"status"`
+	CreatedBy     string     `json:"created_by"`
 	ApprovedBy    string     `json:"approved_by"`
 	ApprovedAt    *time.Time `json:"approved_at"`
 	CreatedAt     time.Time  `json:"created_at"`
 }
 
 const upgradeProposalCols = `id, finding_id, problem, root_cause, change_summary, risk,
-       test_plan, rollback_plan, status, approved_by, approved_at, created_at`
+       test_plan, rollback_plan, status, created_by, approved_by, approved_at, created_at`
 
 func scanUpgradeProposal(row interface{ Scan(...any) error }) (UpgradeProposal, error) {
 	var p UpgradeProposal
 	err := row.Scan(&p.ID, &p.FindingID, &p.Problem, &p.RootCause, &p.ChangeSummary, &p.Risk,
-		&p.TestPlan, &p.RollbackPlan, &p.Status, &p.ApprovedBy, &p.ApprovedAt, &p.CreatedAt)
+		&p.TestPlan, &p.RollbackPlan, &p.Status, &p.CreatedBy, &p.ApprovedBy, &p.ApprovedAt, &p.CreatedAt)
 	return p, err
 }
 
@@ -209,11 +210,11 @@ func (d *DB) CreateUpgradeProposal(p UpgradeProposal) (*UpgradeProposal, error) 
 	}
 	saved, err := scanUpgradeProposal(d.QueryRow(`
 INSERT INTO sec_upgrade_proposals(tenant_id, finding_id, problem, root_cause, change_summary,
-                                  risk, test_plan, rollback_plan)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+                                  risk, test_plan, rollback_plan, created_by)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
 RETURNING `+upgradeProposalCols,
 		DefaultTenant, p.FindingID, p.Problem, p.RootCause, p.ChangeSummary, p.Risk,
-		p.TestPlan, p.RollbackPlan))
+		p.TestPlan, p.RollbackPlan, p.CreatedBy))
 	if err != nil {
 		return nil, err
 	}
@@ -259,7 +260,12 @@ FROM sec_upgrade_proposals WHERE tenant_id=$1 AND id=$2`, DefaultTenant, id))
 	return &p, nil
 }
 
-// DecideUpgradeProposal approves or rejects a draft proposal.
+// DecideUpgradeProposal approves or rejects a proposal. Approval is two-person
+// once a second approver-capable account exists: the first distinct vote moves
+// the proposal to pending_approval and the second approves it. The proposal
+// author cannot supply either vote. A single-admin install stays on
+// single-approver mode, which is recorded as such rather than silently
+// pretending separation of duties exists.
 func (d *DB) DecideUpgradeProposal(id int64, approve bool, actor string) (*UpgradeProposal, error) {
 	p, err := d.GetUpgradeProposal(id)
 	if err != nil {
@@ -268,25 +274,55 @@ func (d *DB) DecideUpgradeProposal(id int64, approve bool, actor string) (*Upgra
 	if p == nil {
 		return nil, fmt.Errorf("proposal not found")
 	}
-	if p.Status != "draft" {
-		return nil, fmt.Errorf("proposal is %s, not draft", p.Status)
+	if p.Status != "draft" && p.Status != "pending_approval" {
+		return nil, fmt.Errorf("proposal is %s, not awaiting approval", p.Status)
 	}
-	status := "rejected"
-	if approve {
-		status = "approved"
+	if !approve {
+		if _, err := d.RecordApproval("proposal", id, actor, false, ""); err != nil {
+			return nil, err
+		}
+		return d.setProposalStatus(id, "rejected", actor)
 	}
-	saved, err := scanUpgradeProposal(d.QueryRow(`
-UPDATE sec_upgrade_proposals
-SET status=$3, approved_by=CASE WHEN $4 THEN $5 ELSE approved_by END,
-    approved_at=CASE WHEN $4 THEN now() ELSE approved_at END
-WHERE tenant_id=$1 AND id=$2
-RETURNING `+upgradeProposalCols, DefaultTenant, id, status, approve, actor))
+	dual, err := d.DualApprovalRequired()
 	if err != nil {
 		return nil, err
 	}
-	if approve {
+	if dual {
+		if p.CreatedBy != "" && strings.EqualFold(p.CreatedBy, actor) {
+			return nil, fmt.Errorf("the author cannot approve their own proposal; a second approver is required")
+		}
+		if p.Status == "pending_approval" && strings.EqualFold(p.ApprovedBy, actor) {
+			return nil, fmt.Errorf("a second, different approver is required")
+		}
+		votes, err := d.RecordApproval("proposal", id, actor, true, "")
+		if err != nil {
+			return nil, err
+		}
+		if votes < 2 {
+			return d.setProposalStatus(id, "pending_approval", actor)
+		}
+		return d.setProposalStatus(id, "approved", actor)
+	}
+	if _, err := d.RecordApproval("proposal", id, actor, true, ""); err != nil {
+		return nil, err
+	}
+	return d.setProposalStatus(id, "approved", actor)
+}
+
+func (d *DB) setProposalStatus(id int64, status, actor string) (*UpgradeProposal, error) {
+	saved, err := scanUpgradeProposal(d.QueryRow(`
+UPDATE sec_upgrade_proposals
+SET status=$3,
+    approved_by=CASE WHEN $3 IN ('approved','pending_approval') THEN $4 ELSE approved_by END,
+    approved_at=CASE WHEN $3 IN ('approved','pending_approval') THEN now() ELSE approved_at END
+WHERE tenant_id=$1 AND id=$2
+RETURNING `+upgradeProposalCols, DefaultTenant, id, status, actor))
+	if err != nil {
+		return nil, err
+	}
+	if status == "approved" {
 		if _, err := d.Exec(`UPDATE sec_findings SET status='accepted' WHERE tenant_id=$1 AND id=$2`,
-			DefaultTenant, p.FindingID); err != nil {
+			DefaultTenant, saved.FindingID); err != nil {
 			return nil, err
 		}
 	}

@@ -105,7 +105,7 @@ func (s *Server) secListProposals(w http.ResponseWriter, r *http.Request) {
 	}
 	status := strings.TrimSpace(r.URL.Query().Get("status"))
 	switch status {
-	case "", "draft", "approved", "rejected", "released":
+	case "", "draft", "pending_approval", "approved", "rejected", "released":
 	default:
 		writeErr(w, 400, "unknown status: "+status)
 		return
@@ -129,6 +129,7 @@ func (s *Server) secCreateProposal(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
+	req.CreatedBy = securityActor(r)
 	saved, err := pg.CreateUpgradeProposal(req)
 	if err != nil {
 		writeErr(w, 400, err.Error())
