@@ -223,6 +223,7 @@ func (s *Server) secImportRule(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		SourceID *int64 `json:"source_id"`
 		Content  string `json:"content"`
+		Format   string `json:"format"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
@@ -232,7 +233,17 @@ func (s *Server) secImportRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errSecContentRequired)
 		return
 	}
-	if len(req.Content) > intel.MaxSigmaBytes {
+	format := strings.ToLower(strings.TrimSpace(req.Format))
+	if format == "" {
+		format = "sigma"
+	}
+	switch format {
+	case "sigma", "yara", "suricata":
+	default:
+		writeErr(w, 400, "format must be sigma, yara or suricata")
+		return
+	}
+	if len(req.Content) > intel.MaxYARABytes {
 		writeErr(w, 400, "rule content is too large")
 		return
 	}
@@ -240,7 +251,7 @@ func (s *Server) secImportRule(w http.ResponseWriter, r *http.Request) {
 	if req.SourceID != nil {
 		sourceID = *req.SourceID
 	}
-	res, err := pg.ImportSigmaDocument(sourceID, nil, req.Content, securityActor(r))
+	res, err := pg.ImportRuleDocuments(sourceID, nil, format, req.Content, securityActor(r))
 	if errors.Is(err, db.ErrSecuritySourceNotFound) {
 		writeErr(w, 404, errSecSourceMissing)
 		return
@@ -250,7 +261,7 @@ func (s *Server) secImportRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	code := 201
-	if res.Duplicate {
+	if res.Duplicate && len(res.Imports) > 0 {
 		code = 200
 	}
 	writeJSON(w, code, res)

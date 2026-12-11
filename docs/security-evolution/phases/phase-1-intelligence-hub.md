@@ -43,8 +43,9 @@ $ cd web && npm run build:static                  # 生成 /system/threat-intel
 ## 已知限制
 
 1. **无网络抓取器**：`/sources/{id}/sync` 接收操作者提供的文档批次，不主动拉取 git/http 源。这是刻意的：任务书要求"不得自动执行导入仓库中的脚本"，Phase 1 先保证导入链路与审计可信。
-2. **规则格式仅 Sigma**：STIX 2.1 的**情报对象/IOC** 已支持（`security/intel/stix.go`），
-   YARA / Suricata / TAXII 未实现，未宣称支持。STIX 中的 `indicator` 只抽取
+2. **规则格式**：Sigma、YARA、Suricata 的解析与隔离导入已支持（`security/intel/yara.go`、
+   `security/intel/suricata.go`）。YARA/Suricata 仅作为规则资产登记，**没有执行引擎**；
+   TAXII 拉取未实现。STIX 中的 `indicator` 只抽取
    ipv4/ipv6/domain/url/file hash 五类 IOC；关系、观测等对象仅隔离存证，不参与判定。
 3. **无签名发布包**：规则发布包签名与节点分发属 Phase 5。
 4. **无租户 UI**：`tenant_id` 已在 schema 预留，接口固定单租户。

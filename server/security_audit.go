@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/security/audit"
 )
 
 // GET /api/v1/security/events?task=&trace=&type=&min_severity=&before=&limit=
@@ -98,6 +99,25 @@ func (s *Server) secExportEvents(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
+	}
+	// Exporting evidence is itself an auditable act. Record it synchronously so
+	// the accountability trail cannot be lost to a full event queue.
+	if rec := s.auditFor(); rec != nil {
+		_ = rec.EmitSync(r.Context(), &audit.Event{
+			TaskID:   strings.TrimSpace(q.Get("task")),
+			Agent:    "console",
+			Type:     audit.TypePolicyVerdict,
+			Severity: audit.SeverityLow,
+			Attributes: map[string]any{
+				"action": "audit.export",
+				"actor":  securityActor(r),
+				"format": format,
+				"task":   strings.TrimSpace(q.Get("task")),
+				"trace":  strings.TrimSpace(q.Get("trace")),
+				"type":   strings.TrimSpace(q.Get("type")),
+				"count":  len(events),
+			},
+		})
 	}
 	name := "artex-audit-" + timeStamp() + "." + format
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))

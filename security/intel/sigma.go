@@ -37,6 +37,7 @@ var sigmaSeverities = map[string]string{
 // rule registry actually uses; the raw document is preserved separately as a
 // version blob.
 type Rule struct {
+	Format      string
 	ExternalID  string
 	Name        string
 	Description string
@@ -147,6 +148,7 @@ func ParseSigma(content []byte) (*Rule, error) {
 
 	sum := sha256.Sum256(content)
 	return &Rule{
+		Format:      "sigma",
 		ExternalID:  externalID,
 		Name:        title,
 		Description: description,

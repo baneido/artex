@@ -1362,7 +1362,7 @@ function ImportRuleDialog(props: {
   const t = useTranslations("threatIntel");
   const [content, setContent] = React.useState("");
   const [sourceId, setSourceId] = React.useState<string>("none");
-  const [format, setFormat] = React.useState<"sigma" | "stix">("sigma");
+  const [format, setFormat] = React.useState<"sigma" | "stix" | "yara" | "suricata">("sigma");
   const [saving, setSaving] = React.useState(false);
 
   async function submit() {
@@ -1379,8 +1379,12 @@ function ImportRuleDialog(props: {
         setContent("");
         return;
       }
-      const res = await api.securityImportRule(content, sourceId === "none" ? null : Number(sourceId));
-      toast.success(res.duplicate ? t("imports.duplicateToast") : t("imports.queuedToast"));
+      const res = await api.securityImportRule(content, sourceId === "none" ? null : Number(sourceId), format);
+      toast.success(
+        res.duplicate
+          ? t("imports.duplicateToast")
+          : t("imports.queuedRulesToast", { count: res.imports?.length ?? 1, rejected: res.rejected ?? 0 }),
+      );
       props.onImported();
       props.onOpenChange(false);
       setContent("");
@@ -1417,23 +1421,25 @@ function ImportRuleDialog(props: {
           </div>
           <div className="space-y-1">
             <Label>{t("imports.format")}</Label>
-            <Select value={format} onValueChange={(v) => setFormat(v as "sigma" | "stix")}>
+            <Select value={format} onValueChange={(v) => setFormat(v as "sigma" | "stix" | "yara" | "suricata")}>
               <SelectTrigger>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="sigma">{t("imports.formatSigma")}</SelectItem>
                 <SelectItem value="stix">{t("imports.formatStix")}</SelectItem>
+                <SelectItem value="yara">{t("imports.formatYara")}</SelectItem>
+                <SelectItem value="suricata">{t("imports.formatSuricata")}</SelectItem>
               </SelectContent>
             </Select>
           </div>
           <div className="space-y-1">
-            <Label>{format === "stix" ? "STIX 2.1 JSON" : "Sigma YAML"}</Label>
+            <Label>{t(`imports.contentLabel.${format}`)}</Label>
             <Textarea
               className="min-h-[260px] font-mono text-xs"
               value={content}
               onChange={(e) => setContent(e.target.value)}
-              placeholder={format === "stix" ? t.raw("imports.stixPlaceholder") : t("imports.placeholder")}
+              placeholder={t.raw(`imports.placeholderByFormat.${format}`)}
             />
           </div>
         </div>

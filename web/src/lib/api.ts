@@ -1892,11 +1892,15 @@ export const api = {
     const q = status ? `?status=${status}` : "";
     return get<{ imports: RuleImport[] }>(`/v1/security/imports${q}`).then((r) => arr(r.imports));
   },
-  securityImportRule: (content: string, sourceId?: number | null) =>
-    post<{ import: RuleImport; duplicate: boolean }>("/v1/security/rules/import", {
-      content,
-      source_id: sourceId ?? null,
-    }),
+  securityImportRule: (content: string, sourceId?: number | null, format: "sigma" | "yara" | "suricata" = "sigma") =>
+    post<{ import: RuleImport; imports?: RuleImport[]; duplicate: boolean; rejected?: number }>(
+      "/v1/security/rules/import",
+      {
+        content,
+        source_id: sourceId ?? null,
+        format,
+      },
+    ),
   securityImportStix: (content: string, sourceId?: number | null) =>
     post<StixImportResult>("/v1/security/stix/import", { content, source_id: sourceId ?? null }),
   securityPromoteImport: (id: number, changelog?: string) =>

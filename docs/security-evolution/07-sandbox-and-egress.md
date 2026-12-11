@@ -20,8 +20,9 @@
    当前隔离来自"ARTeX 自身跑在容器里"这一部署事实。加固覆盖层见
    [`docker-compose.hardened.yml`](../../docker-compose.hardened.yml)（只读根文件系统、`cap_drop: ALL`、
    `no-new-privileges`、/tmp tmpfs）。
-2. **非 HTTP 出站**：白名单只作用于 HTTP(S) 代理通道。直接的 `nc`、`ssh`、`dns` 查询不经过代理，
-   需要靠宿主/容器网络策略（如 `--network` 内部网络 + 正向代理）兜底。
+2. **非 HTTP 出站**：白名单只作用于 HTTP(S) 代理通道。强制模式下，guard 会拒绝命令首段为
+   `nc`/`ncat`/`socat`/`ssh`/`scp`/`telnet`/`dig`/`nslookup`/`host` 的 Bash 调用；这是对明显旁路的
+   拦截，不是内核级强制，仍需宿主/容器网络策略兜底（如 `--network` 内部网络 + 正向代理）。
 3. **LLM 出口**：模型调用走独立 HTTP 客户端，不受代理白名单约束；若需要，应在部署层限制。
 4. **文件系统隔离**：未做 mount 级隔离；仅对已知敏感路径做策略拦截（`/etc/shadow`、`~/.ssh` 等）。
 5. **凭据撤销 / Kill Switch**：已提供紧急停止——冻结全部工具调用、暂停所有非终态任务并吊销全部会话

@@ -520,6 +520,7 @@ type RuleImport struct {
 	SourceID     *int64     `json:"source_id"`
 	SyncRunID    *int64     `json:"sync_run_id"`
 	Status       string     `json:"status"`
+	Format       string     `json:"format"`
 	ExternalID   string     `json:"external_id"`
 	Name         string     `json:"name"`
 	Severity     string     `json:"severity"`
@@ -542,14 +543,27 @@ type ImportSigmaResult struct {
 	RuleID     int64       `json:"rule_id,omitempty"`
 	RuleStatus string      `json:"rule_status,omitempty"`
 	Duplicate  bool        `json:"duplicate"`
+	Parsed     int         `json:"parsed"`
+	Rejected   int         `json:"rejected"`
 }
 
-const ruleImportCols = `id, source_id, sync_run_id, status, external_id, name, severity,
+// ImportBundleResult reports a multi-rule import (a YARA file or a Suricata
+// ruleset can contain many rules). Rejected counts parser-level failures that
+// still produced a quarantine row.
+type ImportBundleResult struct {
+	Import    *RuleImport   `json:"import,omitempty"`
+	Imports   []*RuleImport `json:"imports"`
+	Duplicate bool          `json:"duplicate"`
+	Parsed    int           `json:"parsed"`
+	Rejected  int           `json:"rejected"`
+}
+
+const ruleImportCols = `id, source_id, sync_run_id, status, format, external_id, name, severity,
        content_hash, reject_reason, created_by, reviewed_by, created_at, reviewed_at`
 
 func scanRuleImport(row interface{ Scan(...any) error }) (RuleImport, error) {
 	var r RuleImport
-	err := row.Scan(&r.ID, &r.SourceID, &r.SyncRunID, &r.Status, &r.ExternalID, &r.Name,
+	err := row.Scan(&r.ID, &r.SourceID, &r.SyncRunID, &r.Status, &r.Format, &r.ExternalID, &r.Name,
 		&r.Severity, &r.ContentHash, &r.RejectReason, &r.CreatedBy, &r.ReviewedBy,
 		&r.CreatedAt, &r.ReviewedAt)
 	return r, err
@@ -557,16 +571,36 @@ func scanRuleImport(row interface{ Scan(...any) error }) (RuleImport, error) {
 
 func scanRuleImportWithContent(row interface{ Scan(...any) error }) (RuleImport, error) {
 	var r RuleImport
-	err := row.Scan(&r.ID, &r.SourceID, &r.SyncRunID, &r.Status, &r.ExternalID, &r.Name,
+	err := row.Scan(&r.ID, &r.SourceID, &r.SyncRunID, &r.Status, &r.Format, &r.ExternalID, &r.Name,
 		&r.Severity, &r.ContentHash, &r.RejectReason, &r.CreatedBy, &r.ReviewedBy,
 		&r.CreatedAt, &r.ReviewedAt, &r.Content)
 	return r, err
 }
 
 // ImportSigmaDocument validates one Sigma document and files it in quarantine.
-// Invalid documents are stored as rejected with the parser error attached; they
-// never touch sec_detection_rules.
+// Kept as a wrapper for existing callers; new code can use ImportRuleDocuments
+// with an explicit format.
 func (d *DB) ImportSigmaDocument(sourceID int64, syncRunID *int64, content string, actor string) (*ImportSigmaResult, error) {
+	res, err := d.ImportRuleDocuments(sourceID, syncRunID, "sigma", content, actor)
+	if err != nil {
+		return nil, err
+	}
+	out := &ImportSigmaResult{Duplicate: res.Duplicate, Parsed: res.Parsed, Rejected: res.Rejected}
+	if len(res.Imports) > 0 {
+		out.Import = res.Imports[0]
+	}
+	return out, nil
+}
+
+// ImportRuleDocuments parses one document of the given format and files every
+// rule it contains in quarantine. A parser failure still creates one rejected
+// row so the operator sees why the document was refused.
+func (d *DB) ImportRuleDocuments(sourceID int64, syncRunID *int64, format, content, actor string) (*ImportBundleResult, error) {
+	switch format {
+	case "sigma", "yara", "suricata":
+	default:
+		return nil, fmt.Errorf("unknown rule format %q", format)
+	}
 	if sourceID != 0 {
 		src, err := d.GetSecuritySource(sourceID)
 		if err != nil {
@@ -576,60 +610,84 @@ func (d *DB) ImportSigmaDocument(sourceID int64, syncRunID *int64, content strin
 			return nil, ErrSecuritySourceNotFound
 		}
 	}
-	rule, parseErr := intel.ParseSigma([]byte(content))
-	reason := ""
+	rules, parseErr := parseRuleDocuments(format, content)
+	res := &ImportBundleResult{}
 	if parseErr != nil {
-		reason = parseErr.Error()
+		imp, _, err := d.insertRuleImport(format, sourceID, syncRunID, "", "", "", content, parseErr.Error(), actor, "rejected")
+		if err != nil {
+			return nil, err
+		}
+		res.Imports = []*RuleImport{imp}
+		res.Import = imp
+		res.Rejected = 1
+		return res, nil
 	}
+	res.Parsed = len(rules)
+	for _, rule := range rules {
+		imp, duplicate, err := d.insertRuleImport(format, sourceID, syncRunID, rule.ExternalID, rule.Name, rule.Severity, rule.Content, "", actor, "pending")
+		if err != nil {
+			return nil, err
+		}
+		if duplicate {
+			res.Duplicate = true
+		}
+		res.Imports = append(res.Imports, imp)
+	}
+	if len(res.Imports) > 0 {
+		res.Import = res.Imports[0]
+	}
+	return res, nil
+}
 
-	var srcArg any
+func parseRuleDocuments(format, content string) ([]*intel.Rule, error) {
+	switch format {
+	case "sigma":
+		rule, err := intel.ParseSigma([]byte(content))
+		if err != nil {
+			return nil, err
+		}
+		return []*intel.Rule{rule}, nil
+	case "yara":
+		return intel.ParseYARA([]byte(content))
+	case "suricata":
+		return intel.ParseSuricata([]byte(content))
+	}
+	return nil, fmt.Errorf("unknown rule format %q", format)
+}
+
+func (d *DB) insertRuleImport(format string, sourceID int64, syncRunID *int64, externalID, name, severity, content, reason, actor, status string) (*RuleImport, bool, error) {
+	var srcArg, runArg any
 	if sourceID != 0 {
 		srcArg = sourceID
 	}
-	var runArg any
 	if syncRunID != nil {
 		runArg = *syncRunID
 	}
-	var externalID, name, severity, hash string
-	if rule != nil {
-		externalID, name, severity, hash = rule.ExternalID, rule.Name, rule.Severity, rule.ContentHash
-	} else {
-		hash = contentHashHex(content)
-	}
-
-	status := "pending"
-	if rule == nil {
-		status = "rejected"
-	}
+	hash := contentHashHex(content)
 	var imp RuleImport
 	row := d.QueryRow(`
-INSERT INTO sec_rule_imports(tenant_id, source_id, sync_run_id, status, external_id, name,
+INSERT INTO sec_rule_imports(tenant_id, source_id, sync_run_id, status, format, external_id, name,
                              severity, content, content_hash, reject_reason, created_by, reviewed_at)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11, CASE WHEN $4='rejected' THEN now() ELSE NULL END)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12, CASE WHEN $4='rejected' THEN now() ELSE NULL END)
 ON CONFLICT DO NOTHING
 RETURNING `+ruleImportCols,
-		DefaultTenant, srcArg, runArg, status, externalID, name, severity, content, hash, reason, actor)
-	err := row.Scan(&imp.ID, &imp.SourceID, &imp.SyncRunID, &imp.Status, &imp.ExternalID,
+		DefaultTenant, srcArg, runArg, status, format, externalID, name, severity, content, hash, reason, actor)
+	err := row.Scan(&imp.ID, &imp.SourceID, &imp.SyncRunID, &imp.Status, &imp.Format, &imp.ExternalID,
 		&imp.Name, &imp.Severity, &imp.ContentHash, &imp.RejectReason, &imp.CreatedBy,
 		&imp.ReviewedBy, &imp.CreatedAt, &imp.ReviewedAt)
 	if err == sql.ErrNoRows && status == "pending" {
-		// The partial unique index on (tenant_id, content_hash) WHERE pending made
-		// the insert a no-op: this exact document is already waiting for review.
 		existing, getErr := scanRuleImport(d.QueryRow(`
 SELECT `+ruleImportCols+` FROM sec_rule_imports
 WHERE tenant_id=$1 AND content_hash=$2 AND status='pending'`, DefaultTenant, hash))
 		if getErr != nil {
-			return nil, getErr
+			return nil, false, getErr
 		}
-		return &ImportSigmaResult{Import: &existing, Duplicate: true}, nil
+		return &existing, true, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	if rule == nil {
-		return &ImportSigmaResult{Import: &imp}, nil
-	}
-	return &ImportSigmaResult{Import: &imp}, nil
+	return &imp, false, nil
 }
 
 // ListRuleImports returns quarantine entries. status="" means all statuses.
@@ -717,10 +775,14 @@ WHERE tenant_id=$1 AND id=$2 FOR UPDATE`, DefaultTenant, importID))
 	if imp.Status != "pending" {
 		return nil, 0, fmt.Errorf("%w: import %d is %s", ErrSecurityInvalidState, importID, imp.Status)
 	}
-	rule, parseErr := intel.ParseSigma([]byte(imp.Content))
+	rules, parseErr := parseRuleDocuments(imp.Format, imp.Content)
 	if parseErr != nil {
 		return nil, 0, fmt.Errorf("re-validate import %d: %w", importID, parseErr)
 	}
+	if len(rules) != 1 {
+		return nil, 0, fmt.Errorf("import %d must resolve to exactly one rule, got %d", importID, len(rules))
+	}
+	rule := rules[0]
 
 	var ruleID int64
 	var currentVersion int
@@ -738,12 +800,12 @@ WHERE tenant_id=$1 AND id=$2 FOR UPDATE`, DefaultTenant, importID))
 	err = tx.QueryRow(`
 INSERT INTO sec_detection_rules(tenant_id, external_id, name, format, severity, status,
                                 source_id, license, tags, logsource, description)
-VALUES ($1,$2,$3,'sigma',$4,'draft',$5,$6,$7,$8,$9)
+VALUES ($1,$2,$3,$4,$5,'draft',$6,$7,$8,$9,$10)
 ON CONFLICT (tenant_id, format, external_id) DO UPDATE
    SET name=EXCLUDED.name, severity=EXCLUDED.severity, source_id=EXCLUDED.source_id,
        license=EXCLUDED.license, tags=EXCLUDED.tags, logsource=EXCLUDED.logsource,
        description=EXCLUDED.description
-RETURNING id, current_version, status`, DefaultTenant, rule.ExternalID, rule.Name, rule.Severity,
+RETURNING id, current_version, status`, DefaultTenant, rule.ExternalID, rule.Name, imp.Format, rule.Severity,
 		srcArg, license, jsonbStrings(rule.Tags), jsonbStringsMap(rule.Logsource), rule.Description).
 		Scan(&ruleID, &currentVersion, new(string))
 	if err != nil {

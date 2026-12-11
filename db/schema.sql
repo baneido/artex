@@ -1834,6 +1834,8 @@ CREATE TABLE IF NOT EXISTS sec_rule_imports (
     sync_run_id  BIGINT REFERENCES sec_source_sync_runs(id) ON DELETE SET NULL,
     -- pending = waiting for review; promoted = merged into a rule; rejected = invalid
     status       TEXT NOT NULL DEFAULT 'pending',
+    format       TEXT NOT NULL DEFAULT 'sigma'
+                    CHECK (format IN ('sigma','yara','suricata')),
     external_id  TEXT NOT NULL DEFAULT '',
     name         TEXT NOT NULL DEFAULT '',
     severity     TEXT NOT NULL DEFAULT '',
@@ -1844,6 +1846,7 @@ CREATE TABLE IF NOT EXISTS sec_rule_imports (
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     reviewed_at  TIMESTAMPTZ
 );
+ALTER TABLE sec_rule_imports ADD COLUMN IF NOT EXISTS format TEXT NOT NULL DEFAULT 'sigma';
 CREATE INDEX IF NOT EXISTS idx_sec_imports_status ON sec_rule_imports(tenant_id, status, id DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS uq_sec_imports_pending_hash
     ON sec_rule_imports(tenant_id, content_hash) WHERE status = 'pending';
