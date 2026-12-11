@@ -191,7 +191,7 @@ func (s *Server) interceptCreateRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	rule, err := pg.CreateInterceptRule(req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction)
+	rule, err := pg.CreateInterceptRule(req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction, req.ExpiresAt)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -219,7 +219,7 @@ func (s *Server) interceptUpdateRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	rule, err := pg.UpdateInterceptRule(id, req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction)
+	rule, err := pg.UpdateInterceptRule(id, req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction, req.ExpiresAt)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -639,17 +639,18 @@ func (s *Server) interceptJudgeUsage(w http.ResponseWriter, r *http.Request) {
 // --- helpers ---
 
 type interceptRuleReq struct {
-	Name           string `json:"name"`
-	Enabled        bool   `json:"enabled"`
-	Priority       int    `json:"priority"`
-	MatchTarget    string `json:"match_target"`
-	MatchType      string `json:"match_type"`
-	Pattern        string `json:"pattern"`
-	Action         string `json:"action"`
-	Message        string `json:"message"`
-	TimeoutEnabled bool   `json:"timeout_enabled"`
-	TimeoutSeconds int    `json:"timeout_seconds"`
-	TimeoutAction  string `json:"timeout_action"`
+	Name           string     `json:"name"`
+	Enabled        bool       `json:"enabled"`
+	Priority       int        `json:"priority"`
+	MatchTarget    string     `json:"match_target"`
+	MatchType      string     `json:"match_type"`
+	Pattern        string     `json:"pattern"`
+	Action         string     `json:"action"`
+	Message        string     `json:"message"`
+	TimeoutEnabled bool       `json:"timeout_enabled"`
+	TimeoutSeconds int        `json:"timeout_seconds"`
+	TimeoutAction  string     `json:"timeout_action"`
+	ExpiresAt      *time.Time `json:"expires_at"`
 }
 
 func validateInterceptRuleReq(req interceptRuleReq) error {

@@ -1429,6 +1429,7 @@ export interface InterceptRule {
   timeout_enabled: boolean;
   timeout_seconds: number;
   timeout_action: "deny" | "allow";
+  expires_at?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -1463,6 +1464,7 @@ export interface AssetInterceptRule {
   pattern: string;
   note: string;
   builtin: boolean;
+  expires_at?: string | null;
   created_at: string;
   updated_at: string;
 }

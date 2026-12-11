@@ -109,9 +109,24 @@ type RuleForm = {
   kind: AssetInterceptKind;
   pattern: string;
   note: string;
+  expires_at: string;
 };
 
-const defaultForm = (): RuleForm => ({ enabled: true, kind: "fuzzy_domain", pattern: "", note: "" });
+const defaultForm = (): RuleForm => ({ enabled: true, kind: "fuzzy_domain", pattern: "", note: "", expires_at: "" });
+
+function toLocalInput(iso?: string | null): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function expiresPayload(v: string): string | null {
+  if (!v) return null;
+  const d = new Date(v);
+  return Number.isNaN(d.getTime()) ? null : d.toISOString();
+}
 
 // Light frontend validation (matches the backend: only exact_ip / cidr are format-checked; the rest defers to the backend).
 function frontValidate(form: RuleForm, ui: UITranslate): string | null {
@@ -161,7 +176,13 @@ export default function AssetInterceptPage() {
 
   function openEdit(rule: AssetInterceptRule) {
     setEditing(rule);
-    setForm({ enabled: rule.enabled, kind: rule.kind, pattern: rule.pattern, note: rule.note });
+    setForm({
+      enabled: rule.enabled,
+      kind: rule.kind,
+      pattern: rule.pattern,
+      note: rule.note,
+      expires_at: toLocalInput(rule.expires_at),
+    });
     setOpen(true);
   }
 
@@ -171,7 +192,7 @@ export default function AssetInterceptPage() {
       toast.error(err);
       return;
     }
-    const payload = { ...form, pattern: form.pattern.trim() };
+    const payload = { ...form, pattern: form.pattern.trim(), expires_at: expiresPayload(form.expires_at) };
     setSaving(true);
     try {
       if (editing) {
@@ -275,6 +296,19 @@ export default function AssetInterceptPage() {
                         )}
                         <span className="truncate">{rule.note}</span>
                       </div>
+                      {rule.expires_at && (
+                        <div
+                          className={
+                            new Date(rule.expires_at).getTime() <= Date.now()
+                              ? "text-[11px] text-destructive"
+                              : "text-[11px] text-muted-foreground"
+                          }
+                        >
+                          {new Date(rule.expires_at).getTime() <= Date.now()
+                            ? t("expired")
+                            : t("expiresAt", { at: new Date(rule.expires_at).toLocaleString() })}
+                        </div>
+                      )}
                     </TableCell>
                     <TableCell className="text-center">
                       <Switch checked={rule.enabled} onCheckedChange={() => handleToggle(rule)} />
@@ -360,6 +394,24 @@ export default function AssetInterceptPage() {
                 rows={2}
                 className="resize-none"
               />
+            </Field>
+
+            <Separator />
+
+            <Field label={t("editor.expiresAt")} hint={t("editor.expiresAtHint")}>
+              <div className="flex items-center gap-2">
+                <Input
+                  type="datetime-local"
+                  className="flex-1"
+                  value={form.expires_at}
+                  onChange={(e) => set({ expires_at: e.target.value })}
+                />
+                {form.expires_at && (
+                  <Button type="button" variant="ghost" size="sm" onClick={() => set({ expires_at: "" })}>
+                    {t("editor.clearExpiry")}
+                  </Button>
+                )}
+              </div>
             </Field>
 
             <Separator />
