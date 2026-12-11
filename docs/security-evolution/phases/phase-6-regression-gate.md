@@ -30,6 +30,32 @@
 | GET | `/api/v1/security/proposals/{id}/gate` | 最近一次门禁结果 |
 | GET | `/api/v1/security/releases/{id}/diff` | 与上一版本的差异（含 `from_available`） |
 | GET | `/api/v1/security/releases/{id}/package` | 节点可下载的签名包（payload + 签名 + 公钥 + 哈希） |
+| GET | `/api/v1/security/release-key` | 当前签名公钥、下一把公钥、轮换历史 |
+| POST | `/api/v1/security/release-key/rotate` | 启用已公告的下一把密钥并生成新的后继密钥 |
+
+## C05 验证计划回归
+
+实验室场景之外，门禁还会检查由验证运行产生的发现：
+
+1. 从发现证据中取 `run_id` / `case_id`，找到对应计划和用例。
+2. 要求该计划在**源运行之后**至少有一次状态为 `completed` 的重跑。
+3. 重跑中同一用例必须 `expected_alert == observed`。
+
+因此，修一个"漏报"不能只靠当初发现漏报的那次运行就发布；必须补一次重跑证明该用例已经通过。
+已完成（`completed`）的计划允许再次启动运行，否则这条证据永远无法产生。门禁失败项会带
+`source: "validation"`，与实验室失败项区分。
+
+## 策略包与签名密钥轮换
+
+签名载荷除规则正文外，还冻结当时**启用的工具调用策略**（`intercept_rules`）和
+**目标允许/阻止规则**（`asset_intercept_rules`）。节点加载时把两者分别写成
+`intercept-policies.json` 与 `asset-policies.json`，因此一个发布包描述的是完整的执行姿态，
+而不只是检测内容。
+
+签名私钥落在数据目录（`release-signing.key` / `release-signing.next.key`，权限 0600），
+重启后仍能验证历史发布。每个新包在载荷里公告 `next_public_key`；节点可用
+`artex-release -keyring` 提前固定后继密钥。轮换时把公告密钥提升为当前密钥并生成新的后继密钥，
+同时向 `sec_release_key_rotations` 追加一条记录。已退役密钥签发的历史包仍可用包内公钥独立验签。
 
 ## 节点侧验签后加载
 
@@ -37,8 +63,10 @@
 节点拿到 `/package` 的输出后，用 `artex-release` 校验并落盘：
 
 ```
-artex-release -package release-v3.json -dir /etc/artex/rules   # 验签 → 原子写入
-artex-release -package release-v3.json -verify                 # 只验签，不写盘
+artex-release -package release-v3.json -dir /etc/artex/rules \
+  -keyring /etc/artex/trusted-keys                             # 验签 → 原子写入，并记录后继密钥
+artex-release -package release-v3.json -verify \
+  -trust <hex-public-key>                                      # 只验签，并固定签发者
 ```
 
 验签与哈希校验在**任何写入之前**完成；签名或哈希不匹配时目录保持原样、退出码非零。
@@ -51,6 +79,8 @@ $ go test ./server -run 'TestRegressionGate|TestReleaseDiff|TestSecurityEvolutio
 --- PASS: TestSecurityEvolutionLifecycle
 --- PASS: TestRegressionGateBlocksReleaseWhenScenarioRegresses
 --- PASS: TestReleaseDiffComparesSignedPayloads
+--- PASS: TestRegressionGateRequiresValidationRerun
+--- PASS: TestReleaseSigningKeyRotatesAndAnnouncesSuccessor
 ```
 
 `TestRegressionGateBlocksReleaseWhenScenarioRegresses` 会先注入一个必然失败的场景，
@@ -64,6 +94,7 @@ $ go test ./server -run 'TestRegressionGate|TestReleaseDiff|TestSecurityEvolutio
 
 ## 已知限制
 
-- 门禁只覆盖**实验室场景**；尚未把 C05 验证计划的回归结果纳入门禁（当前可作为第二步扩展）。
 - 门禁是同步执行，场景很多时会拉长发布请求耗时；尚未做异步任务化。
-- 节点侧加载只覆盖**启用规则正文**；策略包（policy bundle）与证书轮换尚未纳入同一载荷。
+- 验证回归要求"源运行之后有 completed 重跑"；它不判断重跑是否发生在补丁实际部署之后，
+  这需要与外部变更系统对接。
+- 密钥轮换是**单密钥链**：节点必须事先固定公告的下一把密钥；没有多签或离线根密钥。

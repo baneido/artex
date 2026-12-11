@@ -307,6 +307,55 @@ type ReleasePackage struct {
 	RolledBackAt *time.Time      `json:"rolled_back_at"`
 }
 
+// ReleaseKeyRotation records one promotion of the announced next key.
+type ReleaseKeyRotation struct {
+	ID                int64     `json:"id"`
+	PreviousPublicKey string    `json:"previous_public_key"`
+	CurrentPublicKey  string    `json:"current_public_key"`
+	NextPublicKey     string    `json:"next_public_key"`
+	RotatedBy         string    `json:"rotated_by"`
+	CreatedAt         time.Time `json:"created_at"`
+}
+
+func (d *DB) RecordReleaseKeyRotation(previous, current, next, actor string) (*ReleaseKeyRotation, error) {
+	var rec ReleaseKeyRotation
+	err := d.QueryRow(`
+INSERT INTO sec_release_key_rotations(tenant_id, previous_public_key, current_public_key,
+                                      next_public_key, rotated_by)
+VALUES ($1,$2,$3,$4,$5)
+RETURNING id, previous_public_key, current_public_key, next_public_key, rotated_by, created_at`,
+		DefaultTenant, previous, current, next, actor).
+		Scan(&rec.ID, &rec.PreviousPublicKey, &rec.CurrentPublicKey, &rec.NextPublicKey,
+			&rec.RotatedBy, &rec.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+func (d *DB) ListReleaseKeyRotations(limit int) ([]*ReleaseKeyRotation, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	rows, err := d.Query(`
+SELECT id, previous_public_key, current_public_key, next_public_key, rotated_by, created_at
+FROM sec_release_key_rotations WHERE tenant_id=$1 ORDER BY id DESC LIMIT $2`, DefaultTenant, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*ReleaseKeyRotation{}
+	for rows.Next() {
+		var rec ReleaseKeyRotation
+		if err := rows.Scan(&rec.ID, &rec.PreviousPublicKey, &rec.CurrentPublicKey,
+			&rec.NextPublicKey, &rec.RotatedBy, &rec.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &rec)
+	}
+	return out, rows.Err()
+}
+
 // RegressionGate is one evaluation of the lab suite for a proposal.
 type RegressionGate struct {
 	ID         int64           `json:"id"`
@@ -318,35 +367,50 @@ type RegressionGate struct {
 	CreatedAt  time.Time       `json:"created_at"`
 }
 
+// GateFailure explains one refused check. Source distinguishes a safety-lab
+// regression from a validation case that has not been re-tested, so an operator
+// knows which evidence is missing.
+type GateFailure struct {
+	Source   string `json:"source"`
+	Scenario string `json:"scenario,omitempty"`
+	Status   string `json:"status"`
+	Detail   string `json:"detail"`
+}
+
 // EvaluateRegressionGate runs every enabled lab scenario and records the result.
 // It runs the suite fresh: a cached "last run" would let a scenario that passed
 // weeks ago vouch for a change made today.
 func (d *DB) EvaluateRegressionGate(proposalID int64) (*RegressionGate, error) {
-	if p, err := d.GetUpgradeProposal(proposalID); err != nil {
+	proposal, err := d.GetUpgradeProposal(proposalID)
+	if err != nil {
 		return nil, err
-	} else if p == nil {
+	}
+	if proposal == nil {
 		return nil, fmt.Errorf("proposal not found")
 	}
 	runs, err := d.RunAllLabScenarios()
 	if err != nil {
 		return nil, err
 	}
-	type failure struct {
-		Scenario string `json:"scenario"`
-		Status   string `json:"status"`
-		Detail   string `json:"detail"`
-	}
-	failures := []failure{}
+	failures := []GateFailure{}
 	for _, run := range runs {
 		if run.Status == "pass" {
 			continue
 		}
-		failures = append(failures, failure{Scenario: run.ScenarioName, Status: run.Status, Detail: run.Detail})
+		failures = append(failures, GateFailure{
+			Source: "lab", Scenario: run.ScenarioName, Status: run.Status, Detail: run.Detail,
+		})
 	}
+	validationFailures, validationChecks, err := d.validationGateFailures(proposal)
+	if err != nil {
+		return nil, err
+	}
+	failures = append(failures, validationFailures...)
 	status := "pass"
 	if len(failures) > 0 {
 		status = "fail"
 	}
+	total := len(runs) + validationChecks
 	raw, err := json.Marshal(failures)
 	if err != nil {
 		return nil, err
@@ -356,12 +420,101 @@ func (d *DB) EvaluateRegressionGate(proposalID int64) (*RegressionGate, error) {
 INSERT INTO sec_regression_gates(tenant_id, proposal_id, status, total, failed, failures)
 VALUES ($1,$2,$3,$4,$5,$6)
 RETURNING id, proposal_id, status, total, failed, failures, created_at`,
-		DefaultTenant, proposalID, status, len(runs), len(failures), raw).
+		DefaultTenant, proposalID, status, total, len(failures), raw).
 		Scan(&gate.ID, &gate.ProposalID, &gate.Status, &gate.Total, &gate.Failed, &gate.Failures, &gate.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
 	return &gate, nil
+}
+
+// validationGateFailures requires a completed re-run of the plan that produced a
+// validation finding, and that the same case now behaves as expected. A release
+// that fixes a missed detection is not shippable on the strength of the run that
+// found the miss; the operator has to show the case passes afterwards.
+func (d *DB) validationGateFailures(p *UpgradeProposal) ([]GateFailure, int, error) {
+	finding, err := d.GetSecurityFinding(p.FindingID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if finding == nil || finding.SourceType != "validation" {
+		return nil, 0, nil
+	}
+	var evidence struct {
+		RunID  int64 `json:"run_id"`
+		CaseID int64 `json:"case_id"`
+	}
+	if len(finding.Evidence) > 0 {
+		if err := json.Unmarshal(finding.Evidence, &evidence); err != nil {
+			return nil, 1, fmt.Errorf("validation finding %d has unreadable evidence: %w", finding.ID, err)
+		}
+	}
+	if evidence.RunID <= 0 || evidence.CaseID <= 0 {
+		return []GateFailure{{
+			Source: "validation", Scenario: finding.Title, Status: "error",
+			Detail: "validation finding has no run_id/case_id, so no re-run can be verified",
+		}}, 1, nil
+	}
+	sourceRun, err := d.GetValidationRun(evidence.RunID)
+	if err != nil {
+		return nil, 1, err
+	}
+	if sourceRun == nil {
+		return []GateFailure{{
+			Source: "validation", Scenario: finding.Title, Status: "error",
+			Detail: fmt.Sprintf("source validation run %d no longer exists", evidence.RunID),
+		}}, 1, nil
+	}
+	var rerun ValidationRun
+	err = d.QueryRow(`
+SELECT id, plan_id, status, started_at, finished_at, notes
+FROM sec_validation_runs
+WHERE tenant_id=$1 AND plan_id=$2 AND id>$3 AND status='completed'
+ORDER BY id DESC LIMIT 1`, DefaultTenant, sourceRun.PlanID, sourceRun.ID).
+		Scan(&rerun.ID, &rerun.PlanID, &rerun.Status, &rerun.StartedAt, &rerun.FinishedAt, &rerun.Notes)
+	if err == sql.ErrNoRows {
+		return []GateFailure{{
+			Source: "validation", Scenario: finding.Title, Status: "fail",
+			Detail: fmt.Sprintf("plan %d has no completed re-run after run %d", sourceRun.PlanID, sourceRun.ID),
+		}}, 1, nil
+	}
+	if err != nil {
+		return nil, 1, err
+	}
+	var (
+		expected  bool
+		observed  bool
+		hasResult bool
+	)
+	err = d.QueryRow(`
+SELECT c.expected_alert, COALESCE(r.observed,false), (r.id IS NOT NULL)
+FROM sec_validation_cases c
+LEFT JOIN sec_validation_results r ON r.case_id=c.id AND r.run_id=$4
+WHERE c.tenant_id=$1 AND c.id=$2 AND c.plan_id=$3`,
+		DefaultTenant, evidence.CaseID, sourceRun.PlanID, rerun.ID).
+		Scan(&expected, &observed, &hasResult)
+	if err == sql.ErrNoRows {
+		return []GateFailure{{
+			Source: "validation", Scenario: finding.Title, Status: "error",
+			Detail: fmt.Sprintf("case %d is not part of plan %d", evidence.CaseID, sourceRun.PlanID),
+		}}, 1, nil
+	}
+	if err != nil {
+		return nil, 1, err
+	}
+	if !hasResult {
+		return []GateFailure{{
+			Source: "validation", Scenario: finding.Title, Status: "fail",
+			Detail: fmt.Sprintf("re-run %d has no result for case %d", rerun.ID, evidence.CaseID),
+		}}, 1, nil
+	}
+	if expected != observed {
+		return []GateFailure{{
+			Source: "validation", Scenario: finding.Title, Status: "fail",
+			Detail: fmt.Sprintf("re-run %d still shows expected_alert=%v observed=%v", rerun.ID, expected, observed),
+		}}, 1, nil
+	}
+	return nil, 1, nil
 }
 
 func (d *DB) LastRegressionGate(proposalID int64) (*RegressionGate, error) {
@@ -382,7 +535,7 @@ FROM sec_regression_gates WHERE tenant_id=$1 AND proposal_id=$2 ORDER BY id DESC
 
 // CreateReleasePackage signs an approved proposal. Refusing drafts is deliberate:
 // a release is the point where a change becomes loadable by a node.
-func (d *DB) CreateReleasePackage(proposalID int64, key ed25519.PrivateKey, createdAt time.Time) (*ReleasePackage, error) {
+func (d *DB) CreateReleasePackage(proposalID int64, key ed25519.PrivateKey, nextPublicKey string, createdAt time.Time) (*ReleasePackage, error) {
 	p, err := d.GetUpgradeProposal(proposalID)
 	if err != nil {
 		return nil, err
@@ -401,11 +554,17 @@ func (d *DB) CreateReleasePackage(proposalID int64, key ed25519.PrivateKey, crea
 	payload := release.Payload{
 		ProposalID: p.ID, FindingID: p.FindingID, Version: version,
 		ChangeSummary: p.ChangeSummary, TestPlan: p.TestPlan, RollbackPlan: p.RollbackPlan,
-		CreatedAt: createdAt.UTC().Format(time.RFC3339),
+		CreatedAt: createdAt.UTC().Format(time.RFC3339), NextPublicKey: nextPublicKey,
 	}
 	// Freeze the active rule bodies into the signed payload. Without this the
 	// package names a version but carries nothing a node could install.
 	if payload.Rules, err = d.activeRuleSnapshots(); err != nil {
+		return nil, err
+	}
+	if payload.Policies, err = d.activePolicySnapshots(); err != nil {
+		return nil, err
+	}
+	if payload.AssetPolicies, err = d.activeAssetPolicySnapshots(); err != nil {
 		return nil, err
 	}
 	// Regression gate: a change that breaks a safety scenario is not shippable.
@@ -457,6 +616,53 @@ WHERE tenant_id=$1 AND id=$2`, DefaultTenant, p.FindingID); err != nil {
 		return nil, err
 	}
 	return &pkg, nil
+}
+
+// activePolicySnapshots copies every enabled intercept rule. The release is a
+// point-in-time bundle: a later edit to a rule must not change what a node
+// enforces from this package.
+func (d *DB) activePolicySnapshots() ([]release.PolicySnapshot, error) {
+	rows, err := d.Query(`
+SELECT id, name, priority, match_target, match_type, pattern, action, message,
+       timeout_enabled, timeout_seconds, timeout_action
+FROM intercept_rules WHERE enabled=true
+ORDER BY priority DESC, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []release.PolicySnapshot{}
+	for rows.Next() {
+		var s release.PolicySnapshot
+		if err := rows.Scan(&s.RuleID, &s.Name, &s.Priority, &s.MatchTarget, &s.MatchType,
+			&s.Pattern, &s.Action, &s.Message, &s.TimeoutEnabled, &s.TimeoutSeconds,
+			&s.TimeoutAction); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// activeAssetPolicySnapshots copies every enabled target allow/block rule.
+func (d *DB) activeAssetPolicySnapshots() ([]release.AssetPolicySnapshot, error) {
+	rows, err := d.Query(`
+SELECT id, kind, pattern, note, builtin
+FROM asset_intercept_rules WHERE enabled=true
+ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []release.AssetPolicySnapshot{}
+	for rows.Next() {
+		var s release.AssetPolicySnapshot
+		if err := rows.Scan(&s.RuleID, &s.Kind, &s.Pattern, &s.Note, &s.Builtin); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
 }
 
 // activeRuleSnapshots copies the body of every active rule. The release is a

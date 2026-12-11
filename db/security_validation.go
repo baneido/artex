@@ -200,7 +200,10 @@ func (d *DB) StartValidationRun(planID int64) (*ValidationRun, error) {
 	if plan == nil {
 		return nil, fmt.Errorf("validation plan not found")
 	}
-	if plan.Status != "approved" && plan.Status != "running" {
+	// A completed plan may be run again: that re-run is the evidence a release
+	// gate needs before shipping a fix for a missed case. Cancelled plans stay
+	// closed because their stop condition has already been exercised.
+	if plan.Status != "approved" && plan.Status != "running" && plan.Status != "completed" {
 		return nil, fmt.Errorf("plan is %s; approve it before running", plan.Status)
 	}
 	if plan.WindowEnd != nil && time.Now().After(*plan.WindowEnd) {

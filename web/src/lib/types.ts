@@ -2298,8 +2298,25 @@ export interface RegressionGate {
   status: "pass" | "fail";
   total: number;
   failed: number;
-  failures: { scenario: string; status: string; detail: string }[];
+  failures: { source?: "lab" | "validation"; scenario: string; status: string; detail: string }[];
   created_at: string;
+}
+
+export interface ReleaseKeyRotation {
+  id: number;
+  previous_public_key: string;
+  current_public_key: string;
+  next_public_key: string;
+  rotated_by: string;
+  created_at: string;
+}
+
+export interface ReleaseKeyStatus {
+  current_public_key: string;
+  next_public_key: string;
+  current_fingerprint: string;
+  next_fingerprint: string;
+  rotations: ReleaseKeyRotation[];
 }
 
 export interface ReleaseDiff {

@@ -471,6 +471,9 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	}
 	if _, present := f.Request.Header["User-Agent"]; !present {
 		f.Request.Header.Set("User-Agent", "")
+	}
+}
+
 // Request enforces the outbound allowlist before any connection is attempted.
 // Setting f.Response here short-circuits the upstream dial inside go-mitmproxy.
 func (s *sink) Request(f *mproxy.Flow) {

@@ -28,6 +28,7 @@ import type {
   PolicyDecisionSummary,
   RegressionGate,
   ReleaseDiff,
+  ReleaseKeyStatus,
   ReleasePackage,
   RuleImport,
   RuleStatus,
@@ -130,6 +131,7 @@ export default function ThreatIntelPage() {
   const [findings, setFindings] = React.useState<SecurityFinding[]>([]);
   const [proposals, setProposals] = React.useState<UpgradeProposal[]>([]);
   const [releases, setReleases] = React.useState<ReleasePackage[]>([]);
+  const [releaseKey, setReleaseKey] = React.useState<ReleaseKeyStatus | null>(null);
   const [gates, setGates] = React.useState<Record<number, RegressionGate | null>>({});
   const [diff, setDiff] = React.useState<ReleaseDiff | null>(null);
   const [loading, setLoading] = React.useState(true);
@@ -140,7 +142,7 @@ export default function ThreatIntelPage() {
   const loadAll = React.useCallback(async () => {
     setLoading(true);
     try {
-      const [s, i, r, ind, pol, dec, sum, ev, ch, ah, labs, labr, labsum, planList, findingList, propList, relList] =
+      const [s, i, r, ind, pol, dec, sum, ev, ch, ah, labs, labr, labsum, planList, findingList, propList, relList, keyInfo] =
         await Promise.all([
           api.securitySources(),
           api.securityImports(),
@@ -159,6 +161,7 @@ export default function ThreatIntelPage() {
           api.securityFindings(),
           api.securityProposals(),
           api.securityReleases(),
+          api.securityReleaseKey(),
         ]);
       setSources(s);
       setImports(i);
@@ -177,6 +180,7 @@ export default function ThreatIntelPage() {
       setFindings(findingList);
       setProposals(propList);
       setReleases(relList);
+      setReleaseKey(keyInfo);
       const rep: Record<number, ValidationReport | null> = {};
       await Promise.all(
         planList.map(async (plan) => {
@@ -328,6 +332,17 @@ export default function ThreatIntelPage() {
   async function rollbackRelease(id: number) {
     try {
       await api.securityRollbackRelease(id);
+      await loadAll();
+    } catch (err) {
+      toast.error((err as Error).message);
+    }
+  }
+
+  async function rotateReleaseKey() {
+    try {
+      const next = await api.securityRotateReleaseKey();
+      setReleaseKey((prev) => ({ ...next, rotations: prev?.rotations ?? [] }));
+      toast.success(t("evolution.keyRotated", { fingerprint: next.current_fingerprint }));
       await loadAll();
     } catch (err) {
       toast.error((err as Error).message);
@@ -1068,6 +1083,31 @@ export default function ThreatIntelPage() {
             </CardContent>
           </Card>
 
+          <Card>
+            <CardContent className="flex flex-wrap items-start justify-between gap-4 p-4">
+              <div>
+                <div className="font-medium">{t("evolution.signingKeyTitle")}</div>
+                <p className="mt-1 max-w-3xl text-muted-foreground text-sm">{t("evolution.signingKeyHint")}</p>
+                <div className="mt-2 flex flex-wrap gap-x-6 gap-y-1 text-xs">
+                  <span>
+                    {t("evolution.currentKey")}{" "}
+                    <code className="font-mono">{releaseKey?.current_fingerprint ?? "—"}</code>
+                  </span>
+                  <span>
+                    {t("evolution.nextKey")}{" "}
+                    <code className="font-mono">{releaseKey?.next_fingerprint ?? "—"}</code>
+                  </span>
+                  <span className="text-muted-foreground">
+                    {t("evolution.rotationsCount", { count: releaseKey?.rotations.length ?? 0 })}
+                  </span>
+                </div>
+              </div>
+              <Button size="sm" variant="outline" onClick={() => void rotateReleaseKey()}>
+                {t("evolution.rotateKey")}
+              </Button>
+            </CardContent>
+          </Card>
+
           <div>
             <div className="font-medium">{t("evolution.releasesTitle")}</div>
             <p className="mt-1 text-muted-foreground text-sm">{t("evolution.releasesHint")}</p>
@@ -1349,7 +1389,7 @@ function ImportRuleDialog(props: {
               className="min-h-[260px] font-mono text-xs"
               value={content}
               onChange={(e) => setContent(e.target.value)}
-              placeholder={format === "stix" ? t("imports.stixPlaceholder") : t("imports.placeholder")}
+              placeholder={format === "stix" ? t.raw("imports.stixPlaceholder") : t("imports.placeholder")}
             />
           </div>
         </div>

@@ -163,7 +163,7 @@ func (s *Server) secCreateRelease(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
-	if s.m == nil || s.m.releaseKey == nil {
+	if s.m == nil {
 		writeErr(w, 503, "release signing key is unavailable")
 		return
 	}
@@ -174,12 +174,72 @@ func (s *Server) secCreateRelease(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
-	pkg, err := pg.CreateReleasePackage(req.ProposalID, s.m.releaseKey, time.Now())
+	key, nextPublicKey := s.m.releaseSigningKeys()
+	if key == nil {
+		writeErr(w, 503, "release signing key is unavailable")
+		return
+	}
+	pkg, err := pg.CreateReleasePackage(req.ProposalID, key, nextPublicKey, time.Now())
 	if err != nil {
 		writeErr(w, 409, err.Error())
 		return
 	}
 	writeJSON(w, 201, pkg)
+}
+
+// GET /api/v1/security/release-key
+// Shows the current signing key and the successor announced in new packages.
+func (s *Server) secGetReleaseKey(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil || s.m == nil {
+		return
+	}
+	current, next := s.m.releaseKeyStatus()
+	currentFP, err := release.Fingerprint(current)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	nextFP, err := release.Fingerprint(next)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	rotations, err := pg.ListReleaseKeyRotations(20)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"current_public_key":  current,
+		"next_public_key":     next,
+		"current_fingerprint": currentFP,
+		"next_fingerprint":    nextFP,
+		"rotations":           rotations,
+	})
+}
+
+// POST /api/v1/security/release-key/rotate
+// Promotes the announced successor. Nodes that pinned the announced key accept
+// the packages that follow without a trust gap.
+func (s *Server) secRotateReleaseKey(w http.ResponseWriter, r *http.Request) {
+	if s.m == nil {
+		writeErr(w, 503, "release signing key is unavailable")
+		return
+	}
+	current, next, err := s.m.rotateReleaseKey(securityActor(r))
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	currentFP, _ := release.Fingerprint(current)
+	nextFP, _ := release.Fingerprint(next)
+	writeJSON(w, 200, map[string]any{
+		"current_public_key":  current,
+		"next_public_key":     next,
+		"current_fingerprint": currentFP,
+		"next_fingerprint":    nextFP,
+	})
 }
 
 // GET /api/v1/security/releases

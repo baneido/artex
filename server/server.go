@@ -1251,6 +1251,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/security/proposals/{id}/reject", s.secDecideProposal)
 	mux.HandleFunc("GET /api/v1/security/releases", s.secListReleases)
 	mux.HandleFunc("POST /api/v1/security/releases", s.secCreateRelease)
+	mux.HandleFunc("GET /api/v1/security/release-key", s.secGetReleaseKey)
+	mux.HandleFunc("POST /api/v1/security/release-key/rotate", s.secRotateReleaseKey)
 	mux.HandleFunc("POST /api/v1/security/proposals/{id}/gate", s.secRunRegressionGate)
 	mux.HandleFunc("GET /api/v1/security/proposals/{id}/gate", s.secGetRegressionGate)
 	mux.HandleFunc("POST /api/v1/security/releases/{id}/rollback", s.secRollbackRelease)

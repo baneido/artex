@@ -2132,3 +2132,17 @@ CREATE INDEX IF NOT EXISTS idx_sec_gates_proposal ON sec_regression_gates(propos
 -- proposal's current (editable) text, and a version diff compares the exact
 -- bytes that were signed.
 ALTER TABLE sec_release_packages ADD COLUMN IF NOT EXISTS payload JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+-- Signing-key rotations are append-only evidence: a release signed by a key
+-- that is no longer current must still be explainable from this log.
+CREATE TABLE IF NOT EXISTS sec_release_key_rotations (
+    id                  BIGSERIAL PRIMARY KEY,
+    tenant_id           TEXT NOT NULL DEFAULT 'default',
+    previous_public_key TEXT NOT NULL,
+    current_public_key  TEXT NOT NULL,
+    next_public_key     TEXT NOT NULL,
+    rotated_by          TEXT NOT NULL DEFAULT '',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sec_key_rotations_time
+    ON sec_release_key_rotations(tenant_id, id DESC);
