@@ -32,36 +32,44 @@ func (s *Server) pullSecuritySource(ctx context.Context, src *db.SecuritySource,
 	if err != nil {
 		return nil, err
 	}
-	res, err := intel.Fetch(ctx, src.SourceType, src.SourceURI, src.DefaultFormat)
+	var since time.Time
+	if src.CursorAt != nil {
+		since = *src.CursorAt
+	}
+	res, err := intel.FetchWithOptions(ctx, src.SourceType, src.SourceURI, src.DefaultFormat, intel.FetchOptions{Since: since})
 	if err != nil {
 		_ = pg.FinishSourceSyncRun(run.ID, "failed", 0, 0, err.Error())
 		return nil, err
 	}
 
 	imported, rejected := 0, 0
-	switch res.Format {
-	case "stix":
-		out, importErr := pg.ImportStixBundle(src.ID, &run.ID, string(res.Body), actor)
-		if importErr != nil {
-			_ = pg.FinishSourceSyncRun(run.ID, "failed", 0, 0, importErr.Error())
-			return nil, importErr
+	if res.Empty {
+		// Incremental pull with no new objects: success, zero imports.
+	} else {
+		switch res.Format {
+		case "stix":
+			out, importErr := pg.ImportStixBundle(src.ID, &run.ID, string(res.Body), actor)
+			if importErr != nil {
+				_ = pg.FinishSourceSyncRun(run.ID, "failed", 0, 0, importErr.Error())
+				return nil, importErr
+			}
+			imported, rejected = out.Accepted, out.Rejected
+		case "sigma", "yara", "suricata":
+			out, importErr := pg.ImportRuleDocuments(src.ID, &run.ID, res.Format, string(res.Body), actor)
+			if importErr != nil {
+				_ = pg.FinishSourceSyncRun(run.ID, "failed", 0, 0, importErr.Error())
+				return nil, importErr
+			}
+			imported = len(out.Imports) - out.Rejected
+			if imported < 0 {
+				imported = 0
+			}
+			rejected = out.Rejected
+		default:
+			err = fmt.Errorf("unsupported feed format %q", res.Format)
+			_ = pg.FinishSourceSyncRun(run.ID, "failed", 0, 0, err.Error())
+			return nil, err
 		}
-		imported, rejected = out.Accepted, out.Rejected
-	case "sigma", "yara", "suricata":
-		out, importErr := pg.ImportRuleDocuments(src.ID, &run.ID, res.Format, string(res.Body), actor)
-		if importErr != nil {
-			_ = pg.FinishSourceSyncRun(run.ID, "failed", 0, 0, importErr.Error())
-			return nil, importErr
-		}
-		imported = len(out.Imports) - out.Rejected
-		if imported < 0 {
-			imported = 0
-		}
-		rejected = out.Rejected
-	default:
-		err = fmt.Errorf("unsupported feed format %q", res.Format)
-		_ = pg.FinishSourceSyncRun(run.ID, "failed", 0, 0, err.Error())
-		return nil, err
 	}
 
 	status := "succeeded"
@@ -73,6 +81,11 @@ func (s *Server) pullSecuritySource(ctx context.Context, src *db.SecuritySource,
 	}
 	if err := pg.FinishSourceSyncRun(run.ID, status, imported, rejected, ""); err != nil {
 		return nil, err
+	}
+	if src.SourceType == "taxii" && (status == "succeeded" || status == "partial") {
+		if err := pg.UpdateSecuritySourceCursor(src.ID, run.StartedAt); err != nil {
+			log.Printf("[intel] advance cursor for source %d: %v", src.ID, err)
+		}
 	}
 	return map[string]any{
 		"run_id": run.ID, "status": status, "format": res.Format,
@@ -111,7 +124,7 @@ func (s *Server) secUpdateSourceSchedule(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, 200, src)
 }
 
-// StartIntelScheduler runs due http/taxii sources on their configured cadence.
+// StartIntelScheduler runs due http/taxii/file sources on their configured cadence.
 // It is started by the process entrypoint, not by New, so unit tests that build
 // a Server never spawn a background network loop.
 func (s *Server) StartIntelScheduler(ctx context.Context) {

@@ -1779,6 +1779,8 @@ ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS sync_interval_seconds INTEGER N
 ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS last_synced_at TIMESTAMPTZ;
 ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS last_sync_status TEXT NOT NULL DEFAULT '';
 ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS last_sync_error TEXT NOT NULL DEFAULT '';
+-- 增量游标:TAXII 拉取成功后写入本次 run 的开始时间,下次作为 added_after。
+ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS cursor_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS sec_source_sync_runs (
     id          BIGSERIAL PRIMARY KEY,

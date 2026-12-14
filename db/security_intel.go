@@ -104,6 +104,7 @@ type SecuritySource struct {
 	LastSyncedAt        *time.Time `json:"last_synced_at"`
 	LastSyncStatus      string     `json:"last_sync_status"`
 	LastSyncError       string     `json:"last_sync_error"`
+	CursorAt            *time.Time `json:"cursor_at"`
 	CreatedAt           time.Time  `json:"created_at"`
 	UpdatedAt           time.Time  `json:"updated_at"`
 }
@@ -194,14 +195,14 @@ func validateSecuritySource(in *SecuritySourceInput) error {
 
 const securitySourceCols = `id, name, source_type, source_uri, license, license_url,
        trust_level, enabled, notes, default_format, sync_interval_seconds,
-       last_synced_at, last_sync_status, last_sync_error, created_at, updated_at`
+       last_synced_at, last_sync_status, last_sync_error, cursor_at, created_at, updated_at`
 
 func scanSecuritySource(row interface{ Scan(...any) error }) (SecuritySource, error) {
 	var s SecuritySource
 	err := row.Scan(&s.ID, &s.Name, &s.SourceType, &s.SourceURI, &s.License,
 		&s.LicenseURL, &s.TrustLevel, &s.Enabled, &s.Notes, &s.DefaultFormat,
 		&s.SyncIntervalSeconds, &s.LastSyncedAt, &s.LastSyncStatus, &s.LastSyncError,
-		&s.CreatedAt, &s.UpdatedAt)
+		&s.CursorAt, &s.CreatedAt, &s.UpdatedAt)
 	return s, err
 }
 
@@ -308,6 +309,25 @@ RETURNING `+securitySourceCols, DefaultTenant, id, intervalSeconds, defaultForma
 		return nil, err
 	}
 	return &s, nil
+}
+
+// UpdateSecuritySourceCursor advances the incremental pull cursor. Callers pass
+// the sync run's start time, not its finish time, so objects added while the
+// pull was running are still fetched next round.
+func (d *DB) UpdateSecuritySourceCursor(id int64, at time.Time) error {
+	res, err := d.Exec(`UPDATE sec_sources SET cursor_at=$3 WHERE tenant_id=$1 AND id=$2`,
+		DefaultTenant, id, at.UTC())
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrSecuritySourceNotFound
+	}
+	return nil
 }
 
 // ListDueSecuritySources returns enabled pull sources whose next scheduled run

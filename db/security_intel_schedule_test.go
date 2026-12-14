@@ -48,6 +48,10 @@ func TestSecuritySourceScheduleAndDueList(t *testing.T) {
 	if err := d.FinishSourceSyncRun(run.ID, "succeeded", 1, 0, ""); err != nil {
 		t.Fatal(err)
 	}
+	cursor := time.Now().UTC().Truncate(time.Second)
+	if err := d.UpdateSecuritySourceCursor(src.ID, cursor); err != nil {
+		t.Fatal(err)
+	}
 	due, err = d.ListDueSecuritySources(time.Now())
 	if err != nil {
 		t.Fatal(err)
@@ -56,7 +60,8 @@ func TestSecuritySourceScheduleAndDueList(t *testing.T) {
 		t.Fatalf("just-synced source is still due: %+v", due)
 	}
 	updated, err := d.GetSecuritySource(src.ID)
-	if err != nil || updated == nil || updated.LastSyncStatus != "succeeded" || updated.LastSyncedAt == nil {
+	if err != nil || updated == nil || updated.LastSyncStatus != "succeeded" || updated.LastSyncedAt == nil ||
+		updated.CursorAt == nil || !updated.CursorAt.Equal(cursor) {
 		t.Fatalf("source after sync = %+v err=%v", updated, err)
 	}
 

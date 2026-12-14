@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDetectFormat(t *testing.T) {
@@ -27,6 +28,7 @@ func TestDetectFormat(t *testing.T) {
 
 func TestFetchHTTPAndTaxii(t *testing.T) {
 	var taxiiPages int
+	var addedAfter string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/sigma":
@@ -35,6 +37,7 @@ func TestFetchHTTPAndTaxii(t *testing.T) {
 			_, _ = w.Write([]byte(`{"type":"bundle","objects":[{"type":"indicator","id":"indicator--aaaaaaaa-2222-3333-4444-555555555555","pattern":"[ipv4-addr:value = '198.51.100.9']","valid_from":"2026-01-02T03:04:05Z"}]}`))
 		case "/taxii":
 			taxiiPages++
+			addedAfter = r.URL.Query().Get("added_after")
 			if r.URL.Query().Get("next") == "p2" {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"objects": []map[string]any{{"type": "indicator", "id": "indicator--bbbbbbbb-2222-3333-4444-555555555555"}},
@@ -47,6 +50,9 @@ func TestFetchHTTPAndTaxii(t *testing.T) {
 				"more":    true,
 				"next":    "p2",
 			})
+		case "/taxii-empty":
+			addedAfter = r.URL.Query().Get("added_after")
+			_ = json.NewEncoder(w).Encode(map[string]any{"objects": []any{}, "more": false})
 		default:
 			http.NotFound(w, r)
 		}
@@ -74,6 +80,18 @@ func TestFetchHTTPAndTaxii(t *testing.T) {
 	}
 	if err := json.Unmarshal(taxii.Body, &bundle); err != nil || bundle.Type != "bundle" || len(bundle.Objects) != 2 {
 		t.Fatalf("taxii bundle = %s err=%v", taxii.Body, err)
+	}
+
+	since := time.Date(2026, 12, 1, 2, 3, 4, 0, time.UTC)
+	if _, err := FetchWithOptions(context.Background(), "taxii", srv.URL+"/taxii", "auto", FetchOptions{Since: since}); err != nil {
+		t.Fatal(err)
+	}
+	if addedAfter != "2026-12-01T02:03:04Z" {
+		t.Fatalf("added_after = %q", addedAfter)
+	}
+	empty, err := FetchWithOptions(context.Background(), "taxii", srv.URL+"/taxii-empty", "auto", FetchOptions{Since: since})
+	if err != nil || !empty.Empty {
+		t.Fatalf("empty incremental pull = %+v err=%v", empty, err)
 	}
 }
 

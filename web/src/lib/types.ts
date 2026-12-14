@@ -2036,6 +2036,7 @@ export interface SecuritySource {
   last_synced_at: string | null;
   last_sync_status: "" | "succeeded" | "failed" | "partial";
   last_sync_error: string;
+  cursor_at: string | null;
   created_at: string;
   updated_at: string;
 }

@@ -14,6 +14,7 @@ func TestSecurityIntelPullHTTPAndTaxii(t *testing.T) {
 	pg := s.m.pg
 	stamp := time.Now().UnixNano()
 	ip := fmt.Sprintf("198.51.100.%d", stamp%200+1)
+	var taxiiSince string
 
 	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -30,15 +31,17 @@ detection:
   condition: selection
 `, stamp, stamp, stamp)
 		case "/taxii":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"objects": []map[string]any{{
-					"type": "indicator", "spec_version": "2.1",
-					"id":         "indicator--aaaaaaaa-2222-3333-4444-555555555555",
-					"pattern":    fmt.Sprintf("[ipv4-addr:value = '%s']", ip),
-					"valid_from": "2026-01-02T03:04:05Z",
-				}},
-				"more": false,
-			})
+			taxiiSince = r.URL.Query().Get("added_after")
+			objects := []map[string]any{{
+				"type": "indicator", "spec_version": "2.1",
+				"id":         "indicator--aaaaaaaa-2222-3333-4444-555555555555",
+				"pattern":    fmt.Sprintf("[ipv4-addr:value = '%s']", ip),
+				"valid_from": "2026-01-02T03:04:05Z",
+			}}
+			if taxiiSince != "" {
+				objects = []map[string]any{}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"objects": objects, "more": false})
 		default:
 			http.NotFound(w, r)
 		}
@@ -99,6 +102,7 @@ detection:
 			ID             int64  `json:"id"`
 			LastSyncStatus string `json:"last_sync_status"`
 			LastSyncedAt   string `json:"last_synced_at"`
+			CursorAt       string `json:"cursor_at"`
 			DefaultFormat  string `json:"default_format"`
 		} `json:"sources"`
 	}
@@ -140,6 +144,31 @@ detection:
 	}
 	if pull.Status != "succeeded" || pull.Format != "stix" || pull.Imported != 1 {
 		t.Fatalf("taxii pull = %+v", pull)
+	}
+	w = request(http.MethodGet, "/api/v1/security/sources", "")
+	if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	var taxiiCursorSet bool
+	for _, src := range list.Sources {
+		if src.ID == taxiiID {
+			taxiiCursorSet = src.CursorAt != ""
+		}
+	}
+	if !taxiiCursorSet {
+		t.Fatalf("taxii cursor not stored: %+v", list.Sources)
+	}
+	// The first pull stores a cursor; the second sends added_after and treats an
+	// empty incremental page as success with zero imports.
+	w = request(http.MethodPost, fmt.Sprintf("/api/v1/security/sources/%d/sync", taxiiID), `{}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("taxii incremental sync status=%d body=%s", w.Code, w.Body)
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &pull); err != nil {
+		t.Fatal(err)
+	}
+	if pull.Status != "succeeded" || pull.Imported != 0 || taxiiSince == "" {
+		t.Fatalf("taxii incremental pull = %+v since=%q", pull, taxiiSince)
 	}
 
 	// A manual source has nothing to fetch: the API must say so, not create a run.

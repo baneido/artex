@@ -42,7 +42,7 @@ $ cd web && npm run build:static                  # 生成 /system/threat-intel
 
 ## 已知限制
 
-1. **拉取范围**：`/sources/{id}/sync` 既接受操作者提供的文档批次，也能主动拉取 `http`、`taxii`、`file` 源；`git` 源仍只接受上传，不做仓库克隆。TAXII 需要填 collection 的 `objects` 端点，按 `more`/`next` 分页，但不持久化增量游标，每次从第一页拉取。任务书"不得自动执行导入仓库中的脚本"仍然成立：拉回来的内容只进隔离区，不会被执行。
+1. **拉取范围**：`/sources/{id}/sync` 既接受操作者提供的文档批次，也能主动拉取 `http`、`taxii`、`file` 源；`git` 源仍只接受上传，不做仓库克隆。TAXII 需要填 collection 的 `objects` 端点，按 `more`/`next` 分页；每次成功/部分成功后把本次 run 的开始时间写为 `cursor_at`，下一次作为 `added_after`，因此常规同步只拉增量（空页=成功、导入 0）。任务书"不得自动执行导入仓库中的脚本"仍然成立：拉回来的内容只进隔离区，不会被执行。
 2. **规则格式**：Sigma、YARA、Suricata 的解析与隔离导入已支持（`security/intel/yara.go`、
    `security/intel/suricata.go`）。YARA/Suricata 仅作为规则资产登记，**没有执行引擎**；
    TAXII 拉取未实现。STIX 中的 `indicator` 只抽取

@@ -27,6 +27,16 @@ type FetchResult struct {
 	Body        []byte
 	Format      string
 	ContentType string
+	// Empty is true when an incremental TAXII pull had no new objects. That is a
+	// successful sync with zero imports, not a parse error.
+	Empty bool
+}
+
+// FetchOptions carries per-run state. Since is the previous successful pull's
+// start time; TAXII maps it to added_after, so a normal run fetches increments
+// instead of the whole collection.
+type FetchOptions struct {
+	Since time.Time
 }
 
 var fetchClient = &http.Client{
@@ -47,6 +57,10 @@ var fetchClient = &http.Client{
 // TAXII responses are wrapped into a STIX bundle so the same object-level
 // validator handles both paths.
 func Fetch(ctx context.Context, sourceType, uri, formatHint string) (*FetchResult, error) {
+	return FetchWithOptions(ctx, sourceType, uri, formatHint, FetchOptions{})
+}
+
+func FetchWithOptions(ctx context.Context, sourceType, uri, formatHint string, opts FetchOptions) (*FetchResult, error) {
 	formatHint = strings.ToLower(strings.TrimSpace(formatHint))
 	if formatHint == "" {
 		formatHint = "auto"
@@ -62,9 +76,12 @@ func Fetch(ctx context.Context, sourceType, uri, formatHint string) (*FetchResul
 	case "http":
 		body, contentType, err = fetchHTTP(ctx, uri, "")
 	case "taxii":
-		body, err = fetchTaxii(ctx, uri)
+		body, err = fetchTaxii(ctx, uri, opts.Since)
 		if err == nil {
 			formatHint = "stix"
+			if len(body) == 0 {
+				return &FetchResult{Format: "stix", Empty: true}, nil
+			}
 		}
 	default:
 		return nil, fmt.Errorf("source type %q cannot be pulled; upload documents instead", sourceType)
@@ -135,7 +152,7 @@ type taxiiEnvelope struct {
 	Next    string            `json:"next"`
 }
 
-func fetchTaxii(ctx context.Context, rawURL string) ([]byte, error) {
+func fetchTaxii(ctx context.Context, rawURL string, since time.Time) ([]byte, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("TAXII URL must be absolute http(s)")
@@ -144,11 +161,14 @@ func fetchTaxii(ctx context.Context, rawURL string) ([]byte, error) {
 	next := ""
 	for page := 0; page < maxTaxiiPages; page++ {
 		pageURL := *u
-		if next != "" {
-			q := pageURL.Query()
-			q.Set("next", next)
-			pageURL.RawQuery = q.Encode()
+		q := pageURL.Query()
+		if !since.IsZero() {
+			q.Set("added_after", since.UTC().Format(time.RFC3339))
 		}
+		if next != "" {
+			q.Set("next", next)
+		}
+		pageURL.RawQuery = q.Encode()
 		body, _, err := fetchHTTP(ctx, pageURL.String(), "application/taxii+json;version=2.1")
 		if err != nil {
 			return nil, err
@@ -167,7 +187,7 @@ func fetchTaxii(ctx context.Context, rawURL string) ([]byte, error) {
 		next = env.Next
 	}
 	if len(objects) == 0 {
-		return nil, errors.New("TAXII response contains no objects")
+		return nil, nil
 	}
 	bundle, err := json.Marshal(map[string]any{"type": "bundle", "objects": objects})
 	if err != nil {
