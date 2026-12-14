@@ -1751,7 +1751,7 @@ CREATE TABLE IF NOT EXISTS sec_sources (
     id          BIGSERIAL PRIMARY KEY,
     tenant_id   TEXT NOT NULL DEFAULT 'default',
     name        TEXT NOT NULL,
-    source_type TEXT NOT NULL CHECK (source_type IN ('git','http','file','manual')),
+    source_type TEXT NOT NULL CHECK (source_type IN ('git','http','file','manual','taxii')),
     source_uri  TEXT NOT NULL DEFAULT '',
     license     TEXT NOT NULL DEFAULT '',
     license_url TEXT NOT NULL DEFAULT '',
@@ -1766,6 +1766,19 @@ CREATE TABLE IF NOT EXISTS sec_sources (
 DROP TRIGGER IF EXISTS trg_sec_sources_upd ON sec_sources;
 CREATE TRIGGER trg_sec_sources_upd BEFORE UPDATE ON sec_sources
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+-- 补旧库:TAXII 2.1 源类型。内联 CHECK 的自动约束名固定为 sec_sources_source_type_check。
+DO $$
+BEGIN
+    ALTER TABLE sec_sources DROP CONSTRAINT IF EXISTS sec_sources_source_type_check;
+    ALTER TABLE sec_sources ADD CONSTRAINT sec_sources_source_type_check
+        CHECK (source_type IN ('git','http','file','manual','taxii'));
+END $$;
+-- 自动同步:0=关闭;>0=每隔 N 秒由调度器拉取一次(http/taxii)。
+ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS default_format TEXT NOT NULL DEFAULT 'auto';
+ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS sync_interval_seconds INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS last_synced_at TIMESTAMPTZ;
+ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS last_sync_status TEXT NOT NULL DEFAULT '';
+ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS last_sync_error TEXT NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS sec_source_sync_runs (
     id          BIGSERIAL PRIMARY KEY,
@@ -1778,8 +1791,11 @@ CREATE TABLE IF NOT EXISTS sec_source_sync_runs (
     imported    INTEGER NOT NULL DEFAULT 0,
     rejected    INTEGER NOT NULL DEFAULT 0,
     error       TEXT NOT NULL DEFAULT '',
-    actor       TEXT NOT NULL DEFAULT ''
+    actor       TEXT NOT NULL DEFAULT '',
+    -- manual / schedule
+    trigger     TEXT NOT NULL DEFAULT 'manual'
 );
+ALTER TABLE sec_source_sync_runs ADD COLUMN IF NOT EXISTS trigger TEXT NOT NULL DEFAULT 'manual';
 CREATE INDEX IF NOT EXISTS idx_sec_sync_runs_source
     ON sec_source_sync_runs(source_id, id DESC);
 

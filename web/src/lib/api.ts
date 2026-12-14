@@ -1878,13 +1878,19 @@ export const api = {
     trust_level?: SecuritySource["trust_level"];
     enabled?: boolean;
     notes?: string;
+    default_format?: SecuritySource["default_format"];
+    sync_interval_seconds?: number;
   }) => post<SecuritySource>("/v1/security/sources", input),
   setSecuritySourceEnabled: (id: number, enabled: boolean) =>
     post<SecuritySource>(`/v1/security/sources/${id}/enabled`, { enabled }),
+  updateSecuritySourceSchedule: (
+    id: number,
+    input: { sync_interval_seconds: number; default_format: SecuritySource["default_format"] },
+  ) => post<SecuritySource>(`/v1/security/sources/${id}/schedule`, input),
   securitySyncRuns: (id: number) =>
     get<{ runs: SourceSyncRun[] }>(`/v1/security/sources/${id}/sync-runs`).then((r) => arr(r.runs)),
-  securitySyncSource: (id: number, documents: string[]) =>
-    post<{ run_id: number; status: string; imported: number; rejected: number; error: string }>(
+  securitySyncSource: (id: number, documents: string[] = []) =>
+    post<{ run_id: number; status: string; format?: string; imported: number; rejected: number; error?: string }>(
       `/v1/security/sources/${id}/sync`,
       { documents },
     ),

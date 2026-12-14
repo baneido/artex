@@ -1187,6 +1187,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/security/sources", s.secListSources)
 	mux.HandleFunc("POST /api/v1/security/sources", s.secCreateSource)
 	mux.HandleFunc("POST /api/v1/security/sources/{id}/enabled", s.secSetSourceEnabled)
+	mux.HandleFunc("POST /api/v1/security/sources/{id}/schedule", s.secUpdateSourceSchedule)
 	mux.HandleFunc("POST /api/v1/security/sources/{id}/sync", s.secSyncSource)
 	mux.HandleFunc("GET /api/v1/security/sources/{id}/sync-runs", s.secListSyncRuns)
 	mux.HandleFunc("GET /api/v1/security/imports", s.secListImports)

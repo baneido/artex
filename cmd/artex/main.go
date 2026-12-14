@@ -135,6 +135,7 @@ func run() int {
 	log.Printf("[config] tool resource limits: %s", toolguard.FromEnv().Summary())
 	srv := server.New(ctx, mgr, skillDir, *dataDir, config.BaseDir())
 	defer srv.Close()
+	go srv.StartIntelScheduler(ctx)
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),

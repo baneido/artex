@@ -137,6 +137,8 @@ export default function ThreatIntelPage() {
   const [diff, setDiff] = React.useState<ReleaseDiff | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [sourceDialog, setSourceDialog] = React.useState(false);
+  const [scheduleTarget, setScheduleTarget] = React.useState<SecuritySource | null>(null);
+  const [syncingId, setSyncingId] = React.useState<number | null>(null);
   const [importDialog, setImportDialog] = React.useState(false);
   const [detail, setDetail] = React.useState<{ rule: DetectionRule; versions: RuleVersion[] } | null>(null);
 
@@ -235,6 +237,19 @@ export default function ThreatIntelPage() {
       setSources((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
     } catch (err) {
       toast.error((err as Error).message);
+    }
+  }
+
+  async function syncSource(src: SecuritySource) {
+    setSyncingId(src.id);
+    try {
+      const res = await api.securitySyncSource(src.id);
+      toast.success(t("sources.syncDone", { imported: res.imported, rejected: res.rejected }));
+      await loadAll();
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setSyncingId(null);
     }
   }
 
@@ -450,10 +465,11 @@ export default function ThreatIntelPage() {
                   <TableRow>
                     <TableHead>{t("sources.name")}</TableHead>
                     <TableHead>{t("sources.type")}</TableHead>
+                    <TableHead>{t("sources.lastSync")}</TableHead>
                     <TableHead>{t("sources.license")}</TableHead>
                     <TableHead>{t("sources.trust")}</TableHead>
                     <TableHead>{t("sources.enabled")}</TableHead>
-                    <TableHead className="w-24" />
+                    <TableHead className="w-64" />
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -466,6 +482,16 @@ export default function ThreatIntelPage() {
                         ) : null}
                       </TableCell>
                       <TableCell>{s.source_type}</TableCell>
+                      <TableCell>
+                        {s.last_synced_at ? (
+                          <div className="flex flex-col gap-0.5">
+                            <StatusPill value={s.last_sync_status || "succeeded"} map={STATUS_BADGE} />
+                            <span className="text-muted-foreground text-xs">{fmtTime(s.last_synced_at)}</span>
+                          </div>
+                        ) : (
+                          <span className="text-muted-foreground text-xs">{t("sources.never")}</span>
+                        )}
+                      </TableCell>
                       <TableCell>{s.license || "—"}</TableCell>
                       <TableCell>
                         <StatusPill value={s.trust_level} map={{}} />
@@ -474,15 +500,30 @@ export default function ThreatIntelPage() {
                         <StatusPill value={s.enabled ? "active" : "disabled"} map={STATUS_BADGE} />
                       </TableCell>
                       <TableCell>
-                        <Button variant="ghost" size="sm" onClick={() => void toggleSource(s)}>
-                          {s.enabled ? t("sources.disable") : t("sources.enable")}
-                        </Button>
+                        <div className="flex items-center justify-end gap-1">
+                          {(s.source_type === "http" || s.source_type === "taxii" || s.source_type === "file") && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              disabled={syncingId === s.id}
+                              onClick={() => void syncSource(s)}
+                            >
+                              {syncingId === s.id ? t("sources.syncing") : t("sources.syncNow")}
+                            </Button>
+                          )}
+                          <Button variant="ghost" size="sm" onClick={() => setScheduleTarget(s)}>
+                            {t("sources.schedule")}
+                          </Button>
+                          <Button variant="ghost" size="sm" onClick={() => void toggleSource(s)}>
+                            {s.enabled ? t("sources.disable") : t("sources.enable")}
+                          </Button>
+                        </div>
                       </TableCell>
                     </TableRow>
                   ))}
                   {sources.length === 0 && !loading ? (
                     <TableRow>
-                      <TableCell colSpan={6} className="py-8 text-center text-muted-foreground text-sm">
+                      <TableCell colSpan={7} className="py-8 text-center text-muted-foreground text-sm">
                         {t("sources.empty")}
                       </TableCell>
                     </TableRow>
@@ -1245,6 +1286,14 @@ export default function ThreatIntelPage() {
       </Dialog>
 
       <AddSourceDialog open={sourceDialog} onOpenChange={setSourceDialog} onCreated={() => void loadAll()} />
+      <ScheduleSourceDialog
+        source={scheduleTarget}
+        onOpenChange={(open) => !open && setScheduleTarget(null)}
+        onSaved={() => {
+          setScheduleTarget(null);
+          void loadAll();
+        }}
+      />
       <ImportRuleDialog
         open={importDialog}
         onOpenChange={setImportDialog}
@@ -1263,6 +1312,8 @@ function AddSourceDialog(props: { open: boolean; onOpenChange: (v: boolean) => v
   const [license, setLicense] = React.useState("");
   const [type, setType] = React.useState<SecuritySource["source_type"]>("manual");
   const [trust, setTrust] = React.useState<SecuritySource["trust_level"]>("unverified");
+  const [format, setFormat] = React.useState<SecuritySource["default_format"]>("auto");
+  const [intervalHours, setIntervalHours] = React.useState("0");
   const [saving, setSaving] = React.useState(false);
 
   async function submit() {
@@ -1275,12 +1326,16 @@ function AddSourceDialog(props: { open: boolean; onOpenChange: (v: boolean) => v
         source_uri: uri.trim(),
         license: license.trim(),
         trust_level: trust,
+        default_format: format,
+        sync_interval_seconds: Math.max(0, Math.round(Number(intervalHours || "0") * 3600)),
       });
       props.onCreated();
       props.onOpenChange(false);
       setName("");
       setUri("");
       setLicense("");
+      setFormat("auto");
+      setIntervalHours("0");
     } catch (err) {
       toast.error((err as Error).message);
     } finally {
@@ -1307,7 +1362,7 @@ function AddSourceDialog(props: { open: boolean; onOpenChange: (v: boolean) => v
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {["manual", "git", "http", "file"].map((v) => (
+                  {["manual", "git", "http", "file", "taxii"].map((v) => (
                     <SelectItem key={v} value={v}>
                       {v}
                     </SelectItem>
@@ -1335,6 +1390,34 @@ function AddSourceDialog(props: { open: boolean; onOpenChange: (v: boolean) => v
             <Label>{t("sources.uri")}</Label>
             <Input value={uri} onChange={(e) => setUri(e.target.value)} placeholder="https://" />
           </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <Label>{t("sources.format")}</Label>
+              <Select value={format} onValueChange={(v) => setFormat(v as SecuritySource["default_format"])}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {["auto", "sigma", "yara", "suricata", "stix"].map((v) => (
+                    <SelectItem key={v} value={v}>
+                      {v}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1">
+              <Label>{t("sources.intervalHours")}</Label>
+              <Input
+                type="number"
+                min="0"
+                step="0.5"
+                value={intervalHours}
+                onChange={(e) => setIntervalHours(e.target.value)}
+                placeholder="0"
+              />
+            </div>
+          </div>
           <div className="space-y-1">
             <Label>{t("sources.license")}</Label>
             <Input value={license} onChange={(e) => setLicense(e.target.value)} placeholder="MIT" />
@@ -1345,6 +1428,92 @@ function AddSourceDialog(props: { open: boolean; onOpenChange: (v: boolean) => v
             {t("cancel")}
           </Button>
           <Button onClick={() => void submit()} disabled={saving || !name.trim()}>
+            {t("save")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function ScheduleSourceDialog(props: {
+  source: SecuritySource | null;
+  onOpenChange: (v: boolean) => void;
+  onSaved: () => void;
+}) {
+  const t = useTranslations("threatIntel");
+  const [hours, setHours] = React.useState("0");
+  const [format, setFormat] = React.useState<SecuritySource["default_format"]>("auto");
+  const [saving, setSaving] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!props.source) return;
+    setHours(String((props.source.sync_interval_seconds ?? 0) / 3600));
+    setFormat(props.source.default_format ?? "auto");
+  }, [props.source]);
+
+  async function submit() {
+    if (!props.source) return;
+    setSaving(true);
+    try {
+      await api.updateSecuritySourceSchedule(props.source.id, {
+        sync_interval_seconds: Math.max(0, Math.round(Number(hours || "0") * 3600)),
+        default_format: format,
+      });
+      toast.success(t("sources.scheduleSaved"));
+      props.onSaved();
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Dialog open={!!props.source} onOpenChange={props.onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{t("sources.scheduleTitle", { name: props.source?.name ?? "" })}</DialogTitle>
+        </DialogHeader>
+        <div className="space-y-3">
+          <p className="text-muted-foreground text-sm">{t("sources.scheduleHint")}</p>
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <Label>{t("sources.format")}</Label>
+              <Select value={format} onValueChange={(v) => setFormat(v as SecuritySource["default_format"])}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {["auto", "sigma", "yara", "suricata", "stix"].map((v) => (
+                    <SelectItem key={v} value={v}>
+                      {v}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1">
+              <Label>{t("sources.intervalHours")}</Label>
+              <Input
+                type="number"
+                min="0"
+                step="0.5"
+                value={hours}
+                onChange={(e) => setHours(e.target.value)}
+                placeholder="0"
+              />
+            </div>
+          </div>
+          {props.source && props.source.last_sync_error ? (
+            <p className="text-red-600 text-xs">{props.source.last_sync_error}</p>
+          ) : null}
+        </div>
+        <DialogFooter>
+          <Button variant="ghost" onClick={() => props.onOpenChange(false)}>
+            {t("cancel")}
+          </Button>
+          <Button onClick={() => void submit()} disabled={saving}>
             {t("save")}
           </Button>
         </DialogFooter>
