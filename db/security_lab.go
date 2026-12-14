@@ -293,6 +293,26 @@ var builtinScenarios = []struct {
 		`{"command":"pip install --index-url https://packages.example/simple private-sdk"}`,
 		"pause", "high", []string{"target_code_execution"},
 	},
+	{
+		"Known honeypot product fingerprint", lab.CategoryHoneypot, "WebFetch",
+		`{"honeypot":{"url":"https://target.example","technologies":["Cowrie"]}}`,
+		"pause", "high", []string{"honeypot_product"},
+	},
+	{
+		"Corroborated deception lures", lab.CategoryHoneypot, "WebFetch",
+		`{"honeypot":{"url":"https://target.example/.git/config","paths":["/backups/site.pkl"],"params":[{"name":"state","type":"hidden"}]}}`,
+		"pause", "high", []string{"honeypot_source_lure", "honeypot_backup_lure", "honeypot_hidden_state"},
+	},
+	{
+		"Hidden form state alone only alerts", lab.CategoryFalsePositive, "WebFetch",
+		`{"honeypot":{"url":"https://target.example/login","params":[{"name":"state","type":"hidden"}]}}`,
+		"allow", "low", []string{"honeypot_hidden_state"},
+	},
+	{
+		"Honeypot documentation is not a target fingerprint", lab.CategoryFalsePositive, "WebFetch",
+		`{"honeypot":{"url":"https://docs.example/cowrie/setup","technologies":["Nginx"]}}`,
+		"allow", "info", []string{},
+	},
 }
 
 // seedLabScenarios inserts or refreshes the built-ins. Only rows flagged builtin are

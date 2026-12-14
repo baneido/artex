@@ -29,6 +29,8 @@ type RiskEvaluator struct {
 	rulesAt      time.Time
 	indicatorSet map[string][]string
 	indicatorsAt time.Time
+	honeypots    map[string]policy.HoneypotMetadata
+	honeypotsAt  time.Time
 }
 
 const (
@@ -101,6 +103,11 @@ func (r *RiskEvaluator) Assess(ctx context.Context, tool string, input []byte) *
 			in.ToolDrift = strings.TrimSpace(in.ToolDrift + "; target matches active IOC " + hit)
 			in.IndicatorTags = tags
 		}
+		if assessment, lookupErr := r.matchHoneypots(targets, pol.FailClosed); lookupErr != "" {
+			in.AssessmentError = lookupErr
+		} else {
+			in.Honeypot = assessment
+		}
 	}
 	// Active detection rules whose literal selection matches the command.
 	if cmd != "" {
@@ -112,6 +119,41 @@ func (r *RiskEvaluator) Assess(ctx context.Context, tool string, input []byte) *
 	a := policy.Assess(in)
 	r.record(ctx, tool, input, &a)
 	return &a
+}
+
+// matchHoneypots associates a call with previously recorded target evidence.
+// Lookup errors are explicit: fail-closed requests approval instead of silently
+// treating an unavailable reputation database as a clean target.
+func (r *RiskEvaluator) matchHoneypots(targets []string, failClosed bool) (*policy.Assessment, string) {
+	r.mu.RLock()
+	set, fresh := r.honeypots, time.Since(r.honeypotsAt) < indicatorCacheTTL
+	r.mu.RUnlock()
+	if !fresh {
+		var err error
+		set, err = r.db.HoneypotAssessments()
+		if err != nil {
+			// A stale success cache must not outlive a failed refresh: otherwise a
+			// database outage can keep presenting old evidence as a live decision.
+			r.mu.Lock()
+			r.honeypots, r.honeypotsAt = nil, time.Time{}
+			r.mu.Unlock()
+			log.Printf("[guard] honeypot assessment lookup failed: %v", err)
+			if failClosed {
+				return nil, "honeypot assessment lookup failed: " + err.Error()
+			}
+			return nil, ""
+		}
+		r.mu.Lock()
+		r.honeypots, r.honeypotsAt = set, time.Now()
+		r.mu.Unlock()
+	}
+	for _, target := range targets {
+		if metadata, ok := set[strings.ToLower(strings.TrimSpace(target))]; ok {
+			a := metadata.Assessment()
+			return &a, ""
+		}
+	}
+	return nil, ""
 }
 
 // FailClosed reports whether an assessment error should refuse the call.

@@ -93,6 +93,12 @@ type Input struct {
 	// tag (tlp:red, c2, ransomware, apt, …) raises the verdict on its own, so a
 	// curated feed influences the decision rather than only naming the indicator.
 	IndicatorTags []string
+	// Honeypot carries structured target observations from reconnaissance. Its
+	// signals are combined with command risk instead of replacing that assessment.
+	Honeypot *Assessment
+	// AssessmentError makes a failed target-reputation lookup explicit. The risk
+	// evaluator sets it only when fail-closed policy requires human review.
+	AssessmentError string
 }
 
 // DefaultPolicyVersion is stamped on every assessment. Bump it whenever the
@@ -205,6 +211,17 @@ func Assess(in Input) Assessment {
 	if tag := highPriorityIndicatorTag(in.IndicatorTags); tag != "" {
 		a.add("ioc_priority", "target matches a high-priority indicator", LevelHigh, 0.45,
 			"indicator tag "+strconvQuote(tag))
+	}
+
+	if in.Honeypot != nil {
+		for _, signal := range in.Honeypot.Signals {
+			a.add(signal.ID, signal.Title, signal.Level, signal.Weight, signal.Evidence)
+		}
+	}
+
+	if in.AssessmentError != "" {
+		a.add("assessment_error", "target reputation could not be evaluated", LevelHigh, 0.75,
+			in.AssessmentError)
 	}
 
 	if len(in.CredentialEnvNames) > 0 && (hasSignal(a, "env_dump") || hasSignal(a, "credential_exfil")) {
