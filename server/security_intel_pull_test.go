@@ -230,6 +230,14 @@ func TestSecurityIntelMispPullAndTaxiiDiscovery(t *testing.T) {
 	if !misp.AuthTokenSet || misp.SourceType != "misp" {
 		t.Fatalf("misp source = %+v", misp)
 	}
+	// The stored value must be ciphertext, not the API key.
+	var stored string
+	if err := pg.QueryRow(`SELECT auth_token FROM sec_sources WHERE id=$1`, misp.ID).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored == "misp-key-123" || !strings.HasPrefix(stored, "enc:v1:") {
+		t.Fatalf("auth token is not encrypted at rest: %q", stored)
+	}
 
 	w = request(http.MethodPost, fmt.Sprintf("/api/v1/security/sources/%d/sync", misp.ID), `{}`)
 	if w.Code != http.StatusOK {

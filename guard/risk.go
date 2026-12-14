@@ -27,7 +27,7 @@ type RiskEvaluator struct {
 	loadedAt     time.Time
 	rules        []compiledRule
 	rulesAt      time.Time
-	indicatorSet map[string]bool
+	indicatorSet map[string][]string
 	indicatorsAt time.Time
 }
 
@@ -97,8 +97,9 @@ func (r *RiskEvaluator) Assess(ctx context.Context, tool string, input []byte) *
 
 	// Indicator hits: a named IOC in the command raises the verdict.
 	if len(targets) > 0 {
-		if hit := r.matchIndicators(targets); hit != "" {
+		if hit, tags := r.matchIndicators(targets); hit != "" {
 			in.ToolDrift = strings.TrimSpace(in.ToolDrift + "; target matches active IOC " + hit)
+			in.IndicatorTags = tags
 		}
 	}
 	// Active detection rules whose literal selection matches the command.
@@ -135,14 +136,14 @@ func (r *RiskEvaluator) policySnapshot() db.RuntimePolicy {
 	return pol
 }
 
-func (r *RiskEvaluator) matchIndicators(targets []string) string {
+func (r *RiskEvaluator) matchIndicators(targets []string) (string, []string) {
 	r.mu.RLock()
 	set, fresh := r.indicatorSet, time.Since(r.indicatorsAt) < indicatorCacheTTL
 	r.mu.RUnlock()
 	if !fresh {
-		set = map[string]bool{}
+		set = map[string][]string{}
 		for _, kind := range []string{db.IndicatorDomain, db.IndicatorIPv4, db.IndicatorIPv6, db.IndicatorURL} {
-			vals, err := r.db.ActiveIndicators(kind)
+			vals, err := r.db.ActiveIndicatorsWithTags(kind)
 			if err != nil {
 				// A broken indicator lookup must not silently downgrade risk:
 				// leave the set empty and let FailClosed handle the rest.
@@ -150,7 +151,7 @@ func (r *RiskEvaluator) matchIndicators(targets []string) string {
 				continue
 			}
 			for _, v := range vals {
-				set[strings.ToLower(v)] = true
+				set[strings.ToLower(v.Value)] = v.Tags
 			}
 		}
 		r.mu.Lock()
@@ -158,11 +159,11 @@ func (r *RiskEvaluator) matchIndicators(targets []string) string {
 		r.mu.Unlock()
 	}
 	for _, t := range targets {
-		if set[strings.ToLower(t)] {
-			return t
+		if tags, ok := set[strings.ToLower(t)]; ok {
+			return t, tags
 		}
 	}
-	return ""
+	return "", nil
 }
 
 func (r *RiskEvaluator) matchRules(cmd string) string {

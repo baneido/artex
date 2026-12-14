@@ -221,13 +221,17 @@ func (d *DB) CreateSecuritySource(in SecuritySourceInput) (*SecuritySource, erro
 	if err := validateSecuritySource(&in); err != nil {
 		return nil, err
 	}
+	sealedToken, err := d.SealSecret(in.AuthToken)
+	if err != nil {
+		return nil, fmt.Errorf("encrypt auth token: %w", err)
+	}
 	s, err := scanSecuritySource(d.QueryRow(`
 INSERT INTO sec_sources(tenant_id, name, source_type, source_uri, license, license_url,
                         trust_level, enabled, notes, default_format, sync_interval_seconds, auth_token)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 RETURNING `+securitySourceCols,
 		DefaultTenant, in.Name, in.SourceType, in.SourceURI, in.License, in.LicenseURL,
-		in.TrustLevel, in.Enabled, in.Notes, in.DefaultFormat, in.SyncIntervalSeconds, in.AuthToken))
+		in.TrustLevel, in.Enabled, in.Notes, in.DefaultFormat, in.SyncIntervalSeconds, sealedToken))
 	if err != nil {
 		if isUniqueViolation(err) {
 			return nil, ErrSecuritySourceConflict
@@ -325,8 +329,12 @@ func (d *DB) UpdateSecuritySourcePull(id int64, intervalSeconds int, defaultForm
 		if src.SourceType == "misp" && token == "" {
 			return nil, fmt.Errorf("misp sources require auth_token (the MISP automation API key)")
 		}
+		sealed, err := d.SealSecret(token)
+		if err != nil {
+			return nil, fmt.Errorf("encrypt auth token: %w", err)
+		}
 		query += `, auth_token=$5`
-		args = append(args, token)
+		args = append(args, sealed)
 	}
 	query += ` WHERE tenant_id=$1 AND id=$2 RETURNING ` + securitySourceCols
 	s, err := scanSecuritySource(d.QueryRow(query, args...))
@@ -362,13 +370,20 @@ func (d *DB) UpdateSecuritySourceCursor(id int64, at time.Time) error {
 // deliberately separate from the list/get queries so an API response can never
 // leak it by accident.
 func (d *DB) SecuritySourceAuthToken(id int64) (string, error) {
-	var token string
+	var stored string
 	err := d.QueryRow(`SELECT auth_token FROM sec_sources WHERE tenant_id=$1 AND id=$2`,
-		DefaultTenant, id).Scan(&token)
+		DefaultTenant, id).Scan(&stored)
 	if err == sql.ErrNoRows {
 		return "", ErrSecuritySourceNotFound
 	}
-	return token, err
+	if err != nil {
+		return "", err
+	}
+	token, err := d.OpenSecret(stored)
+	if err != nil {
+		return "", fmt.Errorf("decrypt auth token for source %d: %w", id, err)
+	}
+	return token, nil
 }
 
 // ListDueSecuritySources returns enabled pull sources whose next scheduled run
@@ -648,14 +663,21 @@ func upsertIndicator(tx interface {
 	if validFrom.IsZero() {
 		validFrom = time.Now().UTC()
 	}
+	tags := NormalizeIndicatorTags(in.Tags)
+	tagsJSON, err := json.Marshal(tags)
+	if err != nil {
+		return err
+	}
 	_, err = tx.Exec(`
 INSERT INTO sec_threat_indicators(tenant_id, type, value, value_hash, confidence,
-                                  valid_from, valid_until, status, source_id, created_by)
-VALUES ($1,$2,$3,$4,$5,$6,$7,'active',$8,$9)
+                                  valid_from, valid_until, status, source_id, created_by, tags)
+VALUES ($1,$2,$3,$4,$5,$6,$7,'active',$8,$9,$10)
 ON CONFLICT (tenant_id, type, value_hash) DO UPDATE
    SET confidence=EXCLUDED.confidence, valid_until=EXCLUDED.valid_until,
-       status='active', source_id=COALESCE(EXCLUDED.source_id, sec_threat_indicators.source_id)`,
-		DefaultTenant, kind, value, hash, in.Confidence, validFrom, in.ValidUntil, sourceArg, actor)
+       status='active', source_id=COALESCE(EXCLUDED.source_id, sec_threat_indicators.source_id),
+       tags=(SELECT COALESCE(jsonb_agg(DISTINCT tag), '[]'::jsonb)
+             FROM jsonb_array_elements_text(sec_threat_indicators.tags || EXCLUDED.tags) AS tag)`,
+		DefaultTenant, kind, value, hash, in.Confidence, validFrom, in.ValidUntil, sourceArg, actor, string(tagsJSON))
 	return err
 }
 
@@ -1281,6 +1303,7 @@ type ThreatIndicator struct {
 	ValidUntil *time.Time `json:"valid_until"`
 	Status     string     `json:"status"`
 	SourceID   *int64     `json:"source_id"`
+	Tags       []string   `json:"tags"`
 	CreatedAt  time.Time  `json:"created_at"`
 }
 
@@ -1291,6 +1314,7 @@ type IndicatorInput struct {
 	Confidence float64
 	ValidFrom  time.Time
 	ValidUntil *time.Time
+	Tags       []string
 }
 
 // NormalizeIndicator validates an indicator and returns its canonical type and
@@ -1389,7 +1413,7 @@ func (d *DB) ListThreatIndicators(kind string, limit int) ([]*ThreatIndicator, e
 	query := `
 SELECT id, type, value, value_hash, confidence, valid_from, valid_until,
        CASE WHEN valid_until IS NOT NULL AND valid_until < now() THEN 'expired' ELSE status END,
-       source_id, created_at
+       source_id, tags, created_at
 FROM sec_threat_indicators WHERE tenant_id=$1`
 	args := []any{DefaultTenant}
 	if kind != "" {
@@ -1405,11 +1429,49 @@ FROM sec_threat_indicators WHERE tenant_id=$1`
 	out := []*ThreatIndicator{}
 	for rows.Next() {
 		var i ThreatIndicator
+		var tags []byte
 		if err := rows.Scan(&i.ID, &i.Type, &i.Value, &i.ValueHash, &i.Confidence,
-			&i.ValidFrom, &i.ValidUntil, &i.Status, &i.SourceID, &i.CreatedAt); err != nil {
+			&i.ValidFrom, &i.ValidUntil, &i.Status, &i.SourceID, &tags, &i.CreatedAt); err != nil {
 			return nil, err
 		}
+		i.Tags = decodeStringArray(tags)
 		out = append(out, &i)
 	}
 	return out, rows.Err()
+}
+
+// NormalizeIndicatorTags trims, lowercases, deduplicates and bounds IOC tags so
+// a hostile feed cannot grow the column without limit.
+func NormalizeIndicatorTags(tags []string) []string {
+	if len(tags) == 0 {
+		return []string{}
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		tag = strings.ToLower(strings.TrimSpace(tag))
+		if tag == "" || seen[tag] {
+			continue
+		}
+		if utf8.RuneCountInString(tag) > 128 {
+			tag = string([]rune(tag)[:128])
+		}
+		seen[tag] = true
+		out = append(out, tag)
+		if len(out) == 32 {
+			break
+		}
+	}
+	return out
+}
+
+func decodeStringArray(raw []byte) []string {
+	if len(raw) == 0 {
+		return []string{}
+	}
+	var out []string
+	if err := json.Unmarshal(raw, &out); err != nil || out == nil {
+		return []string{}
+	}
+	return out
 }

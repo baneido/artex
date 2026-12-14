@@ -672,6 +672,7 @@ export default function ThreatIntelPage() {
                   <TableRow>
                     <TableHead>{t("indicators.type")}</TableHead>
                     <TableHead>{t("indicators.value")}</TableHead>
+                    <TableHead>{t("indicators.tags")}</TableHead>
                     <TableHead>{t("indicators.confidence")}</TableHead>
                     <TableHead>{t("indicators.validUntil")}</TableHead>
                     <TableHead>{t("indicators.status")}</TableHead>
@@ -682,6 +683,15 @@ export default function ThreatIntelPage() {
                     <TableRow key={i.id}>
                       <TableCell className="font-mono text-xs">{i.type}</TableCell>
                       <TableCell className="max-w-[420px] truncate font-mono text-xs">{i.value}</TableCell>
+                      <TableCell>
+                        <div className="flex max-w-[260px] flex-wrap gap-1">
+                          {(i.tags ?? []).slice(0, 4).map((tag) => (
+                            <span key={tag} className="bg-muted rounded px-1.5 py-0.5 text-[11px]">
+                              {tag}
+                            </span>
+                          ))}
+                        </div>
+                      </TableCell>
                       <TableCell className="tabular-nums">{i.confidence.toFixed(2)}</TableCell>
                       <TableCell className="text-muted-foreground text-xs">{fmtTime(i.valid_until)}</TableCell>
                       <TableCell>
@@ -691,7 +701,7 @@ export default function ThreatIntelPage() {
                   ))}
                   {indicators.length === 0 && !loading ? (
                     <TableRow>
-                      <TableCell colSpan={5} className="py-8 text-center text-muted-foreground text-sm">
+                      <TableCell colSpan={6} className="py-8 text-center text-muted-foreground text-sm">
                         {t("indicators.empty")}
                       </TableCell>
                     </TableRow>

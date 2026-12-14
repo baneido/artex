@@ -67,7 +67,7 @@ func (s *Server) pullSecuritySource(ctx context.Context, src *db.SecuritySource,
 			inputs := make([]db.IndicatorInput, 0, len(parsed.Indicators))
 			for _, ind := range parsed.Indicators {
 				inputs = append(inputs, db.IndicatorInput{
-					Type: ind.Kind, Value: ind.Value, Confidence: ind.Confidence,
+					Type: ind.Kind, Value: ind.Value, Confidence: ind.Confidence, Tags: ind.Tags,
 				})
 			}
 			if _, importErr := pg.ImportIndicators(src.ID, inputs, actor); importErr != nil {

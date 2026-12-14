@@ -88,6 +88,10 @@ type Input struct {
 	// ToolDrift is set by the MCP layer when a tool's declared permission scope
 	// does not cover what it is being asked to do.
 	ToolDrift string
+	// IndicatorTags are the tags of the IOC that matched this call. A high-priority
+	// tag (tlp:red, c2, ransomware, apt, …) raises the verdict on its own, so a
+	// curated feed influences the decision rather than only naming the indicator.
+	IndicatorTags []string
 }
 
 // DefaultPolicyVersion is stamped on every assessment. Bump it whenever the
@@ -173,6 +177,11 @@ func Assess(in Input) Assessment {
 			"the call follows untrusted output")
 	}
 
+	if tag := highPriorityIndicatorTag(in.IndicatorTags); tag != "" {
+		a.add("ioc_priority", "target matches a high-priority indicator", LevelHigh, 0.45,
+			"indicator tag "+strconvQuote(tag))
+	}
+
 	if len(in.CredentialEnvNames) > 0 && (hasSignal(a, "env_dump") || hasSignal(a, "credential_exfil")) {
 		a.add("secret_env_exposure", "can expose secret-bearing environment variables", LevelCritical, 0.4,
 			"secret env vars present: "+strings.Join(in.CredentialEnvNames, ", "))
@@ -180,6 +189,20 @@ func Assess(in Input) Assessment {
 
 	a.finalize()
 	return a
+}
+
+// highPriorityIndicatorTag returns the first tag that marks an IOC as
+// operationally urgent. Matching is on the lowercased tag so "TLP:RED" and
+// "tlp:red" behave the same.
+func highPriorityIndicatorTag(tags []string) string {
+	for _, tag := range tags {
+		switch strings.ToLower(strings.TrimSpace(tag)) {
+		case "tlp:red", "c2", "c&c", "ransomware", "apt", "malware", "backdoor",
+			"botnet", "exploit-kit", "phishing", "credential-theft":
+			return tag
+		}
+	}
+	return ""
 }
 
 func (a *Assessment) add(id, title string, level RiskLevel, weight float64, evidence string) {
@@ -253,6 +276,15 @@ func (a *Assessment) finalize() {
 
 	if len(a.Signals) > 0 {
 		a.Reason = a.Signals[0].Title
+		// Include the concrete evidence so an operator can tell WHY a call was
+		// refused ("…: target matches active IOC evil.example") instead of only
+		// seeing the generic signal title.
+		if detail := strings.TrimSpace(strings.TrimLeft(a.Signals[0].Evidence, "; ")); detail != "" {
+			if len([]rune(detail)) > 160 {
+				detail = string([]rune(detail)[:160])
+			}
+			a.Reason += ": " + detail
+		}
 		if len(a.Signals) > 1 {
 			a.Reason = fmt.Sprintf("%s (+%d more signal(s))", a.Reason, len(a.Signals)-1)
 		}
