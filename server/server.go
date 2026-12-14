@@ -934,6 +934,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm", s.getLLM)
 	mux.HandleFunc("POST /api/llm", s.setLLM)
 	mux.HandleFunc("POST /api/llm/test", s.testLLM)
+	mux.HandleFunc("GET /api/llm/gateways", s.localGateways)
 
 	// asset system
 	mux.HandleFunc("GET /api/assets", s.listAssets)

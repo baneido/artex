@@ -4047,5 +4047,12 @@
   "status.delivery.skipped": "スキップ",
   "status.intelligence.credential": "認証情報",
   "status.intelligence.lead": "手がかり",
-  "status.intelligence.sensitive_data": "機密データ"
+  "status.intelligence.sensitive_data": "機密データ",
+  "ultra.llm.magpieHint": "Magpie のルーティンググループは、モデルに group/<id> を指定します。メンバーと smart/order/rotate/usage/pace の戦略は Magpie 側で管理します。",
+  "ultra.llm.groupRequired": "group/ の後にルーティンググループの ID を入力してください（例: group/daily-coding）",
+  "ultra.llm.gateway.label": "ローカルモデルゲートウェイ",
+  "ultra.llm.gateway.hint": "検出したローカルのルーターを選ぶか、下に OpenAI/Anthropic 互換のエンドポイントを入力してください。",
+  "ultra.llm.gateway.detected": "検出済み · モデル {{n}} 件",
+  "ultra.llm.gateway.customHint": "緑はループバックのポートが応答したことを示します。CC Switch/CCR は独自のキーが必要な場合があります。Magpie はモデルに group/<id> を指定します。",
+  "ultra.llm.gateway.loadFailed": "ゲートウェイの検出に失敗しました: {{msg}}"
 }

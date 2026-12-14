@@ -1191,6 +1191,18 @@ export interface LLMProfile {
   retry?: LLMRetryOverride;
 }
 
+export interface LocalGateway {
+  id: string;
+  name: string;
+  format: "openai" | "anthropic" | "openai-responses";
+  base_url: string;
+  model_hint?: string;
+  docs_url?: string;
+  default_port: number;
+  detected: boolean;
+  model_count?: number;
+}
+
 // ---- LLM retry policy ----
 // The two knobs of one retry layer. Both treat "0 = not configured":
 //   attempts    0=use default count | -1=disable this layer | >0=retry count

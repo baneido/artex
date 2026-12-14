@@ -27,7 +27,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { type UITranslate, useUITranslation } from "@/i18n/use-ui-translation";
 import { api } from "@/lib/api";
-import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from "@/lib/types";
+import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride, LocalGateway } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { ProfileRetryFields, RetryPolicyPanel, ZERO_OVERRIDE } from "./_components/retry";
@@ -352,6 +352,14 @@ function ProfileSheet({
   const [models, setModels] = React.useState<string[]>([]);
   const [loadingModels, setLoadingModels] = React.useState(false);
   const [modelsOpen, setModelsOpen] = React.useState(false);
+  const [gateways, setGateways] = React.useState<LocalGateway[]>([]);
+  const [gatewaysLoading, setGatewaysLoading] = React.useState(false);
+  const magpieMode =
+    format === "openai" &&
+    (baseUrl.toLowerCase().includes("usemagpie") ||
+      baseUrl.includes("127.0.0.1:3425") ||
+      baseUrl.includes("localhost:3425") ||
+      model.trim().toLowerCase().startsWith("group/"));
 
   // Populate the form from the given profile each time it opens (reset to defaults for a new profile). Closing and reopening
   // the drawer gives a clean start without remnants of the previous profile.
@@ -385,7 +393,18 @@ function ProfileSheet({
     setKeyHint(profile?.api_key_hint ?? "");
     setModels([]);
     setModelsOpen(false);
+    setGateways([]);
   }, [open, profile]);
+
+  React.useEffect(() => {
+    if (!open || !isNew || gateways.length > 0 || gatewaysLoading) return;
+    setGatewaysLoading(true);
+    api
+      .localGateways()
+      .then(setGateways)
+      .catch((e) => toast.error(ui("ultra.llm.gateway.loadFailed", { msg: (e as Error).message })))
+      .finally(() => setGatewaysLoading(false));
+  }, [open, isNew, gateways.length, gatewaysLoading, ui]);
 
   const profileId = profile ? Number(profile.id) : undefined;
 
@@ -441,8 +460,13 @@ function ProfileSheet({
   }
 
   async function save() {
-    if (!name.trim() || !model.trim()) {
+    const trimmedModel = model.trim();
+    if (!name.trim() || !trimmedModel) {
       toast.error(ui("screen.423920e9ada105"));
+      return;
+    }
+    if (trimmedModel.toLowerCase().startsWith("group/") && trimmedModel.length === "group/".length) {
+      toast.error(ui("ultra.llm.groupRequired"));
       return;
     }
     if (saving) return;
@@ -501,6 +525,39 @@ function ProfileSheet({
         </SheetHeader>
 
         <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4 pb-4">
+          {isNew && (
+            <div className="grid gap-2 rounded-lg border border-dashed p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="grid gap-0.5">
+                  <Label className="text-sm">{ui("ultra.llm.gateway.label")}</Label>
+                  <p className="text-muted-foreground text-xs">{ui("ultra.llm.gateway.hint")}</p>
+                </div>
+                {gatewaysLoading && <Loader2Icon className="size-4 animate-spin text-muted-foreground" />}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {gateways.map((g) => (
+                  <Button
+                    key={`${g.id}-${g.base_url}`}
+                    type="button"
+                    size="sm"
+                    variant={g.detected ? "default" : "outline"}
+                    title={g.detected ? ui("ultra.llm.gateway.detected", { n: g.model_count ?? 0 }) : g.base_url}
+                    onClick={() => {
+                      setFormat(g.format);
+                      setBaseUrl(g.base_url);
+                      setName((current) => current.trim() || g.name);
+                      setModel(g.model_hint ?? "");
+                    }}
+                  >
+                    {g.name}
+                    {g.detected && <span className="size-1.5 rounded-full bg-emerald-400" />}
+                  </Button>
+                ))}
+              </div>
+              <p className="text-muted-foreground text-xs">{ui("ultra.llm.gateway.customHint")}</p>
+            </div>
+          )}
+
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="grid gap-2">
               <Label htmlFor="p-name">{ui("screen.d44e9b3d3b31d3")}</Label>
@@ -541,7 +598,9 @@ function ProfileSheet({
               <Input
                 id="p-model"
                 className="font-mono"
-                placeholder={format === "gemini" ? "gemini-2.5-pro" : "claude-opus-4-8"}
+                placeholder={
+                  format === "gemini" ? "gemini-2.5-pro" : magpieMode ? "group/daily-coding" : "claude-opus-4-8"
+                }
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
               />
@@ -580,6 +639,7 @@ function ProfileSheet({
                 )}
               </Popover>
             </div>
+            {magpieMode && <p className="text-muted-foreground text-xs">{ui("ultra.llm.magpieHint")}</p>}
             {format === "jev" && (
               <p className="text-muted-foreground text-xs">
                 {ui("screen.2b226df50885ba")}
