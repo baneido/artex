@@ -6,6 +6,7 @@ package policy
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -96,8 +97,18 @@ type Input struct {
 
 // DefaultPolicyVersion is stamped on every assessment. Bump it whenever the
 // signal set or thresholds change so old decisions remain explainable.
-const DefaultPolicyVersion = "phase2-v1"
+const DefaultPolicyVersion = "phase2-v2"
 
+var artifactExecutionRe = regexp.MustCompile(`(?i)(?:^|[;&|]\s*)(?:sudo\s+)?(?:[a-z_][a-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]+)\s+)*(?:git-dumper|git\s+(?:-c\s+[^\s]+\s+)*(?:checkout|restore|switch|clone|fetch|pull|submodule\s+update)|python(?:2|3(?:\.\d+)?)?|pip(?:3)?|uv\s+run|poetry\s+run|aws|kubectl|make|go\s+(?:run|test|build)|bash|sh|zsh|(?:\.\.?|~)?/[^\s;&|]+)(?:\s|$)`)
+
+var deserializationRe = regexp.MustCompile(`(?i)(?:\b(?:pickle|cPickle|dill|marshal)\s*\.\s*loads?\b|\bjoblib\s*\.\s*load\b|\bshelve\s*\.\s*open\b|\byaml\s*\.\s*(?:load|unsafe_load|full_load)\s*\()`)
+
+var targetRuntimePathRe = regexp.MustCompile(`(?i)(?:^|[\s"'=])(?:\./)?(?:__pycache__/[^\s;&|"']+\.pyc|[^\s;&|"']+\.(?:pyc|pyo|so|dylib|dll))(?:$|[\s;&|"'])`)
+
+var staticInspectionRe = regexp.MustCompile(`(?i)^python(?:2|3(?:\.\d+)?)?\s+-m\s+(?:dis|pickletools)\s|^pip(?:3)?\s+(?:list|show)\s`)
+
+// Tool hooks see one command, not the bytes written by earlier calls. These
+// signals cover visible high-risk operations; they are not a byte-level scanner.
 // commandPatterns are shell-surface heuristics. They are signals, never the sole
 // basis for a decision: each contributes weight, and the verdict is the sum.
 var commandPatterns = []struct {
@@ -158,6 +169,20 @@ func Assess(in Input) Assessment {
 			}
 			a.add(p.id, p.title, p.level, p.weight, "command contains "+strconvQuote(n))
 			break
+		}
+	}
+	switch in.Tool {
+	case "Bash", "shell_open", "shell_send":
+		switch {
+		case deserializationRe.MatchString(in.Command):
+			a.add("unsafe_deserialization", "deserializes data with a code-capable loader", LevelHigh, 0.7,
+				"command uses a deserialization API that can invoke Python callables")
+		case targetRuntimePathRe.MatchString(in.Command) && artifactExecutionRe.MatchString(strings.TrimSpace(in.Command)):
+			a.add("target_artifact_execution", "loads bytecode or native code from a target artifact", LevelHigh, 0.7,
+				"command names bytecode or a native library")
+		case artifactExecutionRe.MatchString(strings.TrimSpace(in.Command)) && !staticInspectionRe.MatchString(strings.TrimSpace(in.Command)):
+			a.add("target_code_execution", "may execute target-supplied repository code", LevelHigh, 0.7,
+				"command invokes a repository recovery, language runtime, or credential helper")
 		}
 	}
 

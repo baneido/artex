@@ -21,6 +21,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/internal/httpidentity"
 	"github.com/Autumn-27/artex/internal/toolguard"
+	"github.com/Autumn-27/artex/security/sandbox"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -405,15 +406,27 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	c := exec.Command(interp, tmp)
-	c.Dir = workDir
-	c.Env = append(os.Environ(), sessionEnv...) // session proxy env
+	env := append([]string(nil), sessionEnv...) // session proxy env
 	for k, v := range params {                  // mirror scalar params to TOOL_<NAME>
 		if sv, ok := scalarStr(v); ok {
-			c.Env = append(c.Env, "TOOL_"+strings.ToUpper(k)+"="+sv)
+			env = append(env, "TOOL_"+strings.ToUpper(k)+"="+sv)
 		}
 	}
 	pj, _ := json.Marshal(params)
+	if sandbox.Enabled() {
+		// Strict sandbox: bubblewrap with a cleared environment and no network.
+		body, err := sandbox.Run(runCtx, sandbox.Request{WorkingDir: workDir, Env: env, Stdin: bytes.NewReader(pj), Timeout: timeout, Argv: []string{interp, tmp}})
+		if err != nil {
+			return "", err
+		}
+		if runCtx.Err() == context.DeadlineExceeded {
+			return body, fmt.Errorf("[command timed out (configured limit %s)]", timeout)
+		}
+		return body, nil
+	}
+	c := exec.Command(interp, tmp)
+	c.Dir = workDir
+	c.Env = append(os.Environ(), env...)
 	c.Stdin = bytes.NewReader(pj) // params JSON goes on stdin
 	res := toolguard.Run(runCtx, toolguard.FromEnv(), c)
 	body := res.Output
