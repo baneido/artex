@@ -1751,7 +1751,7 @@ CREATE TABLE IF NOT EXISTS sec_sources (
     id          BIGSERIAL PRIMARY KEY,
     tenant_id   TEXT NOT NULL DEFAULT 'default',
     name        TEXT NOT NULL,
-    source_type TEXT NOT NULL CHECK (source_type IN ('git','http','file','manual','taxii')),
+    source_type TEXT NOT NULL CHECK (source_type IN ('git','http','file','manual','taxii','misp')),
     source_uri  TEXT NOT NULL DEFAULT '',
     license     TEXT NOT NULL DEFAULT '',
     license_url TEXT NOT NULL DEFAULT '',
@@ -1771,7 +1771,7 @@ DO $$
 BEGIN
     ALTER TABLE sec_sources DROP CONSTRAINT IF EXISTS sec_sources_source_type_check;
     ALTER TABLE sec_sources ADD CONSTRAINT sec_sources_source_type_check
-        CHECK (source_type IN ('git','http','file','manual','taxii'));
+        CHECK (source_type IN ('git','http','file','manual','taxii','misp'));
 END $$;
 -- 自动同步:0=关闭;>0=每隔 N 秒由调度器拉取一次(http/taxii)。
 ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS default_format TEXT NOT NULL DEFAULT 'auto';
@@ -1781,6 +1781,9 @@ ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS last_sync_status TEXT NOT NULL 
 ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS last_sync_error TEXT NOT NULL DEFAULT '';
 -- 增量游标:TAXII 拉取成功后写入本次 run 的开始时间,下次作为 added_after。
 ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS cursor_at TIMESTAMPTZ;
+-- 拉取凭据:MISP 的 API key 原样放进 Authorization 头;TAXII 2.1 作为 Bearer token。
+-- 只写不读:接口返回 auth_token_set 布尔值,永不回显明文。
+ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS auth_token TEXT NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS sec_source_sync_runs (
     id          BIGSERIAL PRIMARY KEY,

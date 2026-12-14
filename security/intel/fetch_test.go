@@ -3,6 +3,7 @@ package intel
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -107,5 +108,76 @@ func TestFetchFileAndRejectsBadScheme(t *testing.T) {
 	}
 	if _, err := Fetch(context.Background(), "http", "file:///etc/passwd", "auto"); err == nil {
 		t.Fatal("file:// scheme must be rejected for http sources")
+	}
+}
+
+func TestFetchMispSendsAPIKeyAndTimestamp(t *testing.T) {
+	var gotAuth, gotTimestamp, gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotTimestamp = r.URL.Query().Get("timestamp")
+		gotPath = r.URL.Path
+		_, _ = w.Write([]byte(`{"response":[{"Event":{"Attribute":[
+			{"type":"domain","value":"misp.example","to_ids":true}
+		]}}]}`))
+	}))
+	defer srv.Close()
+
+	since := time.Date(2026, 12, 2, 3, 4, 5, 0, time.UTC)
+	res, err := FetchWithOptions(context.Background(), "misp", srv.URL, "auto", FetchOptions{
+		Since: since, AuthToken: "misp-api-key",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Format != "misp" || !strings.Contains(string(res.Body), "misp.example") {
+		t.Fatalf("misp fetch = %+v", res)
+	}
+	if gotAuth != "misp-api-key" {
+		t.Fatalf("Authorization = %q, want the API key verbatim", gotAuth)
+	}
+	if gotTimestamp != fmt.Sprint(since.Unix()) {
+		t.Fatalf("timestamp = %q, want %d", gotTimestamp, since.Unix())
+	}
+	if gotPath != "/attributes/restSearch" {
+		t.Fatalf("path = %q", gotPath)
+	}
+}
+
+func TestDiscoverTaxiiCollections(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/taxii2/":
+			_, _ = w.Write([]byte(`{"api_roots":["` + "http://" + r.Host + `/api1/"]}`))
+		case "/api1/collections/":
+			_, _ = w.Write([]byte(`{"collections":[
+				{"id":"91a7b528-80eb-42ed-a74d-c6fbd5a26116","title":"High confidence","can_read":true}
+			]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	collections, err := DiscoverTaxiiCollections(context.Background(), srv.URL, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(collections) != 1 || collections[0].Title != "High confidence" {
+		t.Fatalf("collections = %+v", collections)
+	}
+	want := srv.URL + "/api1/collections/91a7b528-80eb-42ed-a74d-c6fbd5a26116/objects/"
+	if collections[0].ObjectsURL != want {
+		t.Fatalf("objects URL = %q, want %q", collections[0].ObjectsURL, want)
+	}
+}
+
+func TestDiscoverTaxiiRejectsNonTaxiiResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"hello":"world"}`))
+	}))
+	defer srv.Close()
+	if _, err := DiscoverTaxiiCollections(context.Background(), srv.URL, ""); err == nil {
+		t.Fatal("a non-TAXII JSON response must be an error, not an empty collection list")
 	}
 }

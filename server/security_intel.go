@@ -47,6 +47,7 @@ func (s *Server) secCreateSource(w http.ResponseWriter, r *http.Request) {
 		Notes               string `json:"notes"`
 		DefaultFormat       string `json:"default_format"`
 		SyncIntervalSeconds int    `json:"sync_interval_seconds"`
+		AuthToken           string `json:"auth_token"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
@@ -67,6 +68,7 @@ func (s *Server) secCreateSource(w http.ResponseWriter, r *http.Request) {
 		Notes:               req.Notes,
 		DefaultFormat:       req.DefaultFormat,
 		SyncIntervalSeconds: req.SyncIntervalSeconds,
+		AuthToken:           req.AuthToken,
 	})
 	switch {
 	case errors.Is(err, db.ErrSecuritySourceConflict):
@@ -153,7 +155,7 @@ func (s *Server) secSyncSource(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 404, errSecSourceMissing)
 			return
 		}
-		if src.SourceType != "http" && src.SourceType != "taxii" && src.SourceType != "file" {
+		if src.SourceType != "http" && src.SourceType != "taxii" && src.SourceType != "file" && src.SourceType != "misp" {
 			writeErr(w, 400, errSecContentRequired)
 			return
 		}

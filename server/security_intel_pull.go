@@ -36,17 +36,45 @@ func (s *Server) pullSecuritySource(ctx context.Context, src *db.SecuritySource,
 	if src.CursorAt != nil {
 		since = *src.CursorAt
 	}
-	res, err := intel.FetchWithOptions(ctx, src.SourceType, src.SourceURI, src.DefaultFormat, intel.FetchOptions{Since: since})
+	authToken, err := pg.SecuritySourceAuthToken(src.ID)
+	if err != nil {
+		_ = pg.FinishSourceSyncRun(run.ID, "failed", 0, 0, err.Error())
+		return nil, err
+	}
+	res, err := intel.FetchWithOptions(ctx, src.SourceType, src.SourceURI, src.DefaultFormat, intel.FetchOptions{
+		Since: since, AuthToken: authToken,
+	})
 	if err != nil {
 		_ = pg.FinishSourceSyncRun(run.ID, "failed", 0, 0, err.Error())
 		return nil, err
 	}
 
 	imported, rejected := 0, 0
+	// skipped counts MISP attributes that have no IOC counterpart. They are not
+	// rejections: a filename attribute is simply out of scope, so they must not
+	// turn an otherwise complete pull into "partial".
+	skipped := 0
 	if res.Empty {
 		// Incremental pull with no new objects: success, zero imports.
 	} else {
 		switch res.Format {
+		case "misp":
+			parsed, parseErr := intel.ParseMisp(res.Body)
+			if parseErr != nil {
+				_ = pg.FinishSourceSyncRun(run.ID, "failed", 0, 0, parseErr.Error())
+				return nil, parseErr
+			}
+			inputs := make([]db.IndicatorInput, 0, len(parsed.Indicators))
+			for _, ind := range parsed.Indicators {
+				inputs = append(inputs, db.IndicatorInput{
+					Type: ind.Kind, Value: ind.Value, Confidence: ind.Confidence,
+				})
+			}
+			if _, importErr := pg.ImportIndicators(src.ID, inputs, actor); importErr != nil {
+				_ = pg.FinishSourceSyncRun(run.ID, "failed", 0, 0, importErr.Error())
+				return nil, importErr
+			}
+			imported, skipped = len(inputs), len(parsed.Skipped)
 		case "stix":
 			out, importErr := pg.ImportStixBundle(src.ID, &run.ID, string(res.Body), actor)
 			if importErr != nil {
@@ -82,15 +110,35 @@ func (s *Server) pullSecuritySource(ctx context.Context, src *db.SecuritySource,
 	if err := pg.FinishSourceSyncRun(run.ID, status, imported, rejected, ""); err != nil {
 		return nil, err
 	}
-	if src.SourceType == "taxii" && (status == "succeeded" || status == "partial") {
+	if (src.SourceType == "taxii" || src.SourceType == "misp") && (status == "succeeded" || status == "partial") {
 		if err := pg.UpdateSecuritySourceCursor(src.ID, run.StartedAt); err != nil {
 			log.Printf("[intel] advance cursor for source %d: %v", src.ID, err)
 		}
 	}
 	return map[string]any{
 		"run_id": run.ID, "status": status, "format": res.Format,
-		"imported": imported, "rejected": rejected,
+		"imported": imported, "rejected": rejected, "skipped": skipped,
 	}, nil
+}
+
+// POST /api/v1/security/taxii/discover
+// Discovery is read-only: it lists the collections the server advertises so an
+// operator can pick one, then registers its `objects` URL as a taxii source.
+func (s *Server) secDiscoverTaxii(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		BaseURL   string `json:"base_url"`
+		AuthToken string `json:"auth_token"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	collections, err := intel.DiscoverTaxiiCollections(r.Context(), req.BaseURL, req.AuthToken)
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"collections": collections})
 }
 
 // POST /api/v1/security/sources/{id}/schedule
@@ -105,14 +153,15 @@ func (s *Server) secUpdateSourceSchedule(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	var req struct {
-		SyncIntervalSeconds int    `json:"sync_interval_seconds"`
-		DefaultFormat       string `json:"default_format"`
+		SyncIntervalSeconds int     `json:"sync_interval_seconds"`
+		DefaultFormat       string  `json:"default_format"`
+		AuthToken           *string `json:"auth_token"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
-	src, err := pg.UpdateSecuritySourceSchedule(id, req.SyncIntervalSeconds, req.DefaultFormat)
+	src, err := pg.UpdateSecuritySourcePull(id, req.SyncIntervalSeconds, req.DefaultFormat, req.AuthToken)
 	switch {
 	case errors.Is(err, db.ErrSecuritySourceNotFound):
 		writeErr(w, 404, errSecSourceMissing)

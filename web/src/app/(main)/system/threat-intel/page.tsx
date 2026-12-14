@@ -37,6 +37,7 @@ import type {
   SecurityEvent,
   SecurityFinding,
   SecuritySource,
+  TaxiiCollection,
   ThreatIndicator,
   UpgradeProposal,
   ValidationPlan,
@@ -1314,6 +1315,8 @@ function AddSourceDialog(props: { open: boolean; onOpenChange: (v: boolean) => v
   const [trust, setTrust] = React.useState<SecuritySource["trust_level"]>("unverified");
   const [format, setFormat] = React.useState<SecuritySource["default_format"]>("auto");
   const [intervalHours, setIntervalHours] = React.useState("0");
+  const [authToken, setAuthToken] = React.useState("");
+  const [discoverOpen, setDiscoverOpen] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
 
   async function submit() {
@@ -1328,6 +1331,7 @@ function AddSourceDialog(props: { open: boolean; onOpenChange: (v: boolean) => v
         trust_level: trust,
         default_format: format,
         sync_interval_seconds: Math.max(0, Math.round(Number(intervalHours || "0") * 3600)),
+        auth_token: authToken.trim(),
       });
       props.onCreated();
       props.onOpenChange(false);
@@ -1336,6 +1340,7 @@ function AddSourceDialog(props: { open: boolean; onOpenChange: (v: boolean) => v
       setLicense("");
       setFormat("auto");
       setIntervalHours("0");
+      setAuthToken("");
     } catch (err) {
       toast.error((err as Error).message);
     } finally {
@@ -1362,7 +1367,7 @@ function AddSourceDialog(props: { open: boolean; onOpenChange: (v: boolean) => v
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {["manual", "git", "http", "file", "taxii"].map((v) => (
+                  {["manual", "git", "http", "file", "taxii", "misp"].map((v) => (
                     <SelectItem key={v} value={v}>
                       {v}
                     </SelectItem>
@@ -1398,7 +1403,7 @@ function AddSourceDialog(props: { open: boolean; onOpenChange: (v: boolean) => v
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {["auto", "sigma", "yara", "suricata", "stix"].map((v) => (
+                  {["auto", "sigma", "yara", "suricata", "stix", "misp"].map((v) => (
                     <SelectItem key={v} value={v}>
                       {v}
                     </SelectItem>
@@ -1422,6 +1427,24 @@ function AddSourceDialog(props: { open: boolean; onOpenChange: (v: boolean) => v
             <Label>{t("sources.license")}</Label>
             <Input value={license} onChange={(e) => setLicense(e.target.value)} placeholder="MIT" />
           </div>
+          {type === "misp" || type === "taxii" ? (
+            <div className="space-y-1">
+              <Label>{type === "misp" ? t("sources.mispToken") : t("sources.discoverToken")}</Label>
+              <Input
+                type="password"
+                autoComplete="off"
+                value={authToken}
+                onChange={(e) => setAuthToken(e.target.value)}
+                placeholder={type === "misp" ? "MISP automation API key" : "Bearer token"}
+              />
+              <p className="text-muted-foreground text-xs">{t("sources.mispTokenHint")}</p>
+            </div>
+          ) : null}
+          {type === "taxii" ? (
+            <Button variant="outline" size="sm" onClick={() => setDiscoverOpen(true)}>
+              {t("sources.discover")}
+            </Button>
+          ) : null}
         </div>
         <DialogFooter>
           <Button variant="ghost" onClick={() => props.onOpenChange(false)}>
@@ -1431,6 +1454,85 @@ function AddSourceDialog(props: { open: boolean; onOpenChange: (v: boolean) => v
             {t("save")}
           </Button>
         </DialogFooter>
+      </DialogContent>
+      <TaxiiDiscoverDialog
+        open={discoverOpen}
+        onOpenChange={setDiscoverOpen}
+        onPick={(collection) => {
+          setUri(collection.objects_url);
+          setFormat("auto");
+          setDiscoverOpen(false);
+        }}
+      />
+    </Dialog>
+  );
+}
+
+function TaxiiDiscoverDialog(props: {
+  open: boolean;
+  onOpenChange: (v: boolean) => void;
+  onPick: (collection: TaxiiCollection) => void;
+}) {
+  const t = useTranslations("threatIntel");
+  const [baseURL, setBaseURL] = React.useState("");
+  const [token, setToken] = React.useState("");
+  const [collections, setCollections] = React.useState<TaxiiCollection[]>([]);
+  const [loading, setLoading] = React.useState(false);
+
+  async function discover() {
+    if (!baseURL.trim()) return;
+    setLoading(true);
+    try {
+      const res = await api.discoverTaxiiCollections(baseURL.trim(), token.trim());
+      setCollections(res.collections);
+    } catch (err) {
+      toast.error((err as Error).message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <Dialog open={props.open} onOpenChange={props.onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{t("sources.discoverTitle")}</DialogTitle>
+        </DialogHeader>
+        <div className="space-y-3">
+          <p className="text-muted-foreground text-sm">{t("sources.discoverHint")}</p>
+          <div className="space-y-1">
+            <Label>{t("sources.discoverBase")}</Label>
+            <Input
+              value={baseURL}
+              onChange={(e) => setBaseURL(e.target.value)}
+              placeholder="https://taxii.example.com"
+            />
+          </div>
+          <div className="space-y-1">
+            <Label>{t("sources.discoverToken")}</Label>
+            <Input type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} />
+          </div>
+          <Button variant="outline" size="sm" disabled={loading || !baseURL.trim()} onClick={() => void discover()}>
+            {t("sources.discover")}
+          </Button>
+          {collections.length === 0 && !loading ? (
+            <p className="text-muted-foreground text-sm">{t("sources.discoverEmpty")}</p>
+          ) : (
+            <div className="max-h-72 space-y-2 overflow-auto">
+              {collections.map((c) => (
+                <div key={c.objects_url} className="flex items-center justify-between gap-3 rounded border p-2">
+                  <div className="min-w-0">
+                    <div className="truncate font-medium text-sm">{c.title || c.id}</div>
+                    <div className="truncate text-muted-foreground text-xs">{c.objects_url}</div>
+                  </div>
+                  <Button size="sm" onClick={() => props.onPick(c)}>
+                    {t("sources.useCollection")}
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </DialogContent>
     </Dialog>
   );

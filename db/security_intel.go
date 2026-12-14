@@ -105,6 +105,7 @@ type SecuritySource struct {
 	LastSyncStatus      string     `json:"last_sync_status"`
 	LastSyncError       string     `json:"last_sync_error"`
 	CursorAt            *time.Time `json:"cursor_at"`
+	AuthTokenSet        bool       `json:"auth_token_set"`
 	CreatedAt           time.Time  `json:"created_at"`
 	UpdatedAt           time.Time  `json:"updated_at"`
 }
@@ -121,11 +122,12 @@ type SecuritySourceInput struct {
 	Notes               string
 	DefaultFormat       string
 	SyncIntervalSeconds int
+	AuthToken           string
 }
 
-var securitySourceTypes = map[string]bool{"git": true, "http": true, "file": true, "manual": true, "taxii": true}
+var securitySourceTypes = map[string]bool{"git": true, "http": true, "file": true, "manual": true, "taxii": true, "misp": true}
 var securitySourceFormats = map[string]bool{
-	"auto": true, "sigma": true, "yara": true, "suricata": true, "stix": true,
+	"auto": true, "sigma": true, "yara": true, "suricata": true, "stix": true, "misp": true,
 }
 var securityTrustLevels = map[string]bool{
 	"unverified": true, "community": true, "verified": true, "internal": true,
@@ -140,6 +142,7 @@ func validateSecuritySource(in *SecuritySourceInput) error {
 	in.TrustLevel = strings.ToLower(strings.TrimSpace(in.TrustLevel))
 	in.Notes = strings.TrimSpace(in.Notes)
 	in.DefaultFormat = strings.ToLower(strings.TrimSpace(in.DefaultFormat))
+	in.AuthToken = strings.TrimSpace(in.AuthToken)
 	if in.SourceType == "" {
 		in.SourceType = "manual"
 	}
@@ -170,14 +173,20 @@ func validateSecuritySource(in *SecuritySourceInput) error {
 	if in.SyncIntervalSeconds < 0 || in.SyncIntervalSeconds > 7*24*3600 {
 		return fmt.Errorf("sync_interval_seconds must be between 0 and 604800")
 	}
-	if in.SyncIntervalSeconds > 0 && in.SourceType != "http" && in.SourceType != "taxii" && in.SourceType != "file" {
-		return fmt.Errorf("automatic sync is only supported for http, taxii and file sources")
+	if in.SyncIntervalSeconds > 0 && in.SourceType != "http" && in.SourceType != "taxii" && in.SourceType != "file" && in.SourceType != "misp" {
+		return fmt.Errorf("automatic sync is only supported for http, taxii, file and misp sources")
+	}
+	if len(in.AuthToken) > 512 {
+		return fmt.Errorf("auth_token exceeds 512 characters")
 	}
 	switch in.SourceType {
-	case "http", "taxii":
+	case "http", "taxii", "misp":
 		u, err := url.Parse(in.SourceURI)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 			return fmt.Errorf("source_uri must be an absolute http(s) URL for %s sources", in.SourceType)
+		}
+		if in.SourceType == "misp" && in.AuthToken == "" {
+			return fmt.Errorf("misp sources require auth_token (the MISP automation API key)")
 		}
 	case "file":
 		if in.SourceURI == "" || !strings.HasPrefix(in.SourceURI, "/") {
@@ -195,14 +204,15 @@ func validateSecuritySource(in *SecuritySourceInput) error {
 
 const securitySourceCols = `id, name, source_type, source_uri, license, license_url,
        trust_level, enabled, notes, default_format, sync_interval_seconds,
-       last_synced_at, last_sync_status, last_sync_error, cursor_at, created_at, updated_at`
+       last_synced_at, last_sync_status, last_sync_error, cursor_at,
+       auth_token <> '' AS auth_token_set, created_at, updated_at`
 
 func scanSecuritySource(row interface{ Scan(...any) error }) (SecuritySource, error) {
 	var s SecuritySource
 	err := row.Scan(&s.ID, &s.Name, &s.SourceType, &s.SourceURI, &s.License,
 		&s.LicenseURL, &s.TrustLevel, &s.Enabled, &s.Notes, &s.DefaultFormat,
 		&s.SyncIntervalSeconds, &s.LastSyncedAt, &s.LastSyncStatus, &s.LastSyncError,
-		&s.CursorAt, &s.CreatedAt, &s.UpdatedAt)
+		&s.CursorAt, &s.AuthTokenSet, &s.CreatedAt, &s.UpdatedAt)
 	return s, err
 }
 
@@ -213,11 +223,11 @@ func (d *DB) CreateSecuritySource(in SecuritySourceInput) (*SecuritySource, erro
 	}
 	s, err := scanSecuritySource(d.QueryRow(`
 INSERT INTO sec_sources(tenant_id, name, source_type, source_uri, license, license_url,
-                        trust_level, enabled, notes, default_format, sync_interval_seconds)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+                        trust_level, enabled, notes, default_format, sync_interval_seconds, auth_token)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 RETURNING `+securitySourceCols,
 		DefaultTenant, in.Name, in.SourceType, in.SourceURI, in.License, in.LicenseURL,
-		in.TrustLevel, in.Enabled, in.Notes, in.DefaultFormat, in.SyncIntervalSeconds))
+		in.TrustLevel, in.Enabled, in.Notes, in.DefaultFormat, in.SyncIntervalSeconds, in.AuthToken))
 	if err != nil {
 		if isUniqueViolation(err) {
 			return nil, ErrSecuritySourceConflict
@@ -278,6 +288,13 @@ RETURNING `+securitySourceCols, DefaultTenant, id, enabled))
 // source. interval=0 disables automatic pulls; defaultFormat=auto keeps
 // content-type detection.
 func (d *DB) UpdateSecuritySourceSchedule(id int64, intervalSeconds int, defaultFormat string) (*SecuritySource, error) {
+	return d.UpdateSecuritySourcePull(id, intervalSeconds, defaultFormat, nil)
+}
+
+// UpdateSecuritySourcePull also allows rotating or clearing the pull credential.
+// A nil authToken leaves the stored value untouched; a non-nil pointer replaces
+// it (empty string clears it).
+func (d *DB) UpdateSecuritySourcePull(id int64, intervalSeconds int, defaultFormat string, authToken *string) (*SecuritySource, error) {
 	defaultFormat = strings.ToLower(strings.TrimSpace(defaultFormat))
 	if defaultFormat == "" {
 		defaultFormat = "auto"
@@ -295,13 +312,24 @@ func (d *DB) UpdateSecuritySourceSchedule(id int64, intervalSeconds int, default
 	if src == nil {
 		return nil, ErrSecuritySourceNotFound
 	}
-	if intervalSeconds > 0 && src.SourceType != "http" && src.SourceType != "taxii" && src.SourceType != "file" {
-		return nil, fmt.Errorf("automatic sync is only supported for http, taxii and file sources")
+	if intervalSeconds > 0 && src.SourceType != "http" && src.SourceType != "taxii" && src.SourceType != "file" && src.SourceType != "misp" {
+		return nil, fmt.Errorf("automatic sync is only supported for http, taxii, file and misp sources")
 	}
-	s, err := scanSecuritySource(d.QueryRow(`
-UPDATE sec_sources SET sync_interval_seconds=$3, default_format=$4
-WHERE tenant_id=$1 AND id=$2
-RETURNING `+securitySourceCols, DefaultTenant, id, intervalSeconds, defaultFormat))
+	query := `UPDATE sec_sources SET sync_interval_seconds=$3, default_format=$4`
+	args := []any{DefaultTenant, id, intervalSeconds, defaultFormat}
+	if authToken != nil {
+		token := strings.TrimSpace(*authToken)
+		if len(token) > 512 {
+			return nil, fmt.Errorf("auth_token exceeds 512 characters")
+		}
+		if src.SourceType == "misp" && token == "" {
+			return nil, fmt.Errorf("misp sources require auth_token (the MISP automation API key)")
+		}
+		query += `, auth_token=$5`
+		args = append(args, token)
+	}
+	query += ` WHERE tenant_id=$1 AND id=$2 RETURNING ` + securitySourceCols
+	s, err := scanSecuritySource(d.QueryRow(query, args...))
 	if err == sql.ErrNoRows {
 		return nil, ErrSecuritySourceNotFound
 	}
@@ -330,6 +358,19 @@ func (d *DB) UpdateSecuritySourceCursor(id int64, at time.Time) error {
 	return nil
 }
 
+// SecuritySourceAuthToken returns the stored credential for the puller. It is
+// deliberately separate from the list/get queries so an API response can never
+// leak it by accident.
+func (d *DB) SecuritySourceAuthToken(id int64) (string, error) {
+	var token string
+	err := d.QueryRow(`SELECT auth_token FROM sec_sources WHERE tenant_id=$1 AND id=$2`,
+		DefaultTenant, id).Scan(&token)
+	if err == sql.ErrNoRows {
+		return "", ErrSecuritySourceNotFound
+	}
+	return token, err
+}
+
 // ListDueSecuritySources returns enabled pull sources whose next scheduled run
 // is due. Manual/git sources are never selected: only http, taxii and file can
 // be pulled without an operator supplying documents.
@@ -338,7 +379,7 @@ func (d *DB) ListDueSecuritySources(now time.Time) ([]*SecuritySource, error) {
 SELECT `+securitySourceCols+`
 FROM sec_sources
 WHERE tenant_id=$1 AND enabled AND sync_interval_seconds > 0
-  AND source_type IN ('http','taxii','file')
+  AND source_type IN ('http','taxii','file','misp')
   AND (last_synced_at IS NULL
        OR last_synced_at + make_interval(secs => sync_interval_seconds) <= $2)
 ORDER BY id`, DefaultTenant, now)

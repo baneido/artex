@@ -37,6 +37,9 @@ type FetchResult struct {
 // instead of the whole collection.
 type FetchOptions struct {
 	Since time.Time
+	// AuthToken is the per-source credential. MISP sends it verbatim in the
+	// Authorization header; TAXII 2.1 sends it as a Bearer token.
+	AuthToken string
 }
 
 var fetchClient = &http.Client{
@@ -74,14 +77,19 @@ func FetchWithOptions(ctx context.Context, sourceType, uri, formatHint string, o
 	case "file":
 		body, err = readFileLimited(uri)
 	case "http":
-		body, contentType, err = fetchHTTP(ctx, uri, "")
+		body, contentType, err = fetchHTTP(ctx, uri, "", opts.AuthToken)
 	case "taxii":
-		body, err = fetchTaxii(ctx, uri, opts.Since)
+		body, err = fetchTaxii(ctx, uri, opts.Since, opts.AuthToken)
 		if err == nil {
 			formatHint = "stix"
 			if len(body) == 0 {
 				return &FetchResult{Format: "stix", Empty: true}, nil
 			}
+		}
+	case "misp":
+		body, err = fetchMisp(ctx, uri, opts.Since, opts.AuthToken)
+		if err == nil {
+			formatHint = "misp"
 		}
 	default:
 		return nil, fmt.Errorf("source type %q cannot be pulled; upload documents instead", sourceType)
@@ -93,7 +101,7 @@ func FetchWithOptions(ctx context.Context, sourceType, uri, formatHint string, o
 	if format == "auto" {
 		format = DetectFormat(body)
 	}
-	if format != "sigma" && format != "yara" && format != "suricata" && format != "stix" {
+	if format != "sigma" && format != "yara" && format != "suricata" && format != "stix" && format != "misp" {
 		return nil, fmt.Errorf("unsupported feed format %q", format)
 	}
 	return &FetchResult{Body: body, Format: format, ContentType: contentType}, nil
@@ -115,7 +123,7 @@ func readFileLimited(path string) ([]byte, error) {
 	return body, nil
 }
 
-func fetchHTTP(ctx context.Context, rawURL, accept string) ([]byte, string, error) {
+func fetchHTTP(ctx context.Context, rawURL, accept, authToken string) ([]byte, string, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, "", fmt.Errorf("feed URL must be absolute http(s)")
@@ -127,6 +135,9 @@ func fetchHTTP(ctx context.Context, rawURL, accept string) ([]byte, string, erro
 	req.Header.Set("User-Agent", "ARTEX-Ultra/intel-fetch")
 	if accept != "" {
 		req.Header.Set("Accept", accept)
+	}
+	if authToken != "" {
+		req.Header.Set("Authorization", authToken)
 	}
 	resp, err := fetchClient.Do(req)
 	if err != nil {
@@ -152,7 +163,7 @@ type taxiiEnvelope struct {
 	Next    string            `json:"next"`
 }
 
-func fetchTaxii(ctx context.Context, rawURL string, since time.Time) ([]byte, error) {
+func fetchTaxii(ctx context.Context, rawURL string, since time.Time, authToken string) ([]byte, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("TAXII URL must be absolute http(s)")
@@ -169,7 +180,11 @@ func fetchTaxii(ctx context.Context, rawURL string, since time.Time) ([]byte, er
 			q.Set("next", next)
 		}
 		pageURL.RawQuery = q.Encode()
-		body, _, err := fetchHTTP(ctx, pageURL.String(), "application/taxii+json;version=2.1")
+		auth := ""
+		if authToken != "" {
+			auth = "Bearer " + authToken
+		}
+		body, _, err := fetchHTTP(ctx, pageURL.String(), "application/taxii+json;version=2.1", auth)
 		if err != nil {
 			return nil, err
 		}
@@ -199,8 +214,196 @@ func fetchTaxii(ctx context.Context, rawURL string, since time.Time) ([]byte, er
 	return bundle, nil
 }
 
+// maxMispPages bounds pagination of a MISP restSearch export. MISP pages by
+// `page` and returns an empty page when there is nothing left.
+const maxMispPages = 20
+
+// fetchMisp calls MISP's restSearch export and concatenates the pages into one
+// document. The API key is passed verbatim in the Authorization header, which is
+// MISP's documented scheme. `timestamp` is MISP's incremental filter (unix
+// seconds); using the previous run's start time means routine pulls only see
+// attributes added or modified since then.
+func fetchMisp(ctx context.Context, rawURL string, since time.Time, apiKey string) ([]byte, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("MISP URL must be absolute http(s)")
+	}
+	// Accept either the instance root or a restSearch endpoint; the root form is
+	// what operators usually paste.
+	if !strings.Contains(u.Path, "restSearch") {
+		u.Path = strings.TrimSuffix(u.Path, "/") + "/attributes/restSearch"
+	}
+	attrs := []json.RawMessage{}
+	for page := 1; page <= maxMispPages; page++ {
+		pageURL := *u
+		q := pageURL.Query()
+		q.Set("returnFormat", "json")
+		q.Set("page", fmt.Sprint(page))
+		q.Set("limit", "5000")
+		if !since.IsZero() {
+			q.Set("timestamp", fmt.Sprint(since.Unix()))
+		}
+		pageURL.RawQuery = q.Encode()
+		body, _, err := fetchHTTP(ctx, pageURL.String(), "application/json", apiKey)
+		if err != nil {
+			return nil, err
+		}
+		pageAttrs, err := mispPageAttributes(body)
+		if err != nil {
+			return nil, err
+		}
+		if len(pageAttrs) == 0 {
+			break
+		}
+		attrs = append(attrs, pageAttrs...)
+		if len(attrs) > MaxMispAttributes {
+			return nil, fmt.Errorf("MISP export exceeds %d attributes", MaxMispAttributes)
+		}
+		if len(pageAttrs) < 5000 {
+			break
+		}
+	}
+	if len(attrs) == 0 {
+		return nil, nil
+	}
+	doc, err := json.Marshal(map[string]any{"Attribute": attrs})
+	if err != nil {
+		return nil, err
+	}
+	if len(doc) > MaxFetchBytes {
+		return nil, fmt.Errorf("MISP export exceeds %d bytes", MaxFetchBytes)
+	}
+	return doc, nil
+}
+
+// mispPageAttributes accepts the shapes MISP returns across versions: a bare
+// Attribute array, a response envelope with nested events, and the paged
+// {"response": [...]} form.
+func mispPageAttributes(body []byte) ([]json.RawMessage, error) {
+	var probe struct {
+		Attribute []json.RawMessage `json:"Attribute"`
+		Response  json.RawMessage   `json:"response"`
+	}
+	if err := json.Unmarshal(body, &probe); err != nil {
+		return nil, fmt.Errorf("invalid MISP response: %w", err)
+	}
+	if len(probe.Attribute) > 0 {
+		return probe.Attribute, nil
+	}
+	if len(probe.Response) == 0 || string(probe.Response) == "null" {
+		return nil, nil
+	}
+	var events []struct {
+		Event struct {
+			Attribute []json.RawMessage `json:"Attribute"`
+		} `json:"Event"`
+	}
+	if err := json.Unmarshal(probe.Response, &events); err == nil {
+		out := []json.RawMessage{}
+		for _, event := range events {
+			out = append(out, event.Event.Attribute...)
+		}
+		return out, nil
+	}
+	var flat struct {
+		Attribute []json.RawMessage `json:"Attribute"`
+	}
+	if err := json.Unmarshal(probe.Response, &flat); err != nil {
+		return nil, fmt.Errorf("unrecognized MISP response shape: %w", err)
+	}
+	return flat.Attribute, nil
+}
+
 // DetectFormat classifies an untrusted feed body. The parser that consumes the
 // body still validates it; this only picks which boundary parser to call.
+// TaxiiCollection is one collection advertised by a TAXII 2.1 discovery
+// document. Operators pick one and use its `objects` URL as a source URI.
+type TaxiiCollection struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	CanRead     bool   `json:"can_read"`
+	ObjectsURL  string `json:"objects_url"`
+	RootURL     string `json:"root_url"`
+}
+
+// DiscoverTaxiiCollections walks a TAXII 2.1 discovery document
+// (`<base>/taxii2/`) through its api_roots to each root's collections. The
+// result only lists what the server advertises; nothing is fetched from the
+// collections themselves, so discovery cannot pull an unbounded feed.
+func DiscoverTaxiiCollections(ctx context.Context, baseURL, authToken string) ([]TaxiiCollection, error) {
+	base, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" {
+		return nil, fmt.Errorf("TAXII base URL must be absolute http(s)")
+	}
+	auth := ""
+	if authToken != "" {
+		auth = "Bearer " + authToken
+	}
+	discovery := *base
+	if !strings.HasSuffix(discovery.Path, "/taxii2/") {
+		discovery.Path = strings.TrimSuffix(discovery.Path, "/") + "/taxii2/"
+	}
+	body, _, err := fetchHTTP(ctx, discovery.String(), "application/taxii+json;version=2.1", auth)
+	if err != nil {
+		return nil, err
+	}
+	var doc struct {
+		APIRoots json.RawMessage `json:"api_roots"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil, fmt.Errorf("invalid TAXII discovery document: %w", err)
+	}
+	var roots []string
+	if len(doc.APIRoots) > 0 {
+		if err := json.Unmarshal(doc.APIRoots, &roots); err != nil {
+			return nil, fmt.Errorf("invalid api_roots in TAXII discovery document: %w", err)
+		}
+	}
+	if roots == nil {
+		// Some servers serve a collections document directly at the discovery
+		// URL. Accept that only when the body actually has a collections array;
+		// otherwise this is not a TAXII endpoint and must be reported as such.
+		if !json.Valid(body) || !strings.Contains(string(body), `"collections"`) {
+			return nil, errors.New("response is not a TAXII 2.1 discovery or collections document")
+		}
+		roots = []string{discovery.String()}
+	}
+	out := []TaxiiCollection{}
+	for _, root := range roots {
+		rootURL, err := url.Parse(strings.TrimSpace(root))
+		if err != nil || (rootURL.Scheme != "http" && rootURL.Scheme != "https") {
+			continue
+		}
+		collections := *rootURL
+		collections.Path = strings.TrimSuffix(collections.Path, "/") + "/collections/"
+		body, _, err := fetchHTTP(ctx, collections.String(), "application/taxii+json;version=2.1", auth)
+		if err != nil {
+			return nil, err
+		}
+		var page struct {
+			Collections []struct {
+				ID          string `json:"id"`
+				Title       string `json:"title"`
+				Description string `json:"description"`
+				CanRead     bool   `json:"can_read"`
+			} `json:"collections"`
+		}
+		if err := json.Unmarshal(body, &page); err != nil {
+			return nil, fmt.Errorf("invalid TAXII collections document: %w", err)
+		}
+		for _, c := range page.Collections {
+			objects := *rootURL
+			objects.Path = strings.TrimSuffix(objects.Path, "/") + "/collections/" + url.PathEscape(c.ID) + "/objects/"
+			out = append(out, TaxiiCollection{
+				ID: c.ID, Title: c.Title, Description: c.Description,
+				CanRead: c.CanRead, ObjectsURL: objects.String(), RootURL: rootURL.String(),
+			})
+		}
+	}
+	return out, nil
+}
+
 func DetectFormat(body []byte) string {
 	trimmed := strings.TrimSpace(strings.TrimPrefix(string(body), "\ufeff"))
 	if trimmed == "" {

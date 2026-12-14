@@ -131,6 +131,7 @@ import type {
   TaskSchedule,
   TaskScopeRow,
   TaskTemplate,
+  TaxiiCollection,
   ThreatIndicator,
   TokenTotal,
   TokenUsage,
@@ -1880,13 +1881,16 @@ export const api = {
     notes?: string;
     default_format?: SecuritySource["default_format"];
     sync_interval_seconds?: number;
+    auth_token?: string;
   }) => post<SecuritySource>("/v1/security/sources", input),
   setSecuritySourceEnabled: (id: number, enabled: boolean) =>
     post<SecuritySource>(`/v1/security/sources/${id}/enabled`, { enabled }),
   updateSecuritySourceSchedule: (
     id: number,
-    input: { sync_interval_seconds: number; default_format: SecuritySource["default_format"] },
+    input: { sync_interval_seconds: number; default_format: SecuritySource["default_format"]; auth_token?: string },
   ) => post<SecuritySource>(`/v1/security/sources/${id}/schedule`, input),
+  discoverTaxiiCollections: (base_url: string, auth_token?: string) =>
+    post<{ collections: TaxiiCollection[] }>("/v1/security/taxii/discover", { base_url, auth_token: auth_token ?? "" }),
   securitySyncRuns: (id: number) =>
     get<{ runs: SourceSyncRun[] }>(`/v1/security/sources/${id}/sync-runs`).then((r) => arr(r.runs)),
   securitySyncSource: (id: number, documents: string[] = []) =>
