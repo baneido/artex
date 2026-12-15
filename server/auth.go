@@ -152,7 +152,10 @@ func (s *Server) identityForToken(tok string) (authIdentity, bool) {
 	// this feature carry no epoch; they stay valid only while no revocation has
 	// happened (epoch 1), so upgrading does not log everyone out.
 	if s.m != nil && s.m.pg != nil {
-		current := s.m.pg.SessionEpoch()
+		current, err := s.m.pg.SessionEpochStrict()
+		if err != nil {
+			return authIdentity{}, false
+		}
 		epoch, has := claims["ep"].(float64)
 		if (!has && current != 1) || (has && int64(epoch) != current) {
 			return authIdentity{}, false
@@ -426,6 +429,10 @@ func (s *Server) changeUserPassword(w http.ResponseWriter, pg *db.DB, id authIde
 	writeJSON(w, 200, map[string]any{"ok": true, "token": tok})
 }
 
+// dummyPasswordHash is compared against when the account does not exist or is
+// disabled, so those cases cost the same bcrypt time as a wrong password.
+var dummyPasswordHash, _ = bcrypt.GenerateFromPassword([]byte("artex-dummy-password"), bcrypt.DefaultCost)
+
 // loginNamedUser authenticates an account created through user management.
 // Unknown, disabled and wrong-password cases share one reply so the endpoint
 // does not reveal which accounts exist.
@@ -435,7 +442,12 @@ func (s *Server) loginNamedUser(w http.ResponseWriter, pg *db.DB, username, pass
 		writeProductError(w, 503, "data_unavailable", errDataSourceUnavailable, nil)
 		return
 	}
-	if u == nil || !u.Enabled || bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password)) != nil {
+	hash := dummyPasswordHash
+	if u != nil && u.Enabled {
+		hash = []byte(u.PasswordHash)
+	}
+	// Always run bcrypt so response time does not reveal which accounts exist.
+	if bcrypt.CompareHashAndPassword(hash, []byte(password)) != nil || u == nil || !u.Enabled {
 		writeProductError(w, 401, "invalid_credentials", "incorrect username or password", nil)
 		return
 	}

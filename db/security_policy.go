@@ -104,14 +104,34 @@ func (d *DB) GetInt64(key string, def int64) int64 {
 	return n
 }
 
-// SessionEpoch returns the current revocation counter.
+// SessionEpoch returns the current revocation counter (1 when unset or unreadable).
+// Use SessionEpochStrict where a read failure must not be treated as "never revoked".
 func (d *DB) SessionEpoch() int64 { return d.GetInt64(settingSessionEpoch, 1) }
 
+// SessionEpochStrict returns the revocation counter, or an error when it cannot be
+// read, so token verification can fail closed instead of assuming epoch 1.
+func (d *DB) SessionEpochStrict() (int64, error) {
+	v, ok, err := d.GetSetting(settingSessionEpoch)
+	if err != nil {
+		return 0, err
+	}
+	if !ok || strings.TrimSpace(v) == "" {
+		return 1, nil
+	}
+	return strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+}
+
 // BumpSessionEpoch revokes every token issued so far: tokens carry the epoch
-// they were minted under, and identityForToken rejects a stale value.
+// they were minted under, and identityForToken rejects a stale value. The
+// increment is one statement, so a failed or concurrent read cannot roll the
+// counter back to an older value and revive revoked tokens.
 func (d *DB) BumpSessionEpoch() (int64, error) {
-	next := d.SessionEpoch() + 1
-	if err := d.SetSetting(settingSessionEpoch, strconv.FormatInt(next, 10)); err != nil {
+	var next int64
+	err := d.QueryRow(`
+INSERT INTO settings(key, value) VALUES ($1, '2')
+ON CONFLICT (key) DO UPDATE SET value = (settings.value::bigint + 1)::text, updated_at = now()
+RETURNING value::bigint`, settingSessionEpoch).Scan(&next)
+	if err != nil {
 		return 0, err
 	}
 	return next, nil

@@ -1,7 +1,10 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -88,6 +91,8 @@ func requiredPermission(r *http.Request) rolePerm {
 			return permRead
 		}
 		switch {
+		case strings.HasSuffix(p, "/transition") && transitionNeedsApproval(r):
+			return permSecurityApprove
 		case strings.HasSuffix(p, "/approve"), strings.HasSuffix(p, "/reject"),
 			strings.Contains(p, "/releases"), strings.Contains(p, "/release-key"),
 			strings.HasSuffix(p, "/gate"):
@@ -95,6 +100,21 @@ func requiredPermission(r *http.Request) rolePerm {
 		default:
 			return permSecurityWrite
 		}
+	}
+	// System administration: backups hold every table (password hashes, API keys),
+	// updates replace the binary, settings and LLM profiles hold credentials, and
+	// custom tools, skills, MCP servers and notify channels run code or reach out
+	// with stored secrets. These are admin-only, reads included where they expose
+	// secrets (backup export).
+	if strings.HasPrefix(p, "/api/system/backup") || strings.HasPrefix(p, "/api/update/") ||
+		strings.HasPrefix(p, "/api/mcp-server/") {
+		return permAdmin
+	}
+	if !read && (strings.HasPrefix(p, "/api/settings") || strings.HasPrefix(p, "/api/llm") ||
+		strings.HasPrefix(p, "/api/tools/custom") || strings.HasPrefix(p, "/api/skills") ||
+		strings.HasPrefix(p, "/api/mcp") || strings.HasPrefix(p, "/api/notify/channels") ||
+		p == "/api/gc") {
+		return permAdmin
 	}
 	// Intercept/asset policies are security state too. Deciding an individual
 	// "ask" stays an operator action; editing the rule set does not.
@@ -106,6 +126,30 @@ func requiredPermission(r *http.Request) rolePerm {
 		return permRead
 	}
 	return permOperate
+}
+
+// transitionNeedsApproval reports whether a rule transition request moves the
+// rule to approved or active. The body is restored for the handler.
+func transitionNeedsApproval(r *http.Request) bool {
+	if r.Body == nil {
+		return true
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	if err != nil {
+		return true
+	}
+	var req struct {
+		Status string `json:"status"`
+	}
+	if json.Unmarshal(body, &req) != nil {
+		return true
+	}
+	switch strings.TrimSpace(req.Status) {
+	case db.RuleStatusApproved, db.RuleStatusActive:
+		return true
+	}
+	return false
 }
 
 func authorize(r *http.Request, id authIdentity) bool {
