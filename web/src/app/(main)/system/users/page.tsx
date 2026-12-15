@@ -3,7 +3,6 @@
 import * as React from "react";
 
 import { KeyRoundIcon, PencilIcon, PlusIcon, Trash2Icon, UsersIcon } from "lucide-react";
-import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
@@ -22,6 +21,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useUltraTranslations } from "@/i18n/use-ultra-translations";
 import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
 import type { SecurityRole, SecurityUser } from "@/lib/types";
@@ -37,7 +37,7 @@ const ROLE_TONE: Record<SecurityRole, string> = {
 };
 
 export default function UsersPage() {
-  const t = useTranslations("usersPage");
+  const t = useUltraTranslations("usersPage");
   const me = auth.getCurrentUser();
   const [users, setUsers] = React.useState<SecurityUser[]>([]);
   const [roles, setRoles] = React.useState<SecurityRole[]>([]);

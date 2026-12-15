@@ -902,8 +902,8 @@ export default function InterceptPage() {
                               }
                             >
                               {new Date(rule.expires_at).getTime() <= Date.now()
-                                ? t("rules.expired")
-                                : t("rules.expiresAt", { at: new Date(rule.expires_at).toLocaleString() })}
+                                ? ui("ultra.intercept.expired")
+                                : ui("ultra.intercept.expiresAt", { at: new Date(rule.expires_at).toLocaleString() })}
                             </div>
                           )}
                         </TableCell>
@@ -1103,7 +1103,7 @@ export default function InterceptPage() {
 
             <Separator />
 
-            <Field label={t("editor.expiresAt")} hint={t("editor.expiresAtHint")}>
+            <Field label={ui("ultra.intercept.editor.expiresAt")} hint={ui("ultra.intercept.editor.expiresAtHint")}>
               <div className="flex items-center gap-2">
                 <Input
                   type="datetime-local"
@@ -1113,7 +1113,7 @@ export default function InterceptPage() {
                 />
                 {form.expires_at && (
                   <Button type="button" variant="ghost" size="sm" onClick={() => set({ expires_at: "" })}>
-                    {t("editor.clearExpiry")}
+                    {ui("ultra.intercept.editor.clearExpiry")}
                   </Button>
                 )}
               </div>

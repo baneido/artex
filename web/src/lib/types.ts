@@ -2019,6 +2019,8 @@ export interface TaskFileListing {
   size: number;
   truncated: boolean;
   missing: boolean;
+}
+
 // ---- Security Intelligence Hub (C01) ----
 
 export interface SecuritySource {

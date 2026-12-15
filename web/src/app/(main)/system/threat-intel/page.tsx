@@ -3,7 +3,6 @@
 import * as React from "react";
 
 import { CheckIcon, ChevronDownIcon, PlusIcon, RefreshCwIcon, ShieldCheckIcon, XIcon } from "lucide-react";
-import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -16,6 +15,7 @@ import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
+import { useUltraTranslations } from "@/i18n/use-ultra-translations";
 import { api } from "@/lib/api";
 import type {
   AuditHealth,
@@ -114,7 +114,7 @@ const NEXT_STATUS: Partial<Record<RuleStatus, RuleStatus[]>> = {
 };
 
 export default function ThreatIntelPage() {
-  const t = useTranslations("threatIntel");
+  const t = useUltraTranslations("threatIntel");
   const [sources, setSources] = React.useState<SecuritySource[]>([]);
   const [imports, setImports] = React.useState<RuleImport[]>([]);
   const [rules, setRules] = React.useState<DetectionRule[]>([]);
@@ -1317,7 +1317,7 @@ export default function ThreatIntelPage() {
 }
 
 function AddSourceDialog(props: { open: boolean; onOpenChange: (v: boolean) => void; onCreated: () => void }) {
-  const t = useTranslations("threatIntel");
+  const t = useUltraTranslations("threatIntel");
   const [name, setName] = React.useState("");
   const [uri, setUri] = React.useState("");
   const [license, setLicense] = React.useState("");
@@ -1483,7 +1483,7 @@ function TaxiiDiscoverDialog(props: {
   onOpenChange: (v: boolean) => void;
   onPick: (collection: TaxiiCollection) => void;
 }) {
-  const t = useTranslations("threatIntel");
+  const t = useUltraTranslations("threatIntel");
   const [baseURL, setBaseURL] = React.useState("");
   const [token, setToken] = React.useState("");
   const [collections, setCollections] = React.useState<TaxiiCollection[]>([]);
@@ -1553,7 +1553,7 @@ function ScheduleSourceDialog(props: {
   onOpenChange: (v: boolean) => void;
   onSaved: () => void;
 }) {
-  const t = useTranslations("threatIntel");
+  const t = useUltraTranslations("threatIntel");
   const [hours, setHours] = React.useState("0");
   const [format, setFormat] = React.useState<SecuritySource["default_format"]>("auto");
   const [saving, setSaving] = React.useState(false);
@@ -1640,7 +1640,7 @@ function ImportRuleDialog(props: {
   sources: SecuritySource[];
   onImported: () => void;
 }) {
-  const t = useTranslations("threatIntel");
+  const t = useUltraTranslations("threatIntel");
   const [content, setContent] = React.useState("");
   const [sourceId, setSourceId] = React.useState<string>("none");
   const [format, setFormat] = React.useState<"sigma" | "stix" | "yara" | "suricata">("sigma");
@@ -1742,7 +1742,7 @@ function RuleDetailDialog(props: {
   onOpenChange: (v: boolean) => void;
   onRollback: (rule: DetectionRule, version: number) => Promise<void>;
 }) {
-  const t = useTranslations("threatIntel");
+  const t = useUltraTranslations("threatIntel");
   const detail = props.detail;
   return (
     <Dialog open={detail !== null} onOpenChange={props.onOpenChange}>
