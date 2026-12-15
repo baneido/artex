@@ -55,7 +55,7 @@ func TestHoneypotApprovalFailsClosedWithoutQueue(t *testing.T) {
 		return &a
 	})
 	res := g.preToolUse(context.Background(), hook.Event{ToolName: "WebFetch", Input: json.RawMessage(`{"url":"https://target.example"}`)})
-	if res.Decision != "block" || !strings.Contains(res.Message, "人工审批") {
+	if res.Decision != "block" || !strings.Contains(res.Message, "manual approval") {
 		t.Fatalf("approval fallback=%+v", res)
 	}
 }

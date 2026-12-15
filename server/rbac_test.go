@@ -57,7 +57,6 @@ func newRBACRig(t *testing.T) *rbacRig {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM settings WHERE key=$1`, authPassKey) })
-	s.setPassHash(string(hash))
 	rig := &rbacRig{t: t, s: s, pg: d, h: s.requireAuth(s.requirePermission(mux))}
 	rig.token = rig.login(t, "ARTEX", "admin-pass-123")
 	return rig

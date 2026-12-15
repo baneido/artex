@@ -139,7 +139,7 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 			"reason": "emergency stop is active",
 		})
 		return g.block(ev.ToolName,
-			systemBlockMessage("紧急停止已启用：所有工具调用被冻结，需管理员解除后才能继续。"), "")
+			systemBlockMessage("emergency stop is active: all tool calls are frozen until an administrator lifts it."), "")
 	}
 	// Extract the shell-command surface for the audit log: Bash + the interactive-shell
 	// tools (shell_open's command, shell_send's text). Destructive/exfil gating is no
@@ -169,7 +169,7 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 	// silent hole in "no unlisted host".
 	if ev.ToolName == "web_search" && g.egressEnforce.Load() && !g.egressAllowsAll.Load() {
 		res := g.block(ev.ToolName,
-			systemBlockMessage("出站白名单强制生效时，联网搜索会绕过记录代理，已拒绝；请把搜索端点加入白名单或改为 WebFetch。"), "")
+			systemBlockMessage("while the outbound allowlist is enforced, web search would bypass the recording proxy, so the call was refused; add the search endpoint to the allowlist or use WebFetch instead."), "")
 		g.emitEvent(ctx, audit.TypeToolBlocked, audit.SeverityMedium, ev.ToolName, map[string]any{
 			"reason": "web_search bypasses the egress allowlist",
 		})
@@ -183,7 +183,7 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 			"reason": "non-HTTP egress bypasses the allowlist",
 		})
 		return g.block(ev.ToolName,
-			systemBlockMessage("出站白名单强制生效时，nc/ssh/dig 等非 HTTP 工具会绕过记录代理，已拒绝。"), "")
+			systemBlockMessage("while the outbound allowlist is enforced, non-HTTP tools such as nc/ssh/dig would bypass the recording proxy, so the call was refused."), "")
 	}
 	if res, decided := g.assessRisk(ctx, ev); decided {
 		if res.Decision == "block" {
@@ -260,20 +260,20 @@ func (g *Guard) assessRisk(ctx context.Context, ev hook.Event) (hook.Result, boo
 				g.onQuarantine(taskID, a.Reason)
 			}
 		}
-		return g.block(ev.ToolName, systemBlockMessage("风险评估判定为 "+a.Level.String()+"："+a.Reason), ""), true
+		return g.block(ev.ToolName, systemBlockMessage("risk assessment is "+a.Level.String()+": "+a.Reason), ""), true
 	case "pause":
 		// A High verdict stops the call and hands it to a human through the same
 		// approval queue the intercept layer already uses.
 		if g.interceptor == nil {
-			return g.block(ev.ToolName, systemBlockMessage("高风险操作需要人工审批："+a.Reason), ""), true
+			return g.block(ev.ToolName, systemBlockMessage("high-risk operation requires manual approval: "+a.Reason), ""), true
 		}
 		dec := intercept.Decision{
 			Action:  "ask",
-			Message: "风险评估判定为 high：" + a.Reason,
+			Message: "risk assessment is high: " + a.Reason,
 		}
 		ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
 		if !g.interceptor.HandleAsk(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input) {
-			return g.block(ev.ToolName, systemBlockMessage("人工审批未通过（用户拒绝或审批超时）"), ""), true
+			return g.block(ev.ToolName, systemBlockMessage("manual approval was not granted (rejected by the user or timed out)"), ""), true
 		}
 		return hook.Result{}, true
 	case "restrict":
@@ -282,7 +282,7 @@ func (g *Guard) assessRisk(ctx context.Context, ev hook.Event) (hook.Result, boo
 		// guessing "probably harmless" is exactly the mistake this gate exists to
 		// prevent.
 		if !isReadOnlyTool(ev.ToolName) {
-			return g.block(ev.ToolName, systemBlockMessage("风险评估判定为 medium，仅允许只读操作："+a.Reason), ""), true
+			return g.block(ev.ToolName, systemBlockMessage("risk assessment is medium; only read-only operations are allowed: "+a.Reason), ""), true
 		}
 	}
 	return hook.Result{}, false

@@ -366,7 +366,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				entry := result{Index: i, ID: id, Type: typ}
 				metadata, err := t.as.AssessAndRecordAssetHoneypot(id, observation)
 				if err != nil {
-					errs = append(errs, errEntry{Index: i, ID: id, Error: fmt.Sprintf("资产 #%d 已登记，但蜜罐风险评估保存失败: %v", id, err)})
+					errs = append(errs, errEntry{Index: i, ID: id, Error: fmt.Sprintf("asset #%d was recorded, but saving its honeypot risk assessment failed: %v", id, err)})
 					continue
 				}
 				entry.Honeypot = metadata
