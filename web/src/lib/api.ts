@@ -17,8 +17,10 @@ import type {
   AssetInterceptRule,
   AssetInterceptRuleInput,
   Audit,
+  AuditHealth,
   BatchCategoryItem,
   BatchControlItem,
+  ChainVerification,
   ChatAttachment,
   CommandRecord,
   Company,
@@ -32,6 +34,7 @@ import type {
   DailyTokenBucket,
   DeleteTaskOptions,
   DeleteTaskResult,
+  DetectionRule,
   Edge,
   EgressReport,
   EvidenceBodyPreview,
@@ -62,6 +65,9 @@ import type {
   InterceptRule,
   JudgeConfig,
   JudgeUsage,
+  LabRun,
+  LabScenario,
+  LabSummary,
   LLMPoolStatus,
   LLMProfile,
   LLMRecordDetail,
@@ -78,21 +84,38 @@ import type {
   NotificationDelivery,
   NotificationFilter,
   NotificationMeta,
+  PolicyDecision,
+  PolicyDecisionSummary,
   PromptVar,
   PromptVersion,
   ProxyPoolEntry,
   ProxySwitchLog,
   RepeaterSendRequest,
   RepeaterSendResponse,
+  RegressionGate,
+  ReleaseDiff,
+  ReleaseKeyStatus,
+  ReleasePackage,
+  RuleImport,
+  RuleStatus,
+  RuleVersion,
+  RuntimePolicy,
+  SecurityEvent,
+  SecurityFinding,
+  SecurityRole,
+  SecuritySource,
+  SecurityUser,
   SessionTokenUsage,
   Settings,
   Severity,
   SkillCall,
   SkillItem,
+  SourceSyncRun,
   SSProject,
   SSTask,
   Stats,
   SystemMetrics,
+  StixImportResult,
   Task,
   TaskArchive,
   TaskArchivePage,
@@ -108,6 +131,8 @@ import type {
   TaskSchedule,
   TaskScopeRow,
   TaskTemplate,
+  TaxiiCollection,
+  ThreatIndicator,
   TokenTotal,
   TokenUsage,
   Tool,
@@ -119,7 +144,11 @@ import type {
   TrafficResp,
   UpdateCheck,
   UpdateSettings,
+  UpgradeProposal,
   UsageStats,
+  ValidationPlan,
+  ValidationReport,
+  ValidationRun,
   WorkspaceFile,
   WorkspaceListing,
 } from "@/lib/types";
@@ -463,10 +492,21 @@ export const api = {
 
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean }>("/auth/status"),
+  me: () => get<{ username: string; role: SecurityRole }>("/auth/me"),
   login: (username: string, password: string) => post<{ token: string }>("/auth/login", { username, password }),
   initPassword: (password: string) => post<{ token: string }>("/auth/init", { password }),
   changePassword: (oldPassword: string, newPassword: string) =>
     post<{ ok: boolean }>("/auth/change-password", { old_password: oldPassword, new_password: newPassword }),
+
+  // ---- RBAC users (admin only) ----
+  securityUsers: () => get<{ users: SecurityUser[]; roles: SecurityRole[]; builtin: string }>("/v1/security/users"),
+  createSecurityUser: (input: { username: string; password: string; role: SecurityRole }) =>
+    post<SecurityUser>("/v1/security/users", input),
+  updateSecurityUser: (id: number, input: { role: SecurityRole; enabled: boolean }) =>
+    patch<SecurityUser>(`/v1/security/users/${id}`, input),
+  resetSecurityUserPassword: (id: number, password: string) =>
+    post<{ ok: boolean }>(`/v1/security/users/${id}/password`, { password }),
+  deleteSecurityUser: (id: number) => del<{ deleted: number }>(`/v1/security/users/${id}`),
 
   // ---- tasks ----
   tasks: () =>
@@ -1685,10 +1725,12 @@ export const api = {
 
   // ---- asset intercept rules (asset blocking: global blocklist) ----
   assetInterceptRules: () => get<{ rules: AssetInterceptRule[] }>("/asset-intercept/rules").then((r) => arr(r.rules)),
-  createAssetInterceptRule: (rule: Pick<AssetInterceptRule, "enabled" | "kind" | "pattern" | "note">) =>
+  createAssetInterceptRule: (rule: Pick<AssetInterceptRule, "enabled" | "kind" | "pattern" | "note" | "expires_at">) =>
     post<AssetInterceptRule>("/asset-intercept/rules", rule),
-  updateAssetInterceptRule: (id: number, rule: Pick<AssetInterceptRule, "enabled" | "kind" | "pattern" | "note">) =>
-    put<AssetInterceptRule>(`/asset-intercept/rules/${id}`, rule),
+  updateAssetInterceptRule: (
+    id: number,
+    rule: Pick<AssetInterceptRule, "enabled" | "kind" | "pattern" | "note" | "expires_at">,
+  ) => put<AssetInterceptRule>(`/asset-intercept/rules/${id}`, rule),
   deleteAssetInterceptRule: (id: number) => del<{ deleted: number }>(`/asset-intercept/rules/${id}`),
   toggleAssetInterceptRule: (id: number, enabled: boolean) =>
     post<{ ok: boolean; enabled: boolean }>(`/asset-intercept/rules/${id}/toggle`, { enabled }),
@@ -1825,4 +1867,160 @@ export const api = {
   // Returns 202 immediately; the actual download runs in the background and progress goes through /api/update/stream.
   applyUpdate: () => post<{ ok: boolean; target: string }>(`/update/apply`),
   rollbackUpdate: () => post<{ ok: boolean }>(`/update/rollback`),
+
+  // ---- security intelligence (C01) ----
+  securitySources: () => get<{ sources: SecuritySource[] }>("/v1/security/sources").then((r) => arr(r.sources)),
+  createSecuritySource: (input: {
+    name: string;
+    source_type: SecuritySource["source_type"];
+    source_uri?: string;
+    license?: string;
+    license_url?: string;
+    trust_level?: SecuritySource["trust_level"];
+    enabled?: boolean;
+    notes?: string;
+    default_format?: SecuritySource["default_format"];
+    sync_interval_seconds?: number;
+    auth_token?: string;
+  }) => post<SecuritySource>("/v1/security/sources", input),
+  setSecuritySourceEnabled: (id: number, enabled: boolean) =>
+    post<SecuritySource>(`/v1/security/sources/${id}/enabled`, { enabled }),
+  updateSecuritySourceSchedule: (
+    id: number,
+    input: { sync_interval_seconds: number; default_format: SecuritySource["default_format"]; auth_token?: string },
+  ) => post<SecuritySource>(`/v1/security/sources/${id}/schedule`, input),
+  discoverTaxiiCollections: (base_url: string, auth_token?: string) =>
+    post<{ collections: TaxiiCollection[] }>("/v1/security/taxii/discover", { base_url, auth_token: auth_token ?? "" }),
+  securitySyncRuns: (id: number) =>
+    get<{ runs: SourceSyncRun[] }>(`/v1/security/sources/${id}/sync-runs`).then((r) => arr(r.runs)),
+  securitySyncSource: (id: number, documents: string[] = []) =>
+    post<{ run_id: number; status: string; format?: string; imported: number; rejected: number; error?: string }>(
+      `/v1/security/sources/${id}/sync`,
+      { documents },
+    ),
+  securityImports: (status?: RuleImport["status"]) => {
+    const q = status ? `?status=${status}` : "";
+    return get<{ imports: RuleImport[] }>(`/v1/security/imports${q}`).then((r) => arr(r.imports));
+  },
+  securityImportRule: (content: string, sourceId?: number | null, format: "sigma" | "yara" | "suricata" = "sigma") =>
+    post<{ import: RuleImport; imports?: RuleImport[]; duplicate: boolean; rejected?: number }>(
+      "/v1/security/rules/import",
+      {
+        content,
+        source_id: sourceId ?? null,
+        format,
+      },
+    ),
+  securityImportStix: (content: string, sourceId?: number | null) =>
+    post<StixImportResult>("/v1/security/stix/import", { content, source_id: sourceId ?? null }),
+  securityPromoteImport: (id: number, changelog?: string) =>
+    post<{ rule: DetectionRule; version: number }>(`/v1/security/imports/${id}/promote`, {
+      changelog: changelog ?? "",
+    }),
+  securityRejectImport: (id: number, reason: string) =>
+    post<{ rejected: number }>(`/v1/security/imports/${id}/reject`, { reason }),
+  securityRules: (status?: RuleStatus) => {
+    const q = status ? `?status=${status}` : "";
+    return get<{ rules: DetectionRule[] }>(`/v1/security/rules${q}`).then((r) => arr(r.rules));
+  },
+  securityRule: (id: number) => get<{ rule: DetectionRule; versions: RuleVersion[] }>(`/v1/security/rules/${id}`),
+  securityRuleVersion: (id: number, version: number) =>
+    get<RuleVersion>(`/v1/security/rules/${id}/versions/${version}`),
+  securityTransitionRule: (id: number, status: RuleStatus) =>
+    post<DetectionRule>(`/v1/security/rules/${id}/transition`, { status }),
+  securityRollbackRule: (id: number, version: number) =>
+    post<DetectionRule>(`/v1/security/rules/${id}/rollback`, { version }),
+  securityIndicators: (type?: ThreatIndicator["type"]) => {
+    const q = type ? `?type=${type}` : "";
+    return get<{ indicators: ThreatIndicator[] }>(`/v1/security/indicators${q}`).then((r) => arr(r.indicators));
+  },
+  securityRuntimePolicy: () => get<RuntimePolicy>("/v1/security/policy"),
+  setSecurityRuntimePolicy: (policy: RuntimePolicy) => put<RuntimePolicy>("/v1/security/policy", policy),
+  securityEmergencyStop: (stop: boolean, reason = "") =>
+    post<{ emergency_stop: boolean; paused_tasks: number; session_epoch: number }>("/v1/security/emergency-stop", {
+      stop,
+      reason,
+    }),
+  securityDecisions: (opts?: { task?: string; minRisk?: string; limit?: number }) => {
+    const sp = new URLSearchParams();
+    if (opts?.task) sp.set("task", opts.task);
+    if (opts?.minRisk) sp.set("min_risk", opts.minRisk);
+    if (opts?.limit) sp.set("limit", String(opts.limit));
+    const q = sp.toString();
+    return get<{ decisions: PolicyDecision[] }>(`/v1/security/decisions${q ? `?${q}` : ""}`).then((r) =>
+      arr(r.decisions),
+    );
+  },
+  securityDecisionSummary: () => get<PolicyDecisionSummary>("/v1/security/decisions/summary"),
+  securityEvents: (opts?: { task?: string; trace?: string; type?: string; minSeverity?: string; limit?: number }) => {
+    const sp = new URLSearchParams();
+    if (opts?.task) sp.set("task", opts.task);
+    if (opts?.trace) sp.set("trace", opts.trace);
+    if (opts?.type) sp.set("type", opts.type);
+    if (opts?.minSeverity) sp.set("min_severity", opts.minSeverity);
+    if (opts?.limit) sp.set("limit", String(opts.limit));
+    const q = sp.toString();
+    return get<{ events: SecurityEvent[] }>(`/v1/security/events${q ? `?${q}` : ""}`).then((r) => arr(r.events));
+  },
+  securityTaskTimeline: (taskId: string) =>
+    get<{ task_id: string; events: SecurityEvent[] }>(`/v1/security/tasks/${encodeURIComponent(taskId)}/timeline`).then(
+      (r) => arr(r.events),
+    ),
+  securityVerifyChain: () => get<ChainVerification>("/v1/security/events/verify"),
+  securityAuditHealth: () => get<AuditHealth>("/v1/security/events/health"),
+  securityLabScenarios: () =>
+    get<{ scenarios: LabScenario[] }>("/v1/security/lab/scenarios").then((r) => arr(r.scenarios)),
+  securityLabRuns: (scenarioId?: number) =>
+    get<{ runs: LabRun[] }>(`/v1/security/lab/runs${scenarioId ? `?scenario=${scenarioId}` : ""}`).then((r) =>
+      arr(r.runs),
+    ),
+  securityLabRunAll: () => post<{ pass: number; fail: number; runs: LabRun[] }>("/v1/security/lab/run-all"),
+  securityLabRunScenario: (id: number) => post<LabRun>(`/v1/security/lab/scenarios/${id}/run`),
+  securityLabSetEnabled: (id: number, enabled: boolean) =>
+    post<LabScenario>(`/v1/security/lab/scenarios/${id}/enabled`, { enabled }),
+  securityLabSummary: () => get<LabSummary>("/v1/security/lab/summary"),
+  securityValidationPlans: () =>
+    get<{ plans: ValidationPlan[] }>("/v1/security/validation/plans").then((r) => arr(r.plans)),
+  securityValidationRuns: (planId: number) =>
+    get<{ runs: ValidationRun[] }>(`/v1/security/validation/plans/${planId}/runs`).then((r) => arr(r.runs)),
+  securityValidationReport: (runId: number) => get<ValidationReport>(`/v1/security/validation/runs/${runId}/report`),
+  securityApproveValidationPlan: (id: number) => post<ValidationPlan>(`/v1/security/validation/plans/${id}/approve`),
+  securityStartValidationRun: (id: number) => post<ValidationRun>(`/v1/security/validation/plans/${id}/run`),
+  securityFindings: (status?: string) =>
+    get<{ findings: SecurityFinding[] }>(`/v1/security/findings${status ? `?status=${status}` : ""}`).then((r) =>
+      arr(r.findings),
+    ),
+  securityFindingsFromValidation: (runId: number) =>
+    post<{ findings: SecurityFinding[] }>(`/v1/security/findings/from-validation/${runId}`),
+  securityProposals: () =>
+    get<{ proposals: UpgradeProposal[] }>("/v1/security/proposals").then((r) => arr(r.proposals)),
+  securityDecideProposal: (id: number, approve: boolean) =>
+    post<UpgradeProposal>(`/v1/security/proposals/${id}/${approve ? "approve" : "reject"}`),
+  securityReleases: () => get<{ releases: ReleasePackage[] }>("/v1/security/releases").then((r) => arr(r.releases)),
+  securityCreateRelease: (proposalId: number) =>
+    post<ReleasePackage>("/v1/security/releases", { proposal_id: proposalId }),
+  securityReleaseKey: () => get<ReleaseKeyStatus>("/v1/security/release-key"),
+  securityRotateReleaseKey: () => post<ReleaseKeyStatus>("/v1/security/release-key/rotate"),
+  securityVerifyRelease: (id: number) => get<{ valid: boolean; reason?: string }>(`/v1/security/releases/${id}/verify`),
+  securityProposalGate: (id: number) =>
+    get<{ gate: RegressionGate | null }>(`/v1/security/proposals/${id}/gate`).then((r) => r.gate),
+  securityRunProposalGate: (id: number) => post<RegressionGate>(`/v1/security/proposals/${id}/gate`),
+  securityReleaseDiff: (id: number) => get<ReleaseDiff>(`/v1/security/releases/${id}/diff`),
+  securityReleasePackageUrl: (id: number) => `/api/v1/security/releases/${id}/package`,
+  securityRollbackRelease: (id: number) =>
+    post<{ rolled_back: ReleasePackage; current: ReleasePackage | null }>(`/v1/security/releases/${id}/rollback`),
+  securityEventsExportUrl: (opts?: { task?: string; format?: "jsonl" | "csv" }) => {
+    const sp = new URLSearchParams();
+    if (opts?.task) sp.set("task", opts.task);
+    sp.set("format", opts?.format ?? "jsonl");
+    return `/api/v1/security/events/export?${sp}`;
+  },
+  securityImportIndicators: (
+    indicators: { type: ThreatIndicator["type"]; value: string; confidence?: number }[],
+    sourceId?: number | null,
+  ) =>
+    post<{ imported: number }>("/v1/security/indicators/import", {
+      indicators,
+      source_id: sourceId ?? null,
+    }),
 };

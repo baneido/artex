@@ -14,6 +14,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/security/audit"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -191,6 +192,7 @@ func (e *Engine) nextPlannerRound(taskID string) int {
 // for it (a long worker.Execute would otherwise keep going until it finishes).
 func (e *Engine) Pause(taskID string, cause error) {
 	e.paused.Store(taskID, true)
+	e.emitTaskLifecycle(context.Background(), taskID, audit.TypeTaskPaused, cause)
 	e.cancelExec(taskID, cause)
 }
 
@@ -259,6 +261,7 @@ func runTaskRoutine(rt *taskRuntime, fn func(context.Context)) {
 // state for a successfully deleted task. The delete barrier remains installed
 // until cleanup finishes, so no new task operation can race the teardown.
 func (e *Engine) StopTask(taskID string) {
+	e.emitTaskLifecycle(context.Background(), taskID, audit.TypeTaskStopped, agent.AbortTaskDeleted)
 	e.deleteMu.Lock()
 	e.deleting.Store(taskID, true)
 	e.deleteMu.Unlock()
@@ -339,6 +342,7 @@ func (e *Engine) Resume(t *Task) {
 		return
 	}
 	e.paused.Delete(t.ID)
+	e.emitTaskLifecycle(context.Background(), t.ID, audit.TypeTaskResumed, nil)
 	t.Notify()
 }
 
@@ -822,6 +826,10 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 		t.Notify() // already running — just nudge a planning round
 		return
 	}
+	// One trace per task run: every tool, policy and model event for this task
+	// links back to it, so the timeline can be reconstructed without guesswork.
+	ctx = audit.WithTrace(ctx, audit.NewTraceID())
+	e.emitTaskStarted(ctx, t)
 	rt := e.registerTaskRoutines(ctx, t.ID, 1)
 	pool := &taskWorkerPool{runtime: rt, task: t, loops: make(map[string]*workerSlotRuntime)}
 	e.workerPools.Store(t.ID, pool)

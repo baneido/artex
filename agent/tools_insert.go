@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/security/policy"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -118,6 +119,18 @@ type assetInputItem struct {
 	Params []map[string]any `json:"params"`
 }
 
+// assetHoneypotObservation owns the one conversion from untyped parameter maps
+// into the detector's typed observation. Values are intentionally not read.
+func assetHoneypotObservation(item assetInputItem) policy.HoneypotObservation {
+	observation := policy.HoneypotObservation{
+		URL: item.URL, Technologies: item.Technologies, ServiceName: item.ServiceName,
+	}
+	for _, param := range item.Params {
+		observation.Params = append(observation.Params, policy.NewHoneypotParameter(param))
+	}
+	return observation
+}
+
 // insertAssets is the unified insert_assets agent tool.
 func (t *ToolSet) insertAssets() actool.CoreTool {
 	return writeTool(
@@ -125,7 +138,8 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 		"Record newly discovered assets in bulk; one call may mix several types (see the type enum).\n"+
 			"Required fields per type: root_domain→domain; ip→ip (must be IPv4/IPv6, not a hostname); subdomain→domain; app→app_name; service(HTTP)→url; service(non-HTTP)→service_name+port (at least one of ip/domain); endpoint→url+method. See each field's own description for the rest.\n"+
 			"auth/technologies/params are merged by appending and do not overwrite existing values.\n"+
-			"Returns: {results:[{index,id,type}], errors:[{index,error}]}",
+			"Returns: {results:[{index,id,type,honeypot?}], errors:[{index,error}]}.\n"+
+			"honeypot is a structured honeypot risk assessment (explicit technology fingerprints, decoy path / hidden parameter combinations); low/medium are only recorded, high requests manual approval on later related tool calls.",
 		obj(map[string]any{
 			// task_id is not exposed to the model: which task a worker belongs to is set authoritatively by the program via SetTaskID (see the handler).
 			"assets": map[string]any{
@@ -215,12 +229,14 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 			taskID := t.taskID
 
 			type result struct {
-				Index int    `json:"index"`
-				ID    int64  `json:"id"`
-				Type  string `json:"type"`
+				Index    int                      `json:"index"`
+				ID       int64                    `json:"id"`
+				Type     string                   `json:"type"`
+				Honeypot *policy.HoneypotMetadata `json:"honeypot,omitempty"`
 			}
 			type errEntry struct {
 				Index int    `json:"index"`
+				ID    int64  `json:"id,omitempty"`
 				Error string `json:"error"`
 			}
 
@@ -239,6 +255,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 			}
 
 			for i, item := range a.Assets {
+				observation := assetHoneypotObservation(item)
 				// Asset gate: block first, then allow; a rejected asset must not be inserted (skip the Upsert and its subsequent side effects).
 				domains, ips, urls := assetInterceptCandidates(item)
 				if d := db.EvaluateAssetGate(blockRules, allowRules, domains, ips, urls); !d.Allowed {
@@ -346,7 +363,14 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 						}
 					}
 				}
-				results = append(results, result{Index: i, ID: id, Type: typ})
+				entry := result{Index: i, ID: id, Type: typ}
+				metadata, err := t.as.AssessAndRecordAssetHoneypot(id, observation)
+				if err != nil {
+					errs = append(errs, errEntry{Index: i, ID: id, Error: fmt.Sprintf("asset #%d was recorded, but saving its honeypot risk assessment failed: %v", id, err)})
+					continue
+				}
+				entry.Honeypot = metadata
+				results = append(results, entry)
 				t.writes.Assets++
 				t.anchorOwner(id)
 				if taskID > 0 {
