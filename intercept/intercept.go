@@ -71,6 +71,12 @@ func taskInfoFromCtx(ctx context.Context) (taskID, agentName string) {
 	return "", ""
 }
 
+// TaskInfo exposes the task id and agent name WithTaskContext attached, for
+// other layers (the guard's risk evaluator) that audit the same call.
+func TaskInfo(ctx context.Context) (taskID, agentName string) {
+	return taskInfoFromCtx(ctx)
+}
+
 func taskEmitFromCtx(ctx context.Context) func(db.Activity) {
 	f, _ := ctx.Value(taskEmitCtxKey).(func(db.Activity))
 	return f
@@ -587,7 +593,11 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 		return Decision{}, false
 	}
 	values := inputStrings(input)
+	now := time.Now()
 	for _, r := range rules {
+		if r.ExpiresAt != nil && !r.ExpiresAt.After(now) {
+			continue
+		}
 		if ruleMatches(r, toolName, input, values) {
 			msg := r.Message
 			if msg == "" {

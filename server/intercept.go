@@ -29,7 +29,28 @@ const judgeWorkerLane = "judge"
 // chatGuard returns a guard wired with the manager's interceptor, used for chat
 // conversations. Called once per applyLLM so a new LLM config always gets a fresh guard.
 func (s *Server) chatGuard() *guard.Guard {
-	return guard.NewWithInterceptor(s.m.interceptor)
+	return s.wireRisk(guard.NewWithInterceptor(s.m.interceptor))
+}
+
+// wireRisk attaches the §2.4 risk evaluator and the quarantine handler to a
+// guard. Both are optional: if the DB is unavailable the guard keeps its
+// pre-Phase-2 behaviour.
+func (s *Server) wireRisk(g *guard.Guard) *guard.Guard {
+	if s.m == nil || s.m.pg == nil {
+		return g
+	}
+	g.WithRisk(guard.NewRiskEvaluator(s.m.pg).WithTaint(s.m.taint))
+	g.WithAudit(s.m.audit).WithTaint(s.m.taint)
+	pol := s.m.pg.GetRuntimePolicy()
+	g.WithEgressPolicy(pol.EgressMode == "enforce", strings.Contains(pol.EgressAllow, "*"))
+	g.WithEmergencyStopFunc(func() bool { return s.m.pg.GetRuntimePolicy().EmergencyStop })
+	g.WithQuarantine(func(taskID, reason string) {
+		if s.engine == nil {
+			return
+		}
+		s.engine.Pause(taskID, fmt.Errorf("security quarantine: %s", reason))
+	})
+	return g
 }
 
 // wireInterceptReviewer installs the LLM fallback judge into the interceptor. The
@@ -171,7 +192,7 @@ func (s *Server) interceptCreateRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	rule, err := pg.CreateInterceptRule(req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction)
+	rule, err := pg.CreateInterceptRule(req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction, req.ExpiresAt)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -199,7 +220,7 @@ func (s *Server) interceptUpdateRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	rule, err := pg.UpdateInterceptRule(id, req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction)
+	rule, err := pg.UpdateInterceptRule(id, req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction, req.ExpiresAt)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -619,17 +640,18 @@ func (s *Server) interceptJudgeUsage(w http.ResponseWriter, r *http.Request) {
 // --- helpers ---
 
 type interceptRuleReq struct {
-	Name           string `json:"name"`
-	Enabled        bool   `json:"enabled"`
-	Priority       int    `json:"priority"`
-	MatchTarget    string `json:"match_target"`
-	MatchType      string `json:"match_type"`
-	Pattern        string `json:"pattern"`
-	Action         string `json:"action"`
-	Message        string `json:"message"`
-	TimeoutEnabled bool   `json:"timeout_enabled"`
-	TimeoutSeconds int    `json:"timeout_seconds"`
-	TimeoutAction  string `json:"timeout_action"`
+	Name           string     `json:"name"`
+	Enabled        bool       `json:"enabled"`
+	Priority       int        `json:"priority"`
+	MatchTarget    string     `json:"match_target"`
+	MatchType      string     `json:"match_type"`
+	Pattern        string     `json:"pattern"`
+	Action         string     `json:"action"`
+	Message        string     `json:"message"`
+	TimeoutEnabled bool       `json:"timeout_enabled"`
+	TimeoutSeconds int        `json:"timeout_seconds"`
+	TimeoutAction  string     `json:"timeout_action"`
+	ExpiresAt      *time.Time `json:"expires_at"`
 }
 
 func validateInterceptRuleReq(req interceptRuleReq) error {

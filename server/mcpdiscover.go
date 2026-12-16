@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/mcphttp"
+	"github.com/Autumn-27/artex/security/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -72,6 +74,9 @@ func connectMCP(ctx context.Context, m *db.MCPServer, workDir string) (mcpClient
 	case "stdio":
 		if m.Command == "" {
 			return nil, fmt.Errorf("stdio transport is missing a command")
+		}
+		if sandbox.Enabled() {
+			return nil, errors.New("stdio MCP is disabled in sandbox mode; use an explicit HTTP MCP trust boundary or ARTEX_TOOL_SANDBOX=host")
 		}
 		cmd, args := resolveStdioMCPCommand(m.Command, jsonStrSlice(m.Args))
 		return newStdioMCPClient(ctx, m.Name, workDir, cmd, jsonStrMap(m.Env), args...)
