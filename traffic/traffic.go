@@ -174,6 +174,45 @@ type Traffic struct {
 	upstream        atomic.Pointer[url.URL]
 	upstreamMu      sync.RWMutex
 	upstreamFailure func(error)
+	// egress holds the current outbound allowlist policy (mode + matcher).
+	egress atomic.Pointer[egressPolicy]
+	// onEgressBlock is called for every refused request so the caller can record
+	// it as a policy decision. Nil is fine (tests, capture-only setups).
+	onEgressBlock atomic.Pointer[func(host, method, url string)]
+}
+
+type egressPolicy struct {
+	mode    string
+	allow   string
+	matcher *egressMatcher
+}
+
+// SetEgressPolicy installs the outbound policy. mode is EgressOff or
+// EgressEnforce; allow is a comma/newline separated list of hosts, suffixes,
+// CIDRs or "*".
+func (t *Traffic) SetEgressPolicy(mode string, allow string) {
+	if mode == "" {
+		mode = EgressOff
+	}
+	t.egress.Store(&egressPolicy{mode: mode, allow: allow, matcher: parseEgressAllow([]string{allow})})
+}
+
+// EgressPolicy returns the current mode and allowlist (for the UI).
+func (t *Traffic) EgressPolicy() (string, string) {
+	p := t.egress.Load()
+	if p == nil {
+		return EgressOff, ""
+	}
+	return p.mode, p.allow
+}
+
+// OnEgressBlock installs the callback invoked when a request is refused.
+func (t *Traffic) OnEgressBlock(fn func(host, method, url string)) {
+	if fn == nil {
+		t.onEgressBlock.Store(nil)
+		return
+	}
+	t.onEgressBlock.Store(&fn)
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -433,6 +472,33 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	}
 	if _, present := f.Request.Header["User-Agent"]; !present {
 		f.Request.Header.Set("User-Agent", "")
+	}
+}
+
+// Request enforces the outbound allowlist before any connection is attempted.
+// Setting f.Response here short-circuits the upstream dial inside go-mitmproxy.
+func (s *sink) Request(f *mproxy.Flow) {
+	if f == nil || f.Request == nil || f.Request.URL == nil {
+		return
+	}
+	pol := s.t.egress.Load()
+	if pol == nil || pol.mode != EgressEnforce {
+		return
+	}
+	host := f.Request.URL.Hostname()
+	if host == "" {
+		host = f.Request.URL.Host
+	}
+	if pol.matcher.Allowed(host) {
+		return
+	}
+	f.Response = &mproxy.Response{
+		StatusCode: 403,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       []byte(egressBlockBody(host)),
+	}
+	if fn := s.t.onEgressBlock.Load(); fn != nil {
+		(*fn)(host, f.Request.Method, f.Request.URL.String())
 	}
 }
 

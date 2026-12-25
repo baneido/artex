@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/ed25519"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,10 @@ import (
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/oast"
+	"github.com/Autumn-27/artex/security/audit"
+	"github.com/Autumn-27/artex/security/policy"
+	"github.com/Autumn-27/artex/security/release"
+	"github.com/Autumn-27/artex/security/secretbox"
 	"github.com/Autumn-27/artex/traffic"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -275,13 +280,20 @@ type DeleteTaskResult struct {
 // Manager owns the PostgreSQL data source (asset graph + every task's exploration
 // graph + config) and the in-memory set of task handles.
 type Manager struct {
-	dir         string
-	pg          *pgdb.DB
-	assets      *pgdb.AssetStore
-	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
-	oast        *oast.OAST             // out-of-band callback listener (nil unless ARTEX_OAST=1)
-	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
-	interceptor *intercept.Interceptor // user-configured tool-call interception rules
+	dir                string
+	pg                 *pgdb.DB
+	assets             *pgdb.AssetStore
+	traffic            *traffic.Traffic       // process-wide recording proxy (may be nil)
+	oast               *oast.OAST             // out-of-band callback listener (nil unless ARTEX_OAST=1)
+	enrich             *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
+	interceptor        *intercept.Interceptor // user-configured tool-call interception rules
+	audit              *audit.Recorder        // behaviour-event recorder (C03)
+	taint              *policy.Taint          // untrusted-content tracker (§2.4), shared per process
+	releaseKey         ed25519.PrivateKey     // signs policy/rule release packages (C06)
+	releaseNextKey     ed25519.PrivateKey     // announced successor, promoted on rotation
+	releaseKeyPath     string
+	releaseNextKeyPath string
+	releaseKeyMu       sync.RWMutex
 
 	companyMu sync.Mutex // serializes task/company-scope commits with live handle registration
 	// taskStateMu preserves commit order between PostgreSQL lifecycle writes and
@@ -652,7 +664,32 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if err := pg.EnsureLLMUsageTable(); err != nil {
 		log.Printf("[llmusage] create table: %v", err)
 	}
-	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg)}
+	// Credentials stored in settings and sec_sources are encrypted with a key that
+	// lives beside the binary, not in the database. A DB dump alone then does not
+	// reveal API keys or feed tokens.
+	secretKeyDir := filepath.Join(dir, "secrets")
+	secretBox, err := secretbox.LoadOrCreateKey(secretKeyDir)
+	if err != nil {
+		pg.Close()
+		return nil, fmt.Errorf("load secret encryption key: %w", err)
+	}
+	pg.WithSecrets(secretBox)
+	releaseKeyPath := filepath.Join(dir, "release-signing.key")
+	releaseNextKeyPath := filepath.Join(dir, "release-signing.next.key")
+	releaseKey, err := release.LoadOrCreateKey(releaseKeyPath)
+	if err != nil {
+		pg.Close()
+		return nil, fmt.Errorf("load release signing key: %w", err)
+	}
+	releaseNextKey, err := release.LoadOrCreateKey(releaseNextKeyPath)
+	if err != nil {
+		pg.Close()
+		return nil, fmt.Errorf("load next release signing key: %w", err)
+	}
+	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg),
+		audit: audit.NewRecorder(pg, 2048), taint: policy.NewTaint(15*time.Minute, 256),
+		releaseKey: releaseKey, releaseNextKey: releaseNextKey,
+		releaseKeyPath: releaseKeyPath, releaseNextKeyPath: releaseNextKeyPath}
 	if fp, ferr := newDynamicForwardProxy(func() string { return m.GlobalProxy() }); ferr == nil {
 		m.forwardProxy = fp
 		// An empty runtime route means direct egress, even when the persisted
@@ -686,6 +723,32 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		}
 		if tr != nil {
 			m.traffic = tr
+			// Outbound policy belongs to the proxy because it is the one choke
+			// point every worker connection passes through (Bash via HTTP_PROXY and
+			// WebFetch alike). The callback records a refusal as a policy decision
+			// so it appears in the same log as the in-process verdicts.
+			tr.OnEgressBlock(func(host, method, url string) {
+				signals, _ := json.Marshal([]map[string]any{{
+					"id": "egress_denied", "title": "host is not in the egress allowlist",
+					"level": "high", "weight": 1, "evidence": host,
+				}})
+				if _, err := pg.RecordPolicyDecision(pgdb.PolicyDecision{
+					ToolName: "egress", RiskLevel: "high", Confidence: 0.9,
+					Decision: "block", Reason: "host not in egress allowlist: " + host,
+					Signals: signals, PolicyVersion: "phase2-v1",
+				}); err != nil {
+					log.Printf("[traffic] record egress decision: %v", err)
+				}
+				m.audit.Emit(context.Background(), &audit.Event{
+					Type: audit.TypeToolBlocked, Severity: audit.SeverityHigh,
+					Attributes: map[string]any{
+						"tool": "egress", "host": host, "method": method, "url": url,
+						"reason": "host not in egress allowlist",
+					},
+				})
+			})
+			pol := pg.GetRuntimePolicy()
+			tr.SetEgressPolicy(pol.EgressMode, pol.EgressAllow)
 			go func() {
 				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
 				if err := tr.Start(); err != nil {
@@ -707,10 +770,18 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		m.webSearchBackend = defaultWebSearchBackend
 	}
 	if v, ok, _ := pg.GetSetting(settingBraveKey); ok {
-		m.braveKey = v
+		if plain, err := pg.OpenSecret(v); err == nil {
+			m.braveKey = plain
+		} else {
+			log.Printf("[settings] decrypt brave key: %v", err)
+		}
 	}
 	if v, ok, _ := pg.GetSetting(settingTavilyKey); ok {
-		m.tavilyKey = v
+		if plain, err := pg.OpenSecret(v); err == nil {
+			m.tavilyKey = plain
+		} else {
+			log.Printf("[settings] decrypt tavily key: %v", err)
+		}
 	}
 	if v, ok, _ := pg.GetSetting(settingWebSearchProxy); ok {
 		m.webSearchProxy = v
@@ -898,7 +969,11 @@ func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, pro
 	m.webSearchBackend = backend
 	m.mu.Unlock()
 	if braveKey != nil {
-		if err := m.pg.SetSetting(settingBraveKey, *braveKey); err != nil {
+		sealed, err := m.pg.SealSecret(*braveKey)
+		if err != nil {
+			return fmt.Errorf("encrypt brave key: %w", err)
+		}
+		if err := m.pg.SetSetting(settingBraveKey, sealed); err != nil {
 			return err
 		}
 		m.mu.Lock()
@@ -906,7 +981,11 @@ func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, pro
 		m.mu.Unlock()
 	}
 	if tavilyKey != nil {
-		if err := m.pg.SetSetting(settingTavilyKey, *tavilyKey); err != nil {
+		sealed, err := m.pg.SealSecret(*tavilyKey)
+		if err != nil {
+			return fmt.Errorf("encrypt tavily key: %w", err)
+		}
+		if err := m.pg.SetSetting(settingTavilyKey, sealed); err != nil {
 			return err
 		}
 		m.mu.Lock()
@@ -1197,6 +1276,9 @@ func (m *Manager) Close() error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.audit != nil {
+		m.audit.Close()
+	}
 	if m.traffic != nil {
 		m.traffic.Close()
 	}
@@ -1209,6 +1291,23 @@ func (m *Manager) Close() error {
 // isTerminalStatus reports whether a task status is terminal (done/failed/timeout).
 // Package-local shim over db.IsTerminal so all server files share one definition.
 func isTerminalStatus(status string) bool { return pgdb.IsTerminal(status) }
+
+// guardForTask builds the guard a task's agent sessions use: the intercept rule
+// layer plus the §2.4 risk evaluator. A fresh evaluator per task keeps the risk
+// caches warm for that task without sharing mutable state across tasks.
+func (m *Manager) guardForTask() *guard.Guard {
+	g := guard.NewWithInterceptor(m.interceptor)
+	if m.pg != nil {
+		g.WithRisk(guard.NewRiskEvaluator(m.pg).WithTaint(m.taint))
+	}
+	g.WithAudit(m.audit).WithTaint(m.taint)
+	if m.pg != nil {
+		pol := m.pg.GetRuntimePolicy()
+		g.WithEgressPolicy(pol.EgressMode == "enforce", strings.Contains(pol.EgressAllow, "*"))
+		g.WithEmergencyStopFunc(func() bool { return m.pg.GetRuntimePolicy().EmergencyStop })
+	}
+	return g
+}
 
 // unixOrZero returns t's unix seconds, or 0 when the time is nil.
 func unixOrZero(t *time.Time) int64 {
@@ -1225,7 +1324,7 @@ func unixNanoOrZero(t *time.Time) int64 {
 	return t.UnixNano()
 }
 
-func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Interceptor) *Task {
+func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, g *guard.Guard) *Task {
 	return &Task{
 		ID: strconv.FormatInt(pt.ID, 10), ExpID: pt.ExplorationID,
 		Name:       pt.Name,
@@ -1247,7 +1346,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		CoverageEnabled: pt.CoverageEnabled, ShareGlobalAssets: pt.ShareGlobalAssets, WorkerCount: pt.WorkerCount,
 		FirstRunAt: unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		ActiveRunSeconds: pt.ActiveRunSeconds, RunSegmentStartedAt: unixOrZero(pt.RunSegmentStartedAt),
-		Store: store, Guard: guard.NewWithInterceptor(ic), notify: make(chan struct{}, 1),
+		Store: store, Guard: g, notify: make(chan struct{}, 1),
 	}
 }
 
@@ -1301,7 +1400,7 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 	if err != nil {
 		return nil, err
 	}
-	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.guardForTask())
 	m.mu.Lock()
 	m.tasks[t.ID] = t
 	m.active = t.ID
@@ -1501,7 +1600,7 @@ func (m *Manager) LoadExisting() []*Task {
 		if _, ok := m.tasks[id]; ok {
 			continue
 		}
-		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
+		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.guardForTask())
 		m.tasks[id] = t
 		loaded = append(loaded, t)
 	}
@@ -2554,4 +2653,47 @@ func (t *Task) drainTriggers() []agent.TriggerEvent {
 	ev := t.pendingTriggers
 	t.pendingTriggers = nil
 	return ev
+}
+
+// releaseSigningKeys returns the key that signs the next package and the public
+// key the package announces as its successor.
+func (m *Manager) releaseSigningKeys() (ed25519.PrivateKey, string) {
+	m.releaseKeyMu.RLock()
+	defer m.releaseKeyMu.RUnlock()
+	return m.releaseKey, release.PublicKeyHex(m.releaseNextKey)
+}
+
+// releaseKeyStatus reports the current and announced-next public keys.
+func (m *Manager) releaseKeyStatus() (current, next string) {
+	m.releaseKeyMu.RLock()
+	defer m.releaseKeyMu.RUnlock()
+	return release.PublicKeyHex(m.releaseKey), release.PublicKeyHex(m.releaseNextKey)
+}
+
+// rotateReleaseKey promotes the announced successor to the signing key and
+// generates a new successor. Both key files are rewritten before the in-memory
+// state changes, so a failed rotation leaves the previous signing key usable.
+func (m *Manager) rotateReleaseKey(actor string) (current, next string, err error) {
+	m.releaseKeyMu.Lock()
+	defer m.releaseKeyMu.Unlock()
+	previous := release.PublicKeyHex(m.releaseKey)
+	promoted := m.releaseNextKey
+	_, newNext, err := release.GenerateKey()
+	if err != nil {
+		return "", "", err
+	}
+	if err := release.WriteKey(m.releaseKeyPath, promoted); err != nil {
+		return "", "", fmt.Errorf("write current signing key: %w", err)
+	}
+	if err := release.WriteKey(m.releaseNextKeyPath, newNext); err != nil {
+		return "", "", fmt.Errorf("write next signing key: %w", err)
+	}
+	m.releaseKey = promoted
+	m.releaseNextKey = newNext
+	current = release.PublicKeyHex(m.releaseKey)
+	next = release.PublicKeyHex(m.releaseNextKey)
+	if _, err := m.pg.RecordReleaseKeyRotation(previous, current, next, actor); err != nil {
+		return current, next, fmt.Errorf("record key rotation: %w", err)
+	}
+	return current, next, nil
 }

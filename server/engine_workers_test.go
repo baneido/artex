@@ -247,7 +247,7 @@ func TestWorkerHotResizeTaskOverrideAndGlobalDefault(t *testing.T) {
 		t.Fatalf("inheritance not persisted: task=%+v err=%v", persisted, err)
 	}
 	// Reconstructing a task after restart must use the persisted override policy.
-	restored := taskFromPG(persisted, override.Store, m.interceptor)
+	restored := taskFromPG(persisted, override.Store, m.guardForTask())
 	if slots, err := workerSlotsForTask(restored, m.WorkerPools(), m.Workers()); err != nil || len(slots) != 1 {
 		t.Fatalf("restored task lost concurrency policy: slots=%v err=%v", slots, err)
 	}

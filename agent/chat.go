@@ -10,6 +10,7 @@ import (
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/internal/toolguard"
+	"github.com/Autumn-27/artex/security/sandbox"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -133,16 +134,17 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		proxyAddr = c.proxyAddrFn()
 	}
 	opts := agentcore.Options{
-		Provider:        c.prov,
-		SystemPrompt:    system,
-		DynamicBoundary: boundary,
-		Tools:           append(tools, deepSeekTools(ws)...),
-		DeferredTools:   def.Deferred,
-		UnlockSet:       def.Unlock,
-		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  true, // goes through the recording proxy so it is logged; loads the proxy CA to verify MITM-re-signed HTTPS certs
-		WebFetchProxy:   proxyAddr,
-		WebFetchCACert:  c.proxyCACert,
+		Provider:               c.prov,
+		SystemPrompt:           system,
+		DynamicBoundary:        boundary,
+		Tools:                  append(tools, deepSeekTools(ws)...),
+		DeferredTools:          def.Deferred,
+		UnlockSet:              def.Unlock,
+		DisableBackgroundTasks: sandbox.Enabled(),
+		PermissionMode:         permission.ModeBypass,
+		EnableWebFetch:         true, // goes through the recording proxy so it is logged; loads the proxy CA to verify MITM-re-signed HTTPS certs
+		WebFetchProxy:          proxyAddr,
+		WebFetchCACert:         c.proxyCACert,
 		// Web search (optional). ddgs needs no key; brave-free needs BraveKey; tavily needs TavilyKey.
 		// WebSearchProxy is a separate egress proxy (http/https/socks5), unrelated to the traffic-recording MITM proxy; empty = direct.
 		EnableWebSearch:    ws.Enabled && ws.Backend != "deepseek",

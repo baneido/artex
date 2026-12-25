@@ -51,6 +51,7 @@ All notable changes to this project are documented in this file. The format is b
 Ported from source after review; see `UPSTREAM.md` and `audit/artex-v0.3.32-audit.md`. Entries follow upstream's release notes; `#n` are upstream issue numbers. Upstream published no notes for 0.3.19 to 0.3.27, so those are summarised from the commit history.
 
 #### 0.3.32
+- **예약 피드 수집 (완료).** `http`·`taxii`·`file` 소스를 소스별 간격으로 자동 수집할 수 있어, 운영자가 문서를 매번 업로드하지 않아도 됩니다. TAXII 2.1 응답은 `more`/`next`로 페이지를 넘기며 같은 객체 단위 STIX 검증기로 들어가고, HTTP 본문은 크기가 제한되며 리다이렉트가 non-http 스킴으로 내려갈 수 없습니다. 형식을 고정하지 않은 소스는 본문에서 자동 판별합니다. 각 동기화 실행은 `manual`/`schedule`을 기록하고, 소스에는 마지막 상태·시각·오류가 남습니다.
 
 - **Findings are merged by the Reporter without a confirmation step (#189)**: the manual selection and "suspected duplicates, awaiting confirmation" card are gone and `suggest_finding_merge` is retired. The Reporter merges or keeps findings apart on root-cause evidence, and `complete_finding_case_review` ends as `merged` or `independent`. The Findings page and the task Findings tab have an "AI auto-merge" action; `POST /api/exploration/finding-case-review` can queue a review by filter or task without a list of `finding_ids`.
 - **Screenshot and evidence settings default to on (#188)**: when never saved, timestamps on screenshots, agent traffic binding and task intelligence recording are enabled; a value the operator turned off is kept. Stdio MCP servers start in the current session or task directory.

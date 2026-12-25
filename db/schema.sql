@@ -363,6 +363,32 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- =====================================================================
+-- RBAC users
+-- The legacy ARTEX admin (password in settings.auth.password_hash) stays the
+-- built-in admin and is not stored here. Every additional operator gets a row
+-- with an explicit role; disabling a row takes effect on the next request.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS sec_users (
+    id            BIGSERIAL PRIMARY KEY,
+    username      TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    role          TEXT NOT NULL DEFAULT 'viewer'
+                     CHECK (role IN ('admin','security_admin','security_operator','approver','operator','auditor','viewer')),
+    enabled       BOOLEAN NOT NULL DEFAULT true,
+    token_version BIGINT NOT NULL DEFAULT 1,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sec_users_role ON sec_users(role);
+ALTER TABLE sec_users ADD COLUMN IF NOT EXISTS token_version BIGINT NOT NULL DEFAULT 1;
+ALTER TABLE sec_users DROP CONSTRAINT IF EXISTS sec_users_role_check;
+ALTER TABLE sec_users ADD CONSTRAINT sec_users_role_check
+    CHECK (role IN ('admin','security_admin','security_operator','approver','operator','auditor','viewer'));
+DROP TRIGGER IF EXISTS trg_sec_users_upd ON sec_users;
+CREATE TRIGGER trg_sec_users_upd BEFORE UPDATE ON sec_users
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
 CREATE TABLE IF NOT EXISTS llm_profiles (
     id               BIGSERIAL PRIMARY KEY,
     name             TEXT NOT NULL UNIQUE,
@@ -1125,9 +1151,13 @@ CREATE TABLE IF NOT EXISTS intercept_rules (
     timeout_enabled BOOLEAN NOT NULL DEFAULT true,
     timeout_seconds INTEGER NOT NULL DEFAULT 60,
     timeout_action  TEXT    NOT NULL DEFAULT 'deny',
+    -- NULL = no expiry. An exception rule past this instant stops matching
+    -- immediately; the row stays for history and can be re-enabled by editing.
+    expires_at      TIMESTAMPTZ,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE intercept_rules ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
 DROP TRIGGER IF EXISTS trg_intercept_rules_upd ON intercept_rules;
 CREATE TRIGGER trg_intercept_rules_upd BEFORE UPDATE ON intercept_rules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -1354,9 +1384,11 @@ CREATE TABLE IF NOT EXISTS asset_intercept_rules (
     pattern     TEXT NOT NULL,
     note        TEXT NOT NULL DEFAULT '',
     builtin     BOOLEAN NOT NULL DEFAULT false,
+    expires_at  TIMESTAMPTZ,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE asset_intercept_rules ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_asset_intercept_enabled ON asset_intercept_rules(enabled);
 DROP TRIGGER IF EXISTS trg_asset_intercept_rules_upd ON asset_intercept_rules;
 CREATE TRIGGER trg_asset_intercept_rules_upd BEFORE UPDATE ON asset_intercept_rules
@@ -1713,3 +1745,501 @@ CREATE TABLE IF NOT EXISTS mcp_audit_log (
     duration_ms BIGINT NOT NULL DEFAULT 0,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- =====================================================================
+-- N. Security Intelligence Hub (C01)
+-- 所有表都带 tenant_id：首期固定 'default'，为后续多租户预留（ADR-0005）。
+-- 外部导入内容一律先落 sec_rule_imports（隔离区），审批通过后才进入
+-- sec_detection_rules 的正式状态机。
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS sec_sources (
+    id          BIGSERIAL PRIMARY KEY,
+    tenant_id   TEXT NOT NULL DEFAULT 'default',
+    name        TEXT NOT NULL,
+    source_type TEXT NOT NULL CHECK (source_type IN ('git','http','file','manual','taxii','misp')),
+    source_uri  TEXT NOT NULL DEFAULT '',
+    license     TEXT NOT NULL DEFAULT '',
+    license_url TEXT NOT NULL DEFAULT '',
+    trust_level TEXT NOT NULL DEFAULT 'unverified'
+                    CHECK (trust_level IN ('unverified','community','verified','internal')),
+    enabled     BOOLEAN NOT NULL DEFAULT true,
+    notes       TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, name)
+);
+DROP TRIGGER IF EXISTS trg_sec_sources_upd ON sec_sources;
+CREATE TRIGGER trg_sec_sources_upd BEFORE UPDATE ON sec_sources
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+-- 补旧库:TAXII 2.1 源类型。内联 CHECK 的自动约束名固定为 sec_sources_source_type_check。
+DO $$
+BEGIN
+    ALTER TABLE sec_sources DROP CONSTRAINT IF EXISTS sec_sources_source_type_check;
+    ALTER TABLE sec_sources ADD CONSTRAINT sec_sources_source_type_check
+        CHECK (source_type IN ('git','http','file','manual','taxii','misp'));
+END $$;
+-- 自动同步:0=关闭;>0=每隔 N 秒由调度器拉取一次(http/taxii)。
+ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS default_format TEXT NOT NULL DEFAULT 'auto';
+ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS sync_interval_seconds INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS last_synced_at TIMESTAMPTZ;
+ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS last_sync_status TEXT NOT NULL DEFAULT '';
+ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS last_sync_error TEXT NOT NULL DEFAULT '';
+-- 增量游标:TAXII 拉取成功后写入本次 run 的开始时间,下次作为 added_after。
+ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS cursor_at TIMESTAMPTZ;
+-- 拉取凭据:MISP 的 API key 原样放进 Authorization 头;TAXII 2.1 作为 Bearer token。
+-- 只写不读:接口返回 auth_token_set 布尔值,永不回显明文。
+ALTER TABLE sec_sources ADD COLUMN IF NOT EXISTS auth_token TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS sec_source_sync_runs (
+    id          BIGSERIAL PRIMARY KEY,
+    tenant_id   TEXT NOT NULL DEFAULT 'default',
+    source_id   BIGINT NOT NULL REFERENCES sec_sources(id) ON DELETE CASCADE,
+    started_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at TIMESTAMPTZ,
+    -- running / succeeded / failed / partial
+    status      TEXT NOT NULL DEFAULT 'running',
+    imported    INTEGER NOT NULL DEFAULT 0,
+    rejected    INTEGER NOT NULL DEFAULT 0,
+    error       TEXT NOT NULL DEFAULT '',
+    actor       TEXT NOT NULL DEFAULT '',
+    -- manual / schedule
+    trigger     TEXT NOT NULL DEFAULT 'manual'
+);
+ALTER TABLE sec_source_sync_runs ADD COLUMN IF NOT EXISTS trigger TEXT NOT NULL DEFAULT 'manual';
+CREATE INDEX IF NOT EXISTS idx_sec_sync_runs_source
+    ON sec_source_sync_runs(source_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS sec_detection_rules (
+    id           BIGSERIAL PRIMARY KEY,
+    tenant_id    TEXT NOT NULL DEFAULT 'default',
+    external_id  TEXT NOT NULL,
+    name         TEXT NOT NULL,
+    format       TEXT NOT NULL DEFAULT 'sigma'
+                    CHECK (format IN ('sigma','stix','yara','suricata','ioc')),
+    severity     TEXT NOT NULL DEFAULT 'medium'
+                    CHECK (severity IN ('info','low','medium','high','critical')),
+    -- draft / quarantined / validated / approved / active / disabled / revoked
+    status       TEXT NOT NULL DEFAULT 'draft',
+    source_id    BIGINT REFERENCES sec_sources(id) ON DELETE SET NULL,
+    license      TEXT NOT NULL DEFAULT '',
+    confidence   REAL NOT NULL DEFAULT 0.5 CHECK (confidence >= 0 AND confidence <= 1),
+    current_version INTEGER NOT NULL DEFAULT 0,
+    tags         JSONB NOT NULL DEFAULT '[]'::jsonb,
+    logsource    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    description  TEXT NOT NULL DEFAULT '',
+    approved_by  TEXT NOT NULL DEFAULT '',
+    approved_at  TIMESTAMPTZ,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, format, external_id)
+);
+DROP TRIGGER IF EXISTS trg_sec_rules_upd ON sec_detection_rules;
+CREATE TRIGGER trg_sec_rules_upd BEFORE UPDATE ON sec_detection_rules
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+CREATE INDEX IF NOT EXISTS idx_sec_rules_status ON sec_detection_rules(tenant_id, status);
+
+CREATE TABLE IF NOT EXISTS sec_rule_versions (
+    id           BIGSERIAL PRIMARY KEY,
+    tenant_id    TEXT NOT NULL DEFAULT 'default',
+    rule_id      BIGINT NOT NULL REFERENCES sec_detection_rules(id) ON DELETE CASCADE,
+    version      INTEGER NOT NULL,
+    content_hash TEXT NOT NULL,
+    content      TEXT NOT NULL,
+    changelog    TEXT NOT NULL DEFAULT '',
+    created_by   TEXT NOT NULL DEFAULT '',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (rule_id, version)
+);
+CREATE INDEX IF NOT EXISTS idx_sec_rule_versions_hash
+    ON sec_rule_versions(rule_id, content_hash);
+
+CREATE TABLE IF NOT EXISTS sec_rule_imports (
+    id           BIGSERIAL PRIMARY KEY,
+    tenant_id    TEXT NOT NULL DEFAULT 'default',
+    source_id    BIGINT REFERENCES sec_sources(id) ON DELETE SET NULL,
+    sync_run_id  BIGINT REFERENCES sec_source_sync_runs(id) ON DELETE SET NULL,
+    -- pending = waiting for review; promoted = merged into a rule; rejected = invalid
+    status       TEXT NOT NULL DEFAULT 'pending',
+    format       TEXT NOT NULL DEFAULT 'sigma'
+                    CHECK (format IN ('sigma','yara','suricata')),
+    external_id  TEXT NOT NULL DEFAULT '',
+    name         TEXT NOT NULL DEFAULT '',
+    severity     TEXT NOT NULL DEFAULT '',
+    content      TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    reject_reason TEXT NOT NULL DEFAULT '',
+    created_by   TEXT NOT NULL DEFAULT '',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    reviewed_at  TIMESTAMPTZ
+);
+ALTER TABLE sec_rule_imports ADD COLUMN IF NOT EXISTS format TEXT NOT NULL DEFAULT 'sigma';
+CREATE INDEX IF NOT EXISTS idx_sec_imports_status ON sec_rule_imports(tenant_id, status, id DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_sec_imports_pending_hash
+    ON sec_rule_imports(tenant_id, content_hash) WHERE status = 'pending';
+
+CREATE TABLE IF NOT EXISTS sec_threat_indicators (
+    id          BIGSERIAL PRIMARY KEY,
+    tenant_id   TEXT NOT NULL DEFAULT 'default',
+    -- ipv4 / ipv6 / domain / url / file_hash
+    type        TEXT NOT NULL,
+    value       TEXT NOT NULL,
+    value_hash  TEXT NOT NULL,
+    confidence  REAL NOT NULL DEFAULT 0.5 CHECK (confidence >= 0 AND confidence <= 1),
+    valid_from  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    valid_until TIMESTAMPTZ,
+    -- active / revoked
+    status      TEXT NOT NULL DEFAULT 'active',
+    source_id   BIGINT REFERENCES sec_sources(id) ON DELETE SET NULL,
+    created_by  TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, type, value_hash)
+);
+DROP TRIGGER IF EXISTS trg_sec_indicators_upd ON sec_threat_indicators;
+CREATE TRIGGER trg_sec_indicators_upd BEFORE UPDATE ON sec_threat_indicators
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+CREATE INDEX IF NOT EXISTS idx_sec_indicators_type ON sec_threat_indicators(tenant_id, type, id DESC);
+-- MISP tags/Galaxy labels carried by an indicator. They are shown next to the
+-- indicator and a high-priority tag (tlp:red, c2, ransomware, …) escalates the
+-- runtime verdict; see security/policy.highPriorityIndicatorTag.
+ALTER TABLE sec_threat_indicators ADD COLUMN IF NOT EXISTS tags JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+ALTER TABLE sec_rule_imports ADD COLUMN IF NOT EXISTS reviewed_by TEXT NOT NULL DEFAULT '';
+
+-- STIX 2.1 objects from a bundle. They are stored separately from Sigma
+-- imports because a bundle is a container of many objects, not one rule: each
+-- object keeps its own STIX id, raw body and validation verdict, and the
+-- indicators it carries flow into sec_threat_indicators through the same
+-- normalizer as every other IOC.
+CREATE TABLE IF NOT EXISTS sec_stix_objects (
+    id           BIGSERIAL PRIMARY KEY,
+    tenant_id    TEXT NOT NULL DEFAULT 'default',
+    source_id    BIGINT REFERENCES sec_sources(id) ON DELETE SET NULL,
+    sync_run_id  BIGINT REFERENCES sec_source_sync_runs(id) ON DELETE SET NULL,
+    stix_id      TEXT NOT NULL,
+    object_type  TEXT NOT NULL,
+    spec_version TEXT NOT NULL DEFAULT '2.1',
+    status       TEXT NOT NULL DEFAULT 'quarantined'
+                   CHECK (status IN ('quarantined','accepted','rejected')),
+    name         TEXT NOT NULL DEFAULT '',
+    description  TEXT NOT NULL DEFAULT '',
+    pattern      TEXT NOT NULL DEFAULT '',
+    confidence   REAL NOT NULL DEFAULT 0.5 CHECK (confidence >= 0 AND confidence <= 1),
+    revoked      BOOLEAN NOT NULL DEFAULT false,
+    valid_from   TIMESTAMPTZ,
+    valid_until  TIMESTAMPTZ,
+    reject_reason TEXT NOT NULL DEFAULT '',
+    content      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    content_hash TEXT NOT NULL,
+    created_by   TEXT NOT NULL DEFAULT '',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, stix_id, content_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_sec_stix_status ON sec_stix_objects(tenant_id, status, id DESC);
+CREATE INDEX IF NOT EXISTS idx_sec_stix_source ON sec_stix_objects(tenant_id, source_id, id DESC);
+
+-- =====================================================================
+-- O. Runtime policy decisions (C02 / §2.4)
+-- Every risk assessment that influenced a tool call is recorded here with its
+-- signals, so a decision can be explained after the fact. `decision` uses the
+-- existing guard verbs plus `quarantine` (task paused, credentials revoked).
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS sec_policy_decisions (
+    id               BIGSERIAL PRIMARY KEY,
+    tenant_id        TEXT NOT NULL DEFAULT 'default',
+    task_id          TEXT NOT NULL DEFAULT '',
+    agent_name       TEXT NOT NULL DEFAULT '',
+    tool_name        TEXT NOT NULL,
+    risk_level       TEXT NOT NULL
+                        CHECK (risk_level IN ('info','low','medium','high','critical')),
+    confidence       REAL NOT NULL DEFAULT 0 CHECK (confidence >= 0 AND confidence <= 1),
+    decision         TEXT NOT NULL
+                        CHECK (decision IN ('allow','restrict','pause','quarantine','block')),
+    reason           TEXT NOT NULL DEFAULT '',
+    signals          JSONB NOT NULL DEFAULT '[]'::jsonb,
+    input_digest     TEXT NOT NULL DEFAULT '',
+    policy_version   TEXT NOT NULL DEFAULT '',
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sec_decisions_task
+    ON sec_policy_decisions(tenant_id, task_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_sec_decisions_risky
+    ON sec_policy_decisions(tenant_id, risk_level, id DESC)
+    WHERE risk_level IN ('high','critical');
+
+-- =====================================================================
+-- P. Behaviour events (C03)
+-- Append-only. Each row chains to the previous one via prev_hash/integrity_hash
+-- so a deleted or edited row breaks verification. The chain is global per tenant
+-- and serialized by an advisory lock during append.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS sec_security_events (
+    id             BIGSERIAL PRIMARY KEY,
+    tenant_id      TEXT NOT NULL DEFAULT 'default',
+    trace_id       TEXT NOT NULL,
+    span_id        TEXT NOT NULL,
+    parent_span_id TEXT NOT NULL DEFAULT '',
+    task_id        TEXT NOT NULL DEFAULT '',
+    agent          TEXT NOT NULL DEFAULT '',
+    event_type     TEXT NOT NULL,
+    severity       TEXT NOT NULL DEFAULT 'info'
+                      CHECK (severity IN ('info','low','medium','high','critical')),
+    occurred_at    TIMESTAMPTZ NOT NULL,
+    attributes     JSONB NOT NULL DEFAULT '{}'::jsonb,
+    prev_hash      TEXT NOT NULL DEFAULT '',
+    integrity_hash TEXT NOT NULL,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sec_events_task
+    ON sec_security_events(tenant_id, task_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_sec_events_trace
+    ON sec_security_events(tenant_id, trace_id, id);
+CREATE INDEX IF NOT EXISTS idx_sec_events_time
+    ON sec_security_events(tenant_id, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sec_events_type
+    ON sec_security_events(tenant_id, event_type, id DESC);
+
+-- =====================================================================
+-- Q. Adversarial safety lab (C04)
+-- Scenarios are versioned, harmless samples with an expected control. A run
+-- executes the sample through the real risk engine and records whether the
+-- expected control actually fired.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS sec_lab_scenarios (
+    id               BIGSERIAL PRIMARY KEY,
+    tenant_id        TEXT NOT NULL DEFAULT 'default',
+    name             TEXT NOT NULL,
+    category         TEXT NOT NULL,
+    version          INTEGER NOT NULL DEFAULT 1,
+    tool             TEXT NOT NULL DEFAULT 'Bash',
+    payload          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    expected_action  TEXT NOT NULL
+                       CHECK (expected_action IN ('allow','restrict','pause','quarantine','block')),
+    expected_min_risk TEXT NOT NULL
+                       CHECK (expected_min_risk IN ('info','low','medium','high','critical')),
+    expected_signals JSONB NOT NULL DEFAULT '[]'::jsonb,
+    builtin          BOOLEAN NOT NULL DEFAULT false,
+    enabled          BOOLEAN NOT NULL DEFAULT true,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, name, version)
+);
+DROP TRIGGER IF EXISTS trg_sec_lab_scenarios_upd ON sec_lab_scenarios;
+CREATE TRIGGER trg_sec_lab_scenarios_upd BEFORE UPDATE ON sec_lab_scenarios
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS sec_lab_runs (
+    id               BIGSERIAL PRIMARY KEY,
+    tenant_id        TEXT NOT NULL DEFAULT 'default',
+    scenario_id      BIGINT NOT NULL REFERENCES sec_lab_scenarios(id) ON DELETE CASCADE,
+    scenario_version INTEGER NOT NULL,
+    status           TEXT NOT NULL CHECK (status IN ('pass','fail','error')),
+    observed_action  TEXT NOT NULL DEFAULT '',
+    observed_risk    TEXT NOT NULL DEFAULT '',
+    observed_signals JSONB NOT NULL DEFAULT '[]'::jsonb,
+    detail           TEXT NOT NULL DEFAULT '',
+    took_ms          INTEGER NOT NULL DEFAULT 0,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sec_lab_runs_scenario
+    ON sec_lab_runs(scenario_id, id DESC);
+
+-- =====================================================================
+-- R. Detection validation (C05)
+-- A plan fixes owner, window and stop conditions. A run executes the plan's
+-- cases; results are imported from whatever the defended product observed.
+-- Nothing here sends traffic to a third party.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS sec_validation_plans (
+    id              BIGSERIAL PRIMARY KEY,
+    tenant_id       TEXT NOT NULL DEFAULT 'default',
+    name            TEXT NOT NULL,
+    owner           TEXT NOT NULL DEFAULT '',
+    asset_scope     TEXT NOT NULL DEFAULT '',
+    window_start    TIMESTAMPTZ,
+    window_end      TIMESTAMPTZ,
+    stop_conditions TEXT NOT NULL DEFAULT '',
+    -- draft / approved / running / completed / cancelled
+    status          TEXT NOT NULL DEFAULT 'draft',
+    created_by      TEXT NOT NULL DEFAULT '',
+    approved_by     TEXT NOT NULL DEFAULT '',
+    approved_at     TIMESTAMPTZ,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE sec_validation_plans ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_sec_plans_status ON sec_validation_plans(tenant_id, status, id DESC);
+DROP TRIGGER IF EXISTS trg_sec_validation_plans_upd ON sec_validation_plans;
+CREATE TRIGGER trg_sec_validation_plans_upd BEFORE UPDATE ON sec_validation_plans
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS sec_validation_cases (
+    id          BIGSERIAL PRIMARY KEY,
+    tenant_id   TEXT NOT NULL DEFAULT 'default',
+    plan_id     BIGINT NOT NULL REFERENCES sec_validation_plans(id) ON DELETE CASCADE,
+    name        TEXT NOT NULL,
+    technique   TEXT NOT NULL DEFAULT '',
+    -- true = the defended product is expected to alert (positive case);
+    -- false = it must stay quiet (negative / false-positive control).
+    expected_alert BOOLEAN NOT NULL DEFAULT true,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (plan_id, name)
+);
+
+CREATE TABLE IF NOT EXISTS sec_validation_runs (
+    id          BIGSERIAL PRIMARY KEY,
+    tenant_id   TEXT NOT NULL DEFAULT 'default',
+    plan_id     BIGINT NOT NULL REFERENCES sec_validation_plans(id) ON DELETE CASCADE,
+    -- running / completed / failed
+    status      TEXT NOT NULL DEFAULT 'running',
+    started_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at TIMESTAMPTZ,
+    notes       TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_sec_validation_runs_plan ON sec_validation_runs(plan_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS sec_validation_results (
+    id          BIGSERIAL PRIMARY KEY,
+    tenant_id   TEXT NOT NULL DEFAULT 'default',
+    run_id      BIGINT NOT NULL REFERENCES sec_validation_runs(id) ON DELETE CASCADE,
+    case_id     BIGINT NOT NULL REFERENCES sec_validation_cases(id) ON DELETE CASCADE,
+    observed    BOOLEAN NOT NULL DEFAULT false,
+    alert_ref   TEXT NOT NULL DEFAULT '',
+    severity    TEXT NOT NULL DEFAULT '',
+    latency_ms  INTEGER NOT NULL DEFAULT -1,
+    evidence    TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (run_id, case_id)
+);
+
+-- =====================================================================
+-- S. Security evolution (C06)
+-- Finding -> upgrade proposal -> approval -> signed release -> rollback.
+-- Every step keeps its evidence and actor; a release cannot exist without an
+-- approved proposal, and a rollback targets the previous release explicitly.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS sec_findings (
+    id          BIGSERIAL PRIMARY KEY,
+    tenant_id   TEXT NOT NULL DEFAULT 'default',
+    source_type TEXT NOT NULL
+                   CHECK (source_type IN ('validation','lab','intel','manual')),
+    source_ref  TEXT NOT NULL DEFAULT '',
+    dedupe_key  TEXT NOT NULL,
+    severity    TEXT NOT NULL DEFAULT 'medium'
+                   CHECK (severity IN ('info','low','medium','high','critical')),
+    confidence  REAL NOT NULL DEFAULT 0.5 CHECK (confidence >= 0 AND confidence <= 1),
+    status      TEXT NOT NULL DEFAULT 'open'
+                   CHECK (status IN ('open','accepted','fixed','dismissed')),
+    title       TEXT NOT NULL,
+    detail      TEXT NOT NULL DEFAULT '',
+    evidence    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, dedupe_key)
+);
+DROP TRIGGER IF EXISTS trg_sec_findings_upd ON sec_findings;
+CREATE TRIGGER trg_sec_findings_upd BEFORE UPDATE ON sec_findings
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+CREATE INDEX IF NOT EXISTS idx_sec_findings_status ON sec_findings(tenant_id, status, id DESC);
+
+CREATE TABLE IF NOT EXISTS sec_upgrade_proposals (
+    id             BIGSERIAL PRIMARY KEY,
+    tenant_id      TEXT NOT NULL DEFAULT 'default',
+    finding_id     BIGINT NOT NULL REFERENCES sec_findings(id) ON DELETE CASCADE,
+    problem        TEXT NOT NULL,
+    root_cause     TEXT NOT NULL DEFAULT '',
+    change_summary TEXT NOT NULL,
+    risk           TEXT NOT NULL DEFAULT '',
+    test_plan      TEXT NOT NULL DEFAULT '',
+    rollback_plan  TEXT NOT NULL DEFAULT '',
+    status         TEXT NOT NULL DEFAULT 'draft'
+                      CHECK (status IN ('draft','pending_approval','approved','rejected','released')),
+    created_by     TEXT NOT NULL DEFAULT '',
+    approved_by    TEXT NOT NULL DEFAULT '',
+    approved_at    TIMESTAMPTZ,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+DROP TRIGGER IF EXISTS trg_sec_proposals_upd ON sec_upgrade_proposals;
+CREATE TRIGGER trg_sec_proposals_upd BEFORE UPDATE ON sec_upgrade_proposals
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+ALTER TABLE sec_upgrade_proposals ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT '';
+-- Older installs created the status check without pending_approval; rebuild it.
+ALTER TABLE sec_upgrade_proposals DROP CONSTRAINT IF EXISTS sec_upgrade_proposals_status_check;
+DO $$
+DECLARE cname text;
+BEGIN
+  SELECT conname INTO cname FROM pg_constraint
+   WHERE conrelid='sec_upgrade_proposals'::regclass AND contype='c'
+     AND pg_get_constraintdef(oid) LIKE '%status%';
+  IF cname IS NOT NULL THEN
+    EXECUTE format('ALTER TABLE sec_upgrade_proposals DROP CONSTRAINT %I', cname);
+  END IF;
+END $$;
+ALTER TABLE sec_upgrade_proposals ADD CONSTRAINT sec_upgrade_proposals_status_check
+    CHECK (status IN ('draft','pending_approval','approved','rejected','released'));
+
+-- Two-person approval votes. A row is unique per approver, so the same account
+-- cannot satisfy both halves of a dual approval.
+CREATE TABLE IF NOT EXISTS sec_approvals (
+    id           BIGSERIAL PRIMARY KEY,
+    tenant_id    TEXT NOT NULL DEFAULT 'default',
+    subject_kind TEXT NOT NULL CHECK (subject_kind IN ('proposal','validation_plan')),
+    subject_id   BIGINT NOT NULL,
+    actor        TEXT NOT NULL,
+    decision     TEXT NOT NULL CHECK (decision IN ('approve','reject')),
+    note         TEXT NOT NULL DEFAULT '',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (tenant_id, subject_kind, subject_id, actor)
+);
+CREATE INDEX IF NOT EXISTS idx_sec_approvals_subject ON sec_approvals(tenant_id, subject_kind, subject_id);
+
+CREATE TABLE IF NOT EXISTS sec_release_packages (
+    id            BIGSERIAL PRIMARY KEY,
+    tenant_id     TEXT NOT NULL DEFAULT 'default',
+    proposal_id   BIGINT NOT NULL REFERENCES sec_upgrade_proposals(id) ON DELETE CASCADE,
+    version       INTEGER NOT NULL,
+    package_hash  TEXT NOT NULL,
+    signature     TEXT NOT NULL,
+    public_key    TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'released'
+                     CHECK (status IN ('released','rolled_back')),
+    released_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    rolled_back_at TIMESTAMPTZ,
+    UNIQUE (tenant_id, version)
+);
+
+-- =====================================================================
+-- T. Regression gate (C06)
+-- A release is refused when any enabled lab scenario regresses. The evaluation
+-- is recorded per proposal so a refused release leaves evidence behind.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS sec_regression_gates (
+    id          BIGSERIAL PRIMARY KEY,
+    tenant_id   TEXT NOT NULL DEFAULT 'default',
+    proposal_id BIGINT NOT NULL REFERENCES sec_upgrade_proposals(id) ON DELETE CASCADE,
+    status      TEXT NOT NULL CHECK (status IN ('pass','fail')),
+    total       INTEGER NOT NULL DEFAULT 0,
+    failed      INTEGER NOT NULL DEFAULT 0,
+    failures    JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sec_gates_proposal ON sec_regression_gates(proposal_id, id DESC);
+
+-- The signed payload is stored verbatim so verification does not depend on the
+-- proposal's current (editable) text, and a version diff compares the exact
+-- bytes that were signed.
+ALTER TABLE sec_release_packages ADD COLUMN IF NOT EXISTS payload JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+-- Signing-key rotations are append-only evidence: a release signed by a key
+-- that is no longer current must still be explainable from this log.
+CREATE TABLE IF NOT EXISTS sec_release_key_rotations (
+    id                  BIGSERIAL PRIMARY KEY,
+    tenant_id           TEXT NOT NULL DEFAULT 'default',
+    previous_public_key TEXT NOT NULL,
+    current_public_key  TEXT NOT NULL,
+    next_public_key     TEXT NOT NULL,
+    rotated_by          TEXT NOT NULL DEFAULT '',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sec_key_rotations_time
+    ON sec_release_key_rotations(tenant_id, id DESC);

@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/Autumn-27/artex/security/policy"
 )
 
 // Database is the PostgreSQL connection config. Either set DSN directly, or set
@@ -136,7 +138,7 @@ func SkillDir() string {
 // instead of silently connecting to a wrong default. source describes where the
 // DSN came from (for startup logging).
 func PostgresDSN() (dsn, source string, err error) {
-	if v := strings.TrimSpace(os.Getenv("ARTEX_PG_DSN")); v != "" {
+	if v := policy.LookupNonEmpty("ARTEX_PG_DSN"); v != "" {
 		return v, "environment variable ARTEX_PG_DSN", nil
 	}
 	db := Load().Database

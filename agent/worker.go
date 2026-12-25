@@ -13,6 +13,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/internal/toolguard"
+	"github.com/Autumn-27/artex/security/sandbox"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
@@ -427,13 +428,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		settle = wrapupSettlementForTask("worker", []string{"Bash"}, clamped)
 	}
 	opts := agentcore.Options{
-		Provider:        w.prov,
-		SystemPrompt:    system,
-		DynamicBoundary: boundary,
-		Tools:           append(tools, deepSeekTools(w.webSearch)...),
-		DeferredTools:   def.Deferred,
-		UnlockSet:       def.Unlock,
-		PermissionMode:  permission.ModeBypass,
+		Provider:               w.prov,
+		SystemPrompt:           system,
+		DynamicBoundary:        boundary,
+		Tools:                  append(tools, deepSeekTools(w.webSearch)...),
+		DeferredTools:          def.Deferred,
+		UnlockSet:              def.Unlock,
+		DisableBackgroundTasks: sandbox.Enabled(),
+		PermissionMode:         permission.ModeBypass,
 		// WebFetch goes through the recording proxy, so its HTTP is logged just like curl's; the proxy CA is loaded so that HTTPS certs
 		// re-signed by the MITM [verify normally] (rather than turning verification off). Empty proxy = direct.
 		EnableWebFetch: true,

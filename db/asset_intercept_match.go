@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // The matching/enforcement layer for asset intercept rules. asset_intercept.go only stores the rules; this file matches
@@ -39,6 +40,13 @@ func (r AssetInterceptRule) Reason() string {
 		s += " (" + note + ")"
 	}
 	return s
+}
+
+// ActiveAt reports whether the rule may match at now. A rule with no expiry is
+// active until disabled; a rule past expires_at stops matching immediately,
+// without waiting for a cache reload or a restart.
+func (r AssetInterceptRule) ActiveAt(now time.Time) bool {
+	return r.Enabled && (r.ExpiresAt == nil || r.ExpiresAt.After(now))
 }
 
 // matchOne reports whether a single enabled rule matches the given domain/IP/URL candidates, returning the specific value matched.
@@ -103,8 +111,9 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 // MatchAssetInterceptRules returns the first enabled rule that matches the given domain/IP/URL candidates, plus the specific value matched.
 // Used by insert_assets to match raw input (an assetInputItem not yet persisted).
 func MatchAssetInterceptRules(rules []AssetInterceptRule, domains, ips, urls []string) (AssetInterceptRule, string, bool) {
+	now := time.Now()
 	for _, r := range rules {
-		if !r.Enabled {
+		if !r.ActiveAt(now) {
 			continue
 		}
 		if v, ok := matchOne(r, domains, ips, urls); ok {
@@ -159,8 +168,11 @@ func (a *Asset) InterceptLabel() string {
 	return fmt.Sprintf("asset#%d[%s] %s", a.ID, a.Type, target)
 }
 
-// hasEnabledRule reports whether the rule set contains any enabled rule.
-func hasEnabledRule(rules []AssetInterceptRule) bool {
+// whitelistEnforced reports whether the allow rules still form a whitelist. It looks
+// only at enabled, not expires_at: an expired allow rule no longer lets any target
+// through, but the whitelist itself stays in force; otherwise one temporary
+// exception expiring would withdraw the whole whitelist and open every target.
+func whitelistEnforced(rules []AssetInterceptRule) bool {
 	for _, r := range rules {
 		if r.Enabled {
 			return true
@@ -186,7 +198,7 @@ func EvaluateAssetGate(blockRules, allowRules []AssetInterceptRule, domains, ips
 	if rule, _, ok := MatchAssetInterceptRules(blockRules, domains, ips, urls); ok {
 		return AssetGateDecision{Allowed: false, Reason: rule.Reason()}
 	}
-	if hasEnabledRule(allowRules) {
+	if whitelistEnforced(allowRules) {
 		if _, _, ok := MatchAssetInterceptRules(allowRules, domains, ips, urls); !ok {
 			return AssetGateDecision{Allowed: false, Reason: "outside the task's allowed (whitelist) scope; testing is not permitted"}
 		}
@@ -232,7 +244,7 @@ func (s *AssetStore) CheckAssetsIntercept(taskID int64, ids []int64) ([]AssetInt
 		allowRules = ta
 	}
 	// Neither block rules nor enabled allow rules → nothing to decide, allow everything.
-	if len(blockRules) == 0 && !hasEnabledRule(allowRules) {
+	if len(blockRules) == 0 && !whitelistEnforced(allowRules) {
 		return nil, nil
 	}
 	assets, err := s.GetByIDs(ids)

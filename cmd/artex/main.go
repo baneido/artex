@@ -19,6 +19,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/internal/toolguard"
+	"github.com/Autumn-27/artex/security/policy"
 	"github.com/Autumn-27/artex/selfupdate"
 	"github.com/Autumn-27/artex/server"
 )
@@ -55,6 +56,12 @@ func main() {
 }
 
 func run() int {
+	// Strip credentials from the process environment before anything else reads
+	// it: agent shell subprocesses inherit os.Environ() and would otherwise be
+	// able to dump the LLM key or DB DSN. The values stay reachable through
+	// policy.Lookup for the application itself.
+	policy.IsolateCredentials()
+
 	var (
 		addr    = flag.String("addr", ":8787", "HTTP listen address")
 		dataDir = flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory for SQLite stores (default: data/ next to the executable)")
@@ -128,6 +135,7 @@ func run() int {
 	log.Printf("[config] tool resource limits: %s", toolguard.FromEnv().Summary())
 	srv := server.New(ctx, mgr, skillDir, *dataDir, config.BaseDir())
 	defer srv.Close()
+	go srv.StartIntelScheduler(ctx)
 	// Remove bootstrap DB/LLM secrets from the process environment now that the
 	// server has loaded them, so agent shells and tools never inherit them.
 	server.ScrubStartupSecrets()
