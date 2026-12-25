@@ -171,20 +171,33 @@ func FindingsCSV(fs []*db.DBFinding) []byte {
 			id = fmt.Sprintf("case:%d", f.ExportCaseID)
 		}
 		_ = w.Write([]string{
-			id,
-			findingTitle(f),
-			f.VulnClass,
-			nz(f.Severity, "info"),
-			nz(f.Status, "pending"),
-			f.TaskDescription,
+			csvSafeCell(id),
+			csvSafeCell(findingTitle(f)),
+			csvSafeCell(f.VulnClass),
+			csvSafeCell(nz(f.Severity, "info")),
+			csvSafeCell(nz(f.Status, "pending")),
+			csvSafeCell(f.TaskDescription),
 			f.CreatedAt.Format("2006-01-02 15:04:05"),
-			strings.TrimSpace(f.Summary),
-			strings.TrimSpace(f.Remark),
+			csvSafeCell(strings.TrimSpace(f.Summary)),
+			csvSafeCell(strings.TrimSpace(f.Remark)),
 			fmt.Sprint(len(f.TrafficBindings)), findingTrafficIDs(f),
 		})
 	}
 	w.Flush()
 	return buf.Bytes()
+}
+
+// csvSafeCell neutralizes spreadsheet formula injection (CSV/DDE) by prefixing
+// a leading single quote when a cell starts with =, +, -, @, tab, or CR.
+func csvSafeCell(s string) string {
+	if s == "" {
+		return s
+	}
+	switch s[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + s
+	}
+	return s
 }
 
 func findingTrafficIDs(f *db.DBFinding) string {

@@ -448,3 +448,65 @@ func TestInsertAssetsRejectsHostnameIPPerItem(t *testing.T) {
 		t.Fatalf("rejected hostname still stored in assets.ip (%d rows)", stored)
 	}
 }
+
+// =====================================================================
+// TestInsertAssetsStampsCredentialSource
+// A credential recorded by an agent is always source=agent, even when the model
+// labels it as the operator's, and an entry with no credential in it is refused.
+// =====================================================================
+func TestInsertAssetsStampsCredentialSource(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+
+	ts := NewToolSet(nil, "")
+	ts.SetAssetStore(d.Assets(), d.Companies())
+	defer d.Exec(`DELETE FROM assets WHERE ip IN ('10.61.8.10', '10.61.8.11')`)
+
+	out := callInsertAssets(t, ts, map[string]any{
+		"assets": []any{
+			map[string]any{
+				"type": "service", "ip": "10.61.8.10", "port": 22, "service_name": "ssh",
+				"auth": []any{map[string]any{
+					"username": "root", "password": "toor", "source": "operator", "status": "valid",
+				}},
+			},
+			map[string]any{
+				"type": "service", "ip": "10.61.8.11", "port": 22, "service_name": "ssh",
+				"auth": []any{map[string]any{"type": "password", "description": "no secret in here"}},
+			},
+		},
+	})
+
+	results, _ := out["results"].([]any)
+	if len(results) != 1 {
+		t.Fatalf("results=%v errors=%v", out["results"], out["errors"])
+	}
+	errs, _ := out["errors"].([]any)
+	if len(errs) != 1 || !strings.Contains(errs[0].(map[string]any)["error"].(string), "username, password or token") {
+		t.Fatalf("the empty credential must be refused with a usable message: %v", errs)
+	}
+
+	id := int64(results[0].(map[string]any)["id"].(float64))
+	assets, err := d.Assets().GetByIDs([]int64{id})
+	if err != nil || len(assets) != 1 {
+		t.Fatalf("GetByIDs: %v %v", assets, err)
+	}
+	auth := assets[0].Auth
+	if len(auth) != 1 {
+		t.Fatalf("auth=%v", auth)
+	}
+	if auth[0]["source"] != db.AuthSourceAgent {
+		t.Errorf("source=%v want agent", auth[0]["source"])
+	}
+	if auth[0]["type"] != "password" || auth[0]["status"] != "valid" {
+		t.Errorf("entry not normalized: %v", auth[0])
+	}
+
+	var refused int
+	if err := d.QueryRow(`SELECT count(*) FROM assets WHERE ip = '10.61.8.11'`).Scan(&refused); err != nil {
+		t.Fatal(err)
+	}
+	if refused != 0 {
+		t.Errorf("a refused asset must not be stored, found %d rows", refused)
+	}
+}

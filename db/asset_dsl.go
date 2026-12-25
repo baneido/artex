@@ -65,7 +65,7 @@ func isKnownField(f string) bool {
 	_, s := knownStringFields[f]
 	_, a := knownArrayFields[f]
 	_, n := knownNumericFields[f]
-	return s || a || n || f == "company_id" || f == "task_id"
+	return s || a || n || f == "company_id" || f == "task_id" || f == "has_auth"
 }
 
 // ── tokeniser ────────────────────────────────────────────────────────────────
@@ -137,9 +137,17 @@ func tokenize(s string) ([]tok, error) {
 //   and_expr = atom    (AND atom)*
 //   atom     = FIELD | BARE | '(' expr ')'
 
+const (
+	// maxDSLLength and maxDSLDepth bound ParseDSL against deeply nested or
+	// oversized queries that could exhaust stack or memory.
+	maxDSLLength = 4096
+	maxDSLDepth  = 32
+)
+
 type dslParser struct {
 	tokens []tok
 	pos    int
+	depth  int
 }
 
 func (p *dslParser) peek() tok {
@@ -203,7 +211,12 @@ func (p *dslParser) parseAtom() (*astNode, error) {
 		return leafNode(*t.expr), nil
 	case tkLP:
 		p.consume()
+		p.depth++
+		if p.depth > maxDSLDepth {
+			return nil, fmt.Errorf("DSL syntax error: nesting depth exceeds limit (%d)", maxDSLDepth)
+		}
 		node, err := p.parseOr()
+		p.depth--
 		if err != nil {
 			return nil, err
 		}
@@ -234,6 +247,9 @@ func (p *dslParser) parseAtom() (*astNode, error) {
 func ParseDSL(s string) (*astNode, error) {
 	if strings.TrimSpace(s) == "" {
 		return nil, nil
+	}
+	if len(s) > maxDSLLength {
+		return nil, fmt.Errorf("DSL query exceeds maximum length (%d bytes)", maxDSLLength)
 	}
 	tokens, err := tokenize(s)
 	if err != nil {
@@ -329,6 +345,20 @@ func (b *whereBuilder) buildLeaf(e Expr) (string, error) {
 			return "", fmt.Errorf("company_id requires an integer value: %s", e.Value)
 		}
 		return "company_id = " + b.next(n), nil
+	}
+
+	// has_auth: whether the asset carries any credential entry
+	if f == "has_auth" {
+		if e.Op != "=" && e.Op != "==" {
+			return "", fmt.Errorf("field has_auth does not support operator %s", e.Op)
+		}
+		switch strings.ToLower(e.Value) {
+		case "true", "1", "yes":
+			return "cardinality(auth) > 0", nil
+		case "false", "0", "no":
+			return "cardinality(auth) = 0", nil
+		}
+		return "", fmt.Errorf("has_auth requires true or false: %s", e.Value)
 	}
 
 	// numeric fields

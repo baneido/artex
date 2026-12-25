@@ -30,6 +30,7 @@ func TestIsQuotaExhaustedMessage(t *testing.T) {
 		`monthly usage limit exceeded`,
 		`You have exceeded your usage limit`,
 		`You have reached your usage limit`,
+		`{"error":{"message":"Your quota has been exhausted. Please upgrade your plan."}}`,
 	}
 	for _, message := range positive {
 		if !IsQuotaExhaustedMessage(message) {

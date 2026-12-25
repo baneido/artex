@@ -6,6 +6,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/toolguard"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -130,8 +131,10 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	base := append(tsx.DropCoverageTools(tsx.MainAgentTools()), guardedDefaultTools()...)
 	// This task's working directory <workDir>/tasks/<taskID>; create it up front.
 	mainDir := ensureRunDir(m.workDir, taskID, 0)
+	tmpDir := ensureTmpDir(mainDir)
+	base = wrapLocalFileTools(base, mainDir, "")
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), WorkDir: mainDir})
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), WorkDir: mainDir, TmpDir: tmpDir})
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
 	system, boundary := deferredSystem(mainAgentSystem(goal, m.workDir, mainDir), def)
@@ -157,8 +160,8 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		BraveSearchAPIKey:  m.webSearch.BraveKey,
 		TavilySearchAPIKey: m.webSearch.TavilyKey,
 		WebSearchProxy:     m.webSearch.Proxy,
-		BashEnv:            proxyEnv(proxyAddr, m.proxyCACert), // Bash subcommands use the proxy and trust its CA by default
-		WorkingDir:         mainDir,                            // this task's working directory <workDir>/tasks/<taskID>
+		BashEnv:            append(proxyEnv(proxyAddr, m.proxyCACert), toolguard.TempEnvForDir(tmpDir)...), // Bash subcommands use the proxy, trust its CA, and stay in this task's .tmp dir
+		WorkingDir:         mainDir,                                                                        // this task's working directory <workDir>/tasks/<taskID>
 		ToolOutputDir:      cmdOutDir(mainDir),
 		MaxTurns:           m.maxTurns,                             // 0 = unlimited (configurable in agent management)
 		Compaction:         compactionConfig(m.compactionWindow()), // long chats stay within the window

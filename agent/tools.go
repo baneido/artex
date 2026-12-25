@@ -526,6 +526,19 @@ func (t *ToolSet) graphOverviewDataWithOptions(includeCoverage bool) map[string]
 	// summaries in a separate field so their intents never enter this task's
 	// frontier or get mistaken for locally claimable work.
 	out["related_tasks"] = t.relatedTaskOverviews()
+	// scope: where the operator authorized testing (the rules of the linked companies and
+	// the targets stated on the task). A new task has no assets yet, so this is what
+	// discovery starts from. Outside the coverage switch: it is the boundary, not a metric,
+	// and Workers need it as much as the Planner.
+	if block := t.scopeOverview(); block != nil {
+		out["scope"] = block
+	}
+	// credentials: what the operator supplied for the engagement (stored on the companies
+	// linked to this task), without secret values. Outside the coverage switch on purpose:
+	// Workers get this block too, since they are the ones that use a credential.
+	if block := t.credentialOverview(); block != nil {
+		out["credentials"] = block
+	}
 	// coverage: a rough reference for asset test coverage - the share of assets within the scope (task_scope) touched by a fact
 	// + by_type (total/tested per type). To see the specific untested assets the agent calls list_untested_assets on demand and judges for itself. Task context only.
 	// When the asset-coverage feature is off (coverageDisabled): keep only host_count (awareness of the number of target hosts),
@@ -539,10 +552,15 @@ func (t *ToolSet) graphOverviewDataWithOptions(includeCoverage bool) map[string]
 					m["denominator"] = cov.Denominator
 					m["tested"] = cov.Tested
 					m["by_type"] = cov.ByType
-					m["note"] = "coverage = asset test coverage (covering all related assets such as endpoints); a rough estimate, for reference only: it includes the scope and fact anchors of the current task and of directly linked tasks; linked scope is read-only. Container-type assets / heavy enumeration make it read low, so do not conclude from it that testing is finished; use add_task_scope to extend this task's scope and list_untested_assets to see untested assets [normally do not call list_untested_assets; just keep advancing the task];"
+					m["note"] = "coverage = asset test coverage (covering all related assets such as endpoints); a rough estimate, for reference only: it includes the scope and fact anchors of the current task and of directly linked tasks; linked scope is read-only. Container-type assets / heavy enumeration make it read low, so do not conclude from it that testing is finished; add_task_scope can add targets this task has discovered to its scope, and list_untested_assets shows untested assets [normally do not call list_untested_assets; just keep advancing the task];"
 					if cov.Denominator == 0 {
 						m["pct"] = nil
 						m["status"] = "scope not anchored"
+						if cov.ScopeRows > 0 {
+							// A scope is set but nothing in it has been recorded: the usual
+							// state of a new task, not a missing scope.
+							m["status"] = "scope set (see the scope block); no asset recorded in it yet"
+						}
 					} else {
 						m["pct"] = cov.Pct
 					}
@@ -1249,12 +1267,14 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		"vulnclass": str("Vulnerability class"), "name": str("Finding name"), "severity": str("critical|high|medium|low"), "summary": str("Finding summary"),
 		"intent_id": idp("Intent id in the current task"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Affected asset ids"},
 		"evidence":         str("Evidence/PoC text"),
+		"force":            map[string]any{"type": "boolean", "description": "Optional: set true to record a finding even when it shares the same deterministic fingerprint (class + target + endpoint/param) as an existing finding in this task"},
 		"evidence_hint_id": idp("Optional: ID of the hint node in this task that corresponds to this finding; its structured traffic_refs are carried over automatically; it must not reference an inherited hint or another finding's hint"),
 		"traffic_refs": map[string]any{"type": "array", "description": "Optional; for HTTP/HTTPS findings first search and verify one by one that the requests/responses really support the finding's conclusion, then fill in the real IDs in reproduction order. For non-HTTP findings such as TCP, or when nothing was captured or no exact record can be found, omit it or pass [] - this does not block reporting; explain the reason in evidence and provide other verifiable evidence. Do not guess IDs, infer an association from domain/time, or repeat a probe merely to capture a missing request. Roles: baseline = normal control / proof = proof of the vulnerability / verification = additional verification / supporting = supporting evidence.",
 			"items": obj(map[string]any{"traffic_id": str("Real traffic ID returned by traffic_search"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("How this traffic supports the finding's conclusion")}, "traffic_id")},
 	}, "vulnclass", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
+			Force                                        bool              `json:"force"`
 			IntentID                                     json.RawMessage   `json:"intent_id"`
 			AssetIDs                                     []json.RawMessage `json:"asset_ids"`
 			TrafficRefs                                  []db.TrafficRef   `json:"traffic_refs"`
@@ -1282,6 +1302,31 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			return actool.Errorf(err.Error()), nil
 		}
 		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
+		if !a.Force {
+			if fp := FindingFingerprint(input); fp != "" {
+				if existing, lerr := t.ts.ListFindingCandidates(200); lerr == nil {
+					for _, cand := range existing {
+						candFP := FindingFingerprint(db.RecordFindingInput{
+							VulnClass: cand.VulnClass,
+							Name:      cand.Name,
+							Summary:   cand.Summary,
+							Evidence:  cand.Evidence,
+							AssetIDs:  cand.AssetIDs,
+						})
+						if candFP == fp {
+							dupPayload, _ := json.Marshal(map[string]any{
+								"duplicate":       true,
+								"finding_id":      cand.FindingID,
+								"finding_node_id": cand.NodeID,
+								"fingerprint":     fp,
+								"note":            "An identical finding (same class, target, and endpoint/parameter) is already recorded in this task. Bind any additional traffic to the existing finding_id instead of creating a duplicate, or pass force=true if this is a genuinely distinct vulnerability.",
+							})
+							return actool.Text(fmt.Sprintf("duplicate finding skipped: existing node %d\n%s", cand.NodeID, dupPayload)), nil
+						}
+					}
+				}
+			}
+		}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
 			recorded, err = t.findingRecorder.Record(ctx, input, refs)
@@ -2088,9 +2133,11 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// list_assets: search the whole asset store by DSL when planning (complements the "untested within scope" view of list_untested_assets
 		// with the ability to "query the whole store by domain/fingerprint/port/status code and other conditions").
 		t.listAssets(),
+		// list_credentials: the secret values of the operator-supplied credentials the overview lists.
+		t.listCredentials(),
 		// add_company_scope: when planning, a domain/IP/CIDR/ICP/keyword can be added to a company's asset scope (matching assets are claimed automatically).
 		t.addCompanyScope(),
-		// add_task_scope: proactively add a whole root domain / whole company / a subdomain / an IP to this task's test scope (the coverage denominator).
+		// add_task_scope: add a root domain / subdomain / IP this task has discovered to its test scope (the coverage denominator).
 		t.addTaskScope(),
 		// list_untested_assets: look up untested assets within this task's scope on demand (type + pagination) and decide independently whether to test them.
 		t.listUntestedAssets(),

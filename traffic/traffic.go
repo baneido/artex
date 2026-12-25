@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS exchanges (
   path         TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_ex_host ON exchanges(host);
+CREATE INDEX IF NOT EXISTS idx_ex_host_ts ON exchanges(host, ts);
 CREATE INDEX IF NOT EXISTS idx_ex_tmpl ON exchanges(host, url_template);
 CREATE INDEX IF NOT EXISTS idx_ex_ts   ON exchanges(ts);
 CREATE INDEX IF NOT EXISTS idx_ex_status ON exchanges(status);
@@ -793,7 +794,7 @@ func (t *Traffic) BlobRange(hash string, offset, length int64) (data []byte, tot
 	if offset >= size {
 		return nil, size, nil
 	}
-	if length <= 0 || offset+length > size {
+	if length <= 0 || length > size-offset {
 		length = size - offset
 	}
 	buf := make([]byte, length)

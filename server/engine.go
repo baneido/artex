@@ -558,6 +558,9 @@ func (e *Engine) drainSteer(intentID int64) (string, bool) {
 type steerHooks struct {
 	inner harness.HookRunner
 	drain func() (string, bool)
+	// failLoop catches repeated identical deterministic tool failures inside
+	// one worker run and blocks the next duplicate retry with a pivot nudge.
+	failLoop *agent.FailLoopGuard
 	// nudges is the number of empty-turn continuations already injected for this intent, capped at
 	// limit. A pointer: the harness holds a value copy of steerHooks, so the count must be shared.
 	nudges *atomic.Int64
@@ -609,9 +612,17 @@ func isThinkingOnlyTurn(messages []llm.Message) bool {
 }
 
 func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
-	if msg, ok := h.drain(); ok {
-		return true, "[Real-time steering from the Planner] " + msg +
-			"\n(This is an immediate instruction from the Planner for this intent; this tool call was NOT executed, so adjust your next step accordingly. If it conflicts with what you currently intend to do, this instruction takes precedence.)", nil
+	if h.drain != nil {
+		if msg, ok := h.drain(); ok {
+			return true, "[Real-time steering from the Planner] " + msg +
+				"\n(This is an immediate instruction from the Planner for this intent; this tool call was NOT executed, so adjust your next step accordingly. If it conflicts with what you currently intend to do, this instruction takes precedence.)", nil
+		}
+	}
+	if h.failLoop != nil {
+		if blocked, msg := h.failLoop.Check(name, input); blocked {
+			log.Printf("[work %s] blocking repeated failing tool call %s", h.label, name)
+			return true, msg, nil
+		}
 	}
 	if h.inner != nil {
 		return h.inner.PreToolUse(ctx, name, input)
@@ -620,6 +631,9 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 }
 
 func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result []byte, isErr bool) {
+	if h.failLoop != nil {
+		h.failLoop.Record(name, input, result, isErr)
+	}
 	if h.inner != nil {
 		h.inner.PostToolUse(ctx, name, input, result, isErr)
 	}
@@ -1138,11 +1152,12 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// nudges is deliberately created outside the model_error re-run loop: the empty-turn continuation
 	// cap is a total for "this intent", and a re-run must not reset the quota.
 	hooks := steerHooks{
-		inner:  t.Guard.Hooks(),
-		drain:  func() (string, bool) { return e.drainSteer(iid) },
-		nudges: &atomic.Int64{},
-		limit:  e.emptyTurnNudgeLimit(),
-		label:  label,
+		inner:    t.Guard.Hooks(),
+		drain:    func() (string, bool) { return e.drainSteer(iid) },
+		failLoop: agent.NewFailLoopGuard(0),
+		nudges:   &atomic.Int64{},
+		limit:    e.emptyTurnNudgeLimit(),
+		label:    label,
 	}
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	e.BeginLLMCall(t.ID)

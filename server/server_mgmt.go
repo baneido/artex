@@ -2039,11 +2039,23 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	provider := strings.TrimSpace(req.Provider)
-	// Resolve API key: form input > profile stored key.
+	// Resolve API key: form input > profile stored key (only for the profile's own endpoint & proxy).
 	apiKey := strings.TrimSpace(req.APIKey)
-	if apiKey == "" && req.ProfileID != nil {
+	if req.ProfileID != nil {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			apiKey = p.APIKey
+			if apiKey == "" {
+				if !savedKeyAllowedForEndpoint(p.Format, p.BaseURL, p.Proxy, req.Provider, req.BaseURL, req.Proxy) {
+					writeJSON(w, 200, map[string]any{"ok": false, "error": "re-enter api_key when changing provider, base_url, or proxy"})
+					return
+				}
+				apiKey = p.APIKey
+			}
+			if strings.TrimSpace(req.BaseURL) == "" {
+				req.BaseURL = p.BaseURL
+			}
+			if strings.TrimSpace(req.Proxy) == "" {
+				req.Proxy = p.Proxy
+			}
 		}
 	}
 	if apiKey == "" {

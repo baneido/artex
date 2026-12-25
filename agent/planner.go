@@ -9,6 +9,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/toolguard"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -377,8 +378,10 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), guardedDefaultTools()...)
 	// This task's working directory <workDir>/tasks/<taskID>; create it up front.
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
+	tmpDir := ensureTmpDir(taskDir)
+	base = wrapLocalFileTools(base, taskDir, "")
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), WorkDir: taskDir})
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), WorkDir: taskDir, TmpDir: tmpDir})
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
 	// The key situation (just-finished intents + the pre-fetched full graph) now lives in [this round's user input] (see input
@@ -426,8 +429,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		BraveSearchAPIKey:  p.webSearch.BraveKey,
 		TavilySearchAPIKey: p.webSearch.TavilyKey,
 		WebSearchProxy:     p.webSearch.Proxy,
-		BashEnv:            proxyEnv(proxyAddr, p.proxyCACert), // Bash subcommands use the proxy and trust its CA by default
-		WorkingDir:         taskDir,                            // this task's working directory <workDir>/tasks/<taskID>
+		BashEnv:            append(proxyEnv(proxyAddr, p.proxyCACert), toolguard.TempEnvForDir(tmpDir)...), // Bash subcommands use the proxy, trust its CA, and stay in this task's .tmp dir
+		WorkingDir:         taskDir,                                                                        // this task's working directory <workDir>/tasks/<taskID>
 		ToolOutputDir:      cmdOutDir(taskDir),
 		MaxTurns:           p.maxTurns, // 0 = unlimited (configurable in agent management)
 		MaxDuration:        maxDur,     // 0 = unlimited; with a deadline = time left until the deadline

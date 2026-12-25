@@ -14,6 +14,7 @@ import type {
   AgentTrigger,
   ArchiveBatchItem,
   Asset,
+  AssetAuthEntry,
   AssetInterceptRule,
   AssetInterceptRuleInput,
   Audit,
@@ -780,6 +781,16 @@ export const api = {
     get<Record<string, number>>(`/assets/counts${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ""}`),
   deleteAssets: (ids: number[]) =>
     http<{ deleted: number }>("/assets", { method: "DELETE", body: JSON.stringify({ ids }) }),
+  // Stores a credential on a target, creating the service or host asset if it does not exist yet.
+  // `asset` is one POST /api/assets element carrying an `auth` list.
+  addAssetCredential: (asset: Record<string, unknown>) =>
+    post<{ results: { index: number; id: number; type: string }[]; errors: { index: number; error: string }[] }>(
+      "/assets",
+      { assets: [asset] },
+    ),
+  // Replaces the credentials stored on one service or ip asset; an empty list clears them.
+  setAssetAuth: (id: number, auth: AssetAuthEntry[]) =>
+    http<{ auth: AssetAuthEntry[] }>(`/assets/${id}/auth`, { method: "PUT", body: JSON.stringify({ auth }) }),
   // task-scoped view of the same endpoint — server-side paginated like `assets`
   taskAssets: (taskId: string, type = "", limit = 50, offset = 0) =>
     get<{ count: number; total: number; assets: Asset[] }>(
@@ -823,6 +834,9 @@ export const api = {
       reason,
       reset: true,
     }),
+  // Replaces the credentials stored on a company (the ones given for the engagement).
+  setCompanyAuth: (id: number, auth: AssetAuthEntry[]) =>
+    http<{ auth: AssetAuthEntry[] }>(`/companies/${id}/auth`, { method: "PUT", body: JSON.stringify({ auth }) }),
   deleteCompany: (id: number, deleteAssets = false) =>
     http<{ deleted: number; assets_deleted: number }>(`/companies/${id}`, {
       method: "DELETE",
