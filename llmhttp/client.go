@@ -34,5 +34,42 @@ func NewClient(rawProxy string) (*http.Client, error) {
 			return nil, fmt.Errorf("llm: unsupported proxy scheme %q (use http, https or socks5)", proxyURL.Scheme)
 		}
 	}
-	return &http.Client{Transport: transport}, nil
+	return &http.Client{
+		Transport:     transport,
+		CheckRedirect: sameOriginRedirect,
+	}, nil
+}
+
+// sameOriginRedirect blocks cross-origin redirects so LLM API keys (including
+// custom headers like x-api-key and x-goog-api-key that net/http does not strip)
+// and request bodies are never replayed to another host or scheme.
+func sameOriginRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("stopped after 10 redirects")
+	}
+	if len(via) == 0 || req.URL == nil || via[0].URL == nil {
+		return nil
+	}
+	orig := via[0].URL
+	if !strings.EqualFold(req.URL.Scheme, orig.Scheme) || !strings.EqualFold(canonicalOriginHost(req.URL), canonicalOriginHost(orig)) {
+		return fmt.Errorf("llm: refusing cross-origin redirect from %s://%s to %s://%s", orig.Scheme, orig.Host, req.URL.Scheme, req.URL.Host)
+	}
+	return nil
+}
+
+func canonicalOriginHost(u *url.URL) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		}
+	}
+	if port == "" {
+		return host
+	}
+	return host + ":" + port
 }

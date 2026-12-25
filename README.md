@@ -1,5 +1,5 @@
 > [!NOTE]
-> **`v0.3.32-failsafe.1` is live:** built from audited upstream `v0.3.32` source with a full English console, Burp-style Repeater, multi-model worker pools with live scaling, task intelligence, optional `/mcp` server, opt-in HTTP OAST callback fabric (`oast_token` / `oast_poll`), and `diff_identity` authorization comparison.
+> **`v0.3.32-failsafe.3` is live:** built from audited upstream `v0.3.32` source with a full English console, Burp-style Repeater, HAR 1.2 traffic import/export, deterministic `ingest_scan_output` (`nmap`/`nuclei`/`httpx`/`ffuf`), launch scope & engagement credentials (`list_credentials`), `nuclei-scan` skill, multi-model worker pools, optional `/mcp` server, opt-in HTTP OAST callback fabric (`oast_token` / `oast_poll`), and `diff_identity` authorization comparison.
 
 <div align="center">
 
@@ -124,7 +124,7 @@ chmod 600 .env.safe
 docker compose --env-file .env.safe -f docker-compose.safe.yml up -d --build
 ```
 
-Open **<http://127.0.0.1:8787>** and complete first-run password setup. If you left the LLM key blank, configure one or more profiles under **System → LLM** before launching a task.
+Open **<http://127.0.0.1:8787>** and complete first-run password setup. If you left the LLM key blank, configure one or more profiles under **System → LLM** and click **Set active** on the one to use before launching a task. Saving a profile does not activate it: ARTEX uses the active profile, and falls back to the key in `.env.safe` only when no profile is active.
 
 Common lifecycle commands:
 
@@ -166,7 +166,7 @@ cp -R web/out/. server/webui/dist/
 
 CGO_ENABLED=0 go build \
   -trimpath -buildvcs=false -tags embedui \
-  -ldflags="-buildid= -X main.version=v0.3.32-failsafe.1" \
+  -ldflags="-buildid= -X main.version=v0.3.32-failsafe.3" \
   -o artex ./cmd/artex
 ```
 
@@ -211,7 +211,7 @@ flowchart TD
 
 ## What Is Different From Upstream
 
-| Area | Upstream `v0.3.32` default | FailSafe ARTEX (`v0.3.32-failsafe.1`) |
+| Area | Upstream `v0.3.32` default | FailSafe ARTEX (`v0.3.32-failsafe.3`) |
 | --- | --- | --- |
 | **Distribution** | Prebuilt images (`tomicdd/artex` had a backdoor in Nov 2026) | Compiled from audited source; digest-pinned base images |
 | **Network exposure** | Console on `0.0.0.0:8787`, proxy published on `8788` | Console on `127.0.0.1:8787`; proxy unpublished by default |
@@ -221,7 +221,7 @@ flowchart TD
 | **Browser MCP & screenshots** | Seeded enabled with `--ignore-https-errors`, screenshots on | Seeded disabled with pinned `playwright-mcp --headless --no-sandbox`; screenshots opt-in |
 | **Export & pause controls** | Markdown ZIP can read arbitrary data-dir paths; models can lift operator pauses | ZIP export confined to `findings/screenshots` (symlink-checked); models cannot lift operator/schedule/proxy pauses |
 | **Online self-update** | Enabled, points upstream | Compiled off (`selfupdate.Enabled = false`); repo fixed to `failsafe-security/artex` |
-| **Extra capabilities** | — | Opt-in HTTP OAST fabric (`oast/`), `diff_identity` BOLA comparison, hot-path perf & WAL optimizations |
+| **Extra capabilities** | — | Opt-in HTTP OAST fabric (`oast/`), `diff_identity` BOLA comparison, `ingest_scan_output` (`nmap`/`nuclei`/`httpx`/`ffuf`), HAR 1.2 traffic import/export, `nuclei-scan` skill, launch scope & engagement credentials (`list_credentials`), fail-loop guard & finding fingerprint dedup, startup secret scrubbing & LLM key/redirect pinning |
 | **Runtime parity** | Root + Node 22 + Playwright + Chromium + `nmap` | Preserved (`no-new-privileges` + container mem/PID caps added in compose) |
 
 See [`UPSTREAM.md`](UPSTREAM.md) and [`audit/artex-v0.3.32-audit.md`](audit/artex-v0.3.32-audit.md) for the full line-by-line delta.

@@ -21,6 +21,7 @@ import (
 
 	"github.com/Autumn-27/artex/llmhttp"
 	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/artex/security/policy"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
@@ -159,12 +160,12 @@ func compactionConfig(windowTokens int) *compaction.Config {
 //	ARTEX_LLM_PROXY    = proxy URL        (optional; http/https/socks5)
 //	ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY = credentials
 func FromEnv() (Config, bool) {
-	prov := os.Getenv("ARTEX_LLM_PROVIDER")
-	anthKey := os.Getenv("ANTHROPIC_API_KEY")
-	oaiKey := os.Getenv("OPENAI_API_KEY")
-	geminiKey := os.Getenv("GEMINI_API_KEY")
+	prov := policy.LookupNonEmpty("ARTEX_LLM_PROVIDER")
+	anthKey := policy.LookupNonEmpty("ANTHROPIC_API_KEY")
+	oaiKey := policy.LookupNonEmpty("OPENAI_API_KEY")
+	geminiKey := policy.LookupNonEmpty("GEMINI_API_KEY")
 	if geminiKey == "" {
-		geminiKey = os.Getenv("GOOGLE_API_KEY")
+		geminiKey = policy.LookupNonEmpty("GOOGLE_API_KEY")
 	}
 
 	if prov == "" {
@@ -371,7 +372,7 @@ func IsQuotaExhaustedMessage(message string) bool {
 	}
 	markers := []string{
 		"insufficient_quota", "quota_exceeded", "quota exceeded", "quota exhausted",
-		"exceeded your current quota", "billing_hard_limit_reached",
+		"quota has been exhausted", "exceeded your current quota", "billing_hard_limit_reached",
 		"billing hard limit", "billing_not_active", "credit balance", "insufficient credit",
 		"insufficient balance", "balance is too low", "payment required", "status 402",
 		"gousagelimiterror", "usage limit reached", "usage_limit_reached",

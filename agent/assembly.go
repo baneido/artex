@@ -8,6 +8,7 @@ import (
 	"runtime/debug"
 
 	"github.com/Autumn-27/artex/internal/toolguard"
+	"github.com/Autumn-27/artex/security/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -82,6 +83,11 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 
 // Install the guarded handler before ToolResolve decorates it with DB defaults.
 func guardedDefaultTools() []actool.CoreTool {
+	// ARTEX_TOOL_SANDBOX=sandbox swaps in the bubblewrap-confined tool set
+	// (ported from ARTEX-Ultra); the default host mode keeps the cgroup-guarded Bash.
+	if sandbox.Enabled() {
+		return sandbox.Tools()
+	}
 	tools := actool.DefaultTools()
 	for i, t := range tools {
 		if t.Name() == "Bash" {

@@ -533,7 +533,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		s.cfgMu.Lock()
 		profName := s.llmProf
 		s.cfgMu.Unlock()
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled).WithAuditor(s.m.audit)
 		prov = bindSideProvider(prov, cfg, 0, profName)
 	}
 	s.cfgMu.Lock()
@@ -726,7 +726,7 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 		return nil, agent.Config{}, false
 	}
 	if profile != nil {
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profile.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profile.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled).WithAuditor(s.m.audit)
 		prov = bindSideProvider(prov, cfg, id, profile.Name)
 	}
 	s.provByProfile[id] = &provEntry{prov: prov, cfg: cfg, jev: false}
@@ -811,6 +811,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/auth/status", s.authStatus)
 	mux.HandleFunc("POST /api/auth/init", s.authInit)
 	mux.HandleFunc("POST /api/auth/login", s.authLogin)
+	mux.HandleFunc("GET /api/auth/me", s.authMe)
 	mux.HandleFunc("POST /api/auth/change-password", s.authChangePassword)
 	mux.HandleFunc("GET /api/basic-auth/check", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -934,12 +935,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm", s.getLLM)
 	mux.HandleFunc("POST /api/llm", s.setLLM)
 	mux.HandleFunc("POST /api/llm/test", s.testLLM)
+	mux.HandleFunc("GET /api/llm/gateways", s.localGateways)
 
 	// asset system
 	mux.HandleFunc("GET /api/assets", s.listAssets)
 	mux.HandleFunc("GET /api/assets/counts", s.assetCounts)
 	mux.HandleFunc("POST /api/assets", s.insertAssets)
 	mux.HandleFunc("DELETE /api/assets", s.deleteAssets)
+	mux.HandleFunc("PUT /api/assets/{id}/auth", s.setAssetAuth)
 
 	// company system
 	mux.HandleFunc("GET /api/companies", s.listCompanies)
@@ -947,6 +950,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/companies/{id}", s.getCompany)
 	mux.HandleFunc("DELETE /api/companies/{id}", s.deleteCompany)
 	mux.HandleFunc("POST /api/companies/{id}/scope", s.addCompanyScope)
+	mux.HandleFunc("PUT /api/companies/{id}/auth", s.setCompanyAuth)
 	mux.HandleFunc("POST /api/companies/reattribute", s.reattribute)
 
 	mux.HandleFunc("GET /api/exploration/frontier", s.frontier)
@@ -1000,6 +1004,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/traffic/all", s.deleteAllTraffic)
 	mux.HandleFunc("GET /api/traffic/exchange", s.getTrafficExchange)
 	mux.HandleFunc("GET /api/traffic/blob", s.getTrafficBlob)
+	mux.HandleFunc("POST /api/traffic/import/har", s.importTrafficHAR)
+	mux.HandleFunc("GET /api/traffic/export/har", s.exportTrafficHAR)
 	mux.HandleFunc("GET /api/commands", s.pgListCommands)
 	mux.HandleFunc("GET /api/commands/stats", s.pgToolStats) // call counts aggregated by tool
 	mux.HandleFunc("GET /api/llm/records", s.pgListLLMRecords)
@@ -1179,10 +1185,101 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/intercept/judge", s.interceptSetJudgeConfig)
 	mux.HandleFunc("GET /api/intercept/judge/usage", s.interceptJudgeUsage) // cumulative token usage of the fallback approval
 
+	// Security Intelligence Hub (C01). Intelligence content is untrusted data:
+	// imports land in quarantine and only reach a rule's active state after an
+	// explicit promote + approve.
+	mux.HandleFunc("GET /api/v1/security/sources", s.secListSources)
+	mux.HandleFunc("POST /api/v1/security/sources", s.secCreateSource)
+	mux.HandleFunc("POST /api/v1/security/sources/{id}/enabled", s.secSetSourceEnabled)
+	mux.HandleFunc("POST /api/v1/security/sources/{id}/schedule", s.secUpdateSourceSchedule)
+	mux.HandleFunc("POST /api/v1/security/taxii/discover", s.secDiscoverTaxii)
+	mux.HandleFunc("POST /api/v1/security/sources/{id}/sync", s.secSyncSource)
+	mux.HandleFunc("GET /api/v1/security/sources/{id}/sync-runs", s.secListSyncRuns)
+	mux.HandleFunc("GET /api/v1/security/imports", s.secListImports)
+	mux.HandleFunc("POST /api/v1/security/imports/{id}/promote", s.secPromoteImport)
+	mux.HandleFunc("POST /api/v1/security/imports/{id}/reject", s.secRejectImport)
+	mux.HandleFunc("GET /api/v1/security/rules", s.secListRules)
+	mux.HandleFunc("POST /api/v1/security/rules/import", s.secImportRule)
+	mux.HandleFunc("GET /api/v1/security/rules/{id}", s.secGetRule)
+	mux.HandleFunc("GET /api/v1/security/rules/{id}/versions/{version}", s.secGetRuleVersion)
+	mux.HandleFunc("POST /api/v1/security/rules/{id}/transition", s.secTransitionRule)
+	mux.HandleFunc("POST /api/v1/security/rules/{id}/rollback", s.secRollbackRule)
+	mux.HandleFunc("GET /api/v1/security/indicators", s.secListIndicators)
+	mux.HandleFunc("POST /api/v1/security/indicators/import", s.secImportIndicators)
+	mux.HandleFunc("POST /api/v1/security/stix/import", s.secImportStix)
+	mux.HandleFunc("GET /api/v1/security/stix/objects", s.secListStixObjects)
+
+	// RBAC: named accounts and their roles. Admin only (enforced by
+	// requirePermission based on the /security/users prefix).
+	mux.HandleFunc("GET /api/v1/security/users", s.secListUsers)
+	mux.HandleFunc("POST /api/v1/security/users", s.secCreateUser)
+	mux.HandleFunc("PATCH /api/v1/security/users/{id}", s.secUpdateUser)
+	mux.HandleFunc("POST /api/v1/security/users/{id}/password", s.secResetUserPassword)
+	mux.HandleFunc("DELETE /api/v1/security/users/{id}", s.secDeleteUser)
+
+	// Phase 2: runtime risk policy (§2.4) and the decision log it produces.
+	mux.HandleFunc("GET /api/v1/security/policy", s.secGetRuntimePolicy)
+	mux.HandleFunc("PUT /api/v1/security/policy", s.secSetRuntimePolicy)
+	mux.HandleFunc("POST /api/v1/security/emergency-stop", s.secEmergencyStop)
+	mux.HandleFunc("GET /api/v1/security/decisions", s.secListDecisions)
+	mux.HandleFunc("GET /api/v1/security/decisions/summary", s.secDecisionSummary)
+
+	// Phase 3: append-only behaviour events (C03) — query, task timeline, chain
+	// verification, export and collection health.
+	mux.HandleFunc("GET /api/v1/security/events", s.secListEvents)
+	mux.HandleFunc("GET /api/v1/security/events/verify", s.secVerifyChain)
+	mux.HandleFunc("GET /api/v1/security/events/export", s.secExportEvents)
+	mux.HandleFunc("GET /api/v1/security/events/health", s.secAuditHealth)
+	mux.HandleFunc("GET /api/v1/security/tasks/{id}/timeline", s.secTaskTimeline)
+
+	// Phase 4: adversarial safety lab (C04) — versioned scenarios run against the
+	// real risk engine, plus the run history.
+	mux.HandleFunc("GET /api/v1/security/lab/scenarios", s.secListLabScenarios)
+	mux.HandleFunc("POST /api/v1/security/lab/scenarios", s.secCreateLabScenario)
+	mux.HandleFunc("POST /api/v1/security/lab/scenarios/{id}/enabled", s.secSetLabScenarioEnabled)
+	mux.HandleFunc("POST /api/v1/security/lab/scenarios/{id}/run", s.secRunLabScenario)
+	mux.HandleFunc("POST /api/v1/security/lab/run-all", s.secRunAllLab)
+	mux.HandleFunc("GET /api/v1/security/lab/runs", s.secListLabRuns)
+	mux.HandleFunc("GET /api/v1/security/lab/summary", s.secLabSummary)
+
+	// Phase 5: authorized detection validation (C05) — plans, runs, imported
+	// results and the coverage/quality report.
+	mux.HandleFunc("GET /api/v1/security/validation/plans", s.secListValidationPlans)
+	mux.HandleFunc("POST /api/v1/security/validation/plans", s.secCreateValidationPlan)
+	mux.HandleFunc("GET /api/v1/security/validation/plans/{id}/cases", s.secListValidationCases)
+	mux.HandleFunc("POST /api/v1/security/validation/plans/{id}/cases", s.secAddValidationCase)
+	mux.HandleFunc("POST /api/v1/security/validation/plans/{id}/approve", s.secApproveValidationPlan)
+	mux.HandleFunc("POST /api/v1/security/validation/plans/{id}/run", s.secStartValidationRun)
+	mux.HandleFunc("GET /api/v1/security/validation/plans/{id}/runs", s.secListValidationRuns)
+	mux.HandleFunc("POST /api/v1/security/validation/runs/{id}/results", s.secImportValidationResults)
+	mux.HandleFunc("POST /api/v1/security/validation/runs/{id}/import", s.secImportValidationExport)
+	mux.HandleFunc("POST /api/v1/security/validation/runs/{id}/cancel", s.secCancelValidationRun)
+	mux.HandleFunc("GET /api/v1/security/validation/runs/{id}/report", s.secValidationReport)
+
+	// Phase 6: security evolution (C06) — findings, proposals, approval, signed
+	// releases and rollback.
+	mux.HandleFunc("GET /api/v1/security/findings", s.secListFindings)
+	mux.HandleFunc("POST /api/v1/security/findings", s.secCreateFinding)
+	mux.HandleFunc("POST /api/v1/security/findings/from-validation/{runID}", s.secFindingsFromValidation)
+	mux.HandleFunc("GET /api/v1/security/proposals", s.secListProposals)
+	mux.HandleFunc("POST /api/v1/security/proposals", s.secCreateProposal)
+	mux.HandleFunc("POST /api/v1/security/proposals/{id}/approve", s.secDecideProposal)
+	mux.HandleFunc("POST /api/v1/security/proposals/{id}/reject", s.secDecideProposal)
+	mux.HandleFunc("GET /api/v1/security/releases", s.secListReleases)
+	mux.HandleFunc("POST /api/v1/security/releases", s.secCreateRelease)
+	mux.HandleFunc("GET /api/v1/security/release-key", s.secGetReleaseKey)
+	mux.HandleFunc("POST /api/v1/security/release-key/rotate", s.secRotateReleaseKey)
+	mux.HandleFunc("POST /api/v1/security/proposals/{id}/gate", s.secRunRegressionGate)
+	mux.HandleFunc("GET /api/v1/security/proposals/{id}/gate", s.secGetRegressionGate)
+	mux.HandleFunc("POST /api/v1/security/releases/{id}/rollback", s.secRollbackRelease)
+	mux.HandleFunc("GET /api/v1/security/releases/{id}/verify", s.secVerifyRelease)
+	mux.HandleFunc("GET /api/v1/security/releases/{id}/diff", s.secReleaseDiff)
+	mux.HandleFunc("GET /api/v1/security/releases/{id}/package", s.secReleasePackage)
+
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend (no JWT required; the optional Basic Auth gate wraps both). With the
 	// no-embed build the webui handler just 404s (run `next dev` separately).
-	api := cors(s.requireAuth(mux))
+	api := cors(s.requireAuth(s.requirePermission(mux)))
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
 	root.Handle("/", s.webuiHandler())
@@ -1674,6 +1771,10 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		if req.ProfileID != nil {
 			if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
 				if apiKey == "" {
+					if !savedKeyAllowedForEndpoint(p.Format, p.BaseURL, p.Proxy, req.Provider, req.BaseURL, req.Proxy) {
+						writeJSON(w, 200, map[string]any{"ok": false, "error": "re-enter api_key when changing provider, base_url, or proxy"})
+						return
+					}
 					apiKey = p.APIKey
 				}
 				if baseURL == "" {
@@ -1731,6 +1832,10 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	if req.ProfileID != nil && (cfg.APIKey == "" || cfg.SessionHeaderKey == "") {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
 			if cfg.APIKey == "" {
+				if !savedKeyAllowedForEndpoint(p.Format, p.BaseURL, p.Proxy, req.Provider, req.BaseURL, req.Proxy) {
+					writeJSON(w, 200, map[string]any{"ok": false, "error": "re-enter api_key when changing provider, base_url, or proxy"})
+					return
+				}
 				cfg.APIKey = p.APIKey
 			}
 			if cfg.SessionHeaderKey == "" {
@@ -1740,8 +1845,18 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	}
 	if cfg.APIKey == "" {
 		s.cfgMu.Lock()
-		cfg.APIKey = s.llmCfg.APIKey
+		savedKey := s.llmCfg.APIKey
+		savedBase := s.llmCfg.BaseURL
+		savedProv := string(s.llmCfg.Format)
+		savedProxy := s.llmCfg.Proxy
 		s.cfgMu.Unlock()
+		if savedKey != "" {
+			if !savedKeyAllowedForEndpoint(savedProv, savedBase, savedProxy, req.Provider, req.BaseURL, req.Proxy) {
+				writeJSON(w, 200, map[string]any{"ok": false, "error": "re-enter api_key when changing provider, base_url, or proxy"})
+				return
+			}
+			cfg.APIKey = savedKey
+		}
 	}
 	if cfg.APIKey == "" {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "no API key provided"})

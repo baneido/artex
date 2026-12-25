@@ -26,14 +26,14 @@ Use this file as a concise entry point for AI agents and LLMs working with this 
 - `agent/`: Multi-agent runtime (Goals, Planner, Worker, MainAgent, Retester, provider routing, prompt templates, tool catalog).
 - `server/`: HTTP API, JWT + optional Basic Auth, optional `/mcp` server, task engine/scheduler/orchestration, Repeater, backup/restore, compressed static UI delivery.
 - `db/`: PostgreSQL schema (`schema.sql`), shared/isolated asset store, exploration graph, findings/cases/retests, schedules, intelligence, notifications, OAST persistence.
-- `traffic/` & `evidence/` & `replay/`: Embedded `go-mitmproxy` recorder with SQLite WAL + FTS5 index, evidence store, and `diff_identity` authorization comparison.
+- `traffic/` & `evidence/` & `replay/`: Embedded `go-mitmproxy` recorder with SQLite WAL + FTS5 index, HAR 1.2 import/export, evidence store, and `diff_identity` authorization comparison.
 - `guard/` & `intercept/`: Tool-call PreToolUse/PostToolUse hooks, rule matching, static shell/Python script analysis, optional LLM / Jev judge approvals.
 - `oast/`: Phase 1 opt-in loopback HTTP OAST callback fabric.
 - `selfupdate/`: Local bootstrap recovery (`Enabled = false` at compile time; remote checks/downloads disabled).
 - `internal/englishguard/`: CI test enforcing English-only shipped source (`ci/english_allowlist.txt`).
 - `internal/toolguard/`: Per-command memory, timeout, and PID limits for Bash and script tools.
 - `web/`: Next.js 16 / React 19 static-exported console embedded into the Go binary via `-tags embedui`.
-- `skills/`: Agent skills (`api-recon`, `playwright-cli`, `scopesentry`).
+- `skills/`: Agent skills (`api-recon`, `nuclei-scan`, `playwright-cli`, `scopesentry`).
 - `Dockerfile.safe`, `docker-compose.safe.yml`, `Makefile`: Source-built, digest-pinned container distribution and `make verify` checks.
 
 ## Non-Negotiable Repository Invariants

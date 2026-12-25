@@ -173,6 +173,11 @@ package_binary() {
   rm -rf "$package_root" "$archive"
   mkdir -p "$package_root"
   cp "$binary" "$package_root/"
+  # Node-side loader: lets an operator verify and install a signed release
+  # package without building anything.
+  for loader in artex-release artex-release.exe; do
+    if [ -f "$(dirname "$binary")/$loader" ]; then cp "$(dirname "$binary")/$loader" "$package_root/"; fi
+  done
   # The supervisor startup script is the official entry point: the one-click update in the UI relies on it
   # to restart the process after exit. Running the artex binary directly would leave it down after an update.
   # Ship only the variant matching the target OS.
@@ -224,7 +229,22 @@ build_target() {
     -o "$output" \
     ./cmd/artex
 
+  # The node-side loader ships next to the server binary so an operator can
+  # verify and install a signed package without building anything.
+  loader_name="artex-release"
+  [ "$goos" = "windows" ] && loader_name="artex-release.exe"
+  GOSUMDB="$ARTEX_GOSUMDB" \
+  CGO_ENABLED=0 \
+  GOOS="$goos" \
+  GOARCH="$goarch" \
+  go build \
+    -trimpath \
+    -ldflags "-s -w -buildid= -X main.version=${ARTEX_BUILD_VERSION}" \
+    -o "$(dirname "$output")/${loader_name}" \
+    ./cmd/artex-release
+
   compress_binary "$output" "$goos"
+  compress_binary "$(dirname "$output")/${loader_name}" "$goos"
   if command -v file >/dev/null 2>&1; then file "$output"; fi
   if [ "$ARTEX_PACKAGE" = "1" ]; then package_binary "$output" "$goos" "$goarch"; fi
   ok "Build complete: $output"

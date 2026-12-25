@@ -9,6 +9,9 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"time"
+
+	"github.com/Autumn-27/artex/security/policy"
 )
 
 // =====================================================================
@@ -81,6 +84,45 @@ type ParamItem struct {
 type PortService struct {
 	Port    int    `json:"port"`
 	Service string `json:"service,omitempty"`
+}
+
+// RecordAssetHoneypot preserves an explainable target assessment on an asset.
+// A persistence failure is returned rather than making the insert appear fully
+// processed; the caller can keep the item's ID alongside the error.
+func (s *AssetStore) RecordAssetHoneypot(id int64, metadata policy.HoneypotMetadata) error {
+	raw, err := json.Marshal(metadata)
+	if err != nil {
+		return err
+	}
+	res, err := s.db.Exec(`
+UPDATE assets
+SET extra = jsonb_set(COALESCE(extra, '{}'::jsonb), '{honeypot}', $2::jsonb, true)
+WHERE id = $1`, id, raw)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return fmt.Errorf("asset %d not found while recording honeypot assessment", id)
+	}
+	return nil
+}
+
+// AssessAndRecordAssetHoneypot is shared by the agent and HTTP asset entry
+// points. A nil result means there was nothing suspicious to persist.
+func (s *AssetStore) AssessAndRecordAssetHoneypot(id int64, observation policy.HoneypotObservation) (*policy.HoneypotMetadata, error) {
+	assessment := policy.AssessHoneypot(observation)
+	if len(assessment.Signals) == 0 {
+		return nil, nil
+	}
+	metadata := policy.NewHoneypotMetadata(assessment, time.Now().UTC().Format(time.RFC3339))
+	if err := s.RecordAssetHoneypot(id, metadata); err != nil {
+		return nil, err
+	}
+	return &metadata, nil
 }
 
 // AssetStore operates on the assets table.
@@ -755,12 +797,7 @@ ON CONFLICT (url) WHERE type = 'service' AND service_type = 'http' DO UPDATE SET
     ip             = COALESCE(EXCLUDED.ip,             assets.ip),
     c_segment      = COALESCE(EXCLUDED.c_segment,      assets.c_segment),
     technologies   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.technologies || EXCLUDED.technologies))),
-    auth           = (
-        SELECT ARRAY(
-            SELECT DISTINCT ON (elem::text) elem
-            FROM unnest(assets.auth || EXCLUDED.auth) AS elem
-        )
-    ),
+    auth           = `+authMergeSQL+`,
     task_ids       = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     company_id     = CASE
         WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id
@@ -891,12 +928,7 @@ ON CONFLICT (COALESCE(domain,''), COALESCE(ip,''), port, service_name) WHERE typ
     domain     = COALESCE(EXCLUDED.domain,     assets.domain),
     ip         = COALESCE(EXCLUDED.ip,         assets.ip),
     c_segment  = COALESCE(EXCLUDED.c_segment,  assets.c_segment),
-    auth       = (
-        SELECT ARRAY(
-            SELECT DISTINCT ON (elem::text) elem
-            FROM unnest(assets.auth || EXCLUDED.auth) AS elem
-        )
-    ),
+    auth       = `+authMergeSQL+`,
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     company_id = CASE
         WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id

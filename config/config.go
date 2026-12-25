@@ -8,8 +8,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/Autumn-27/artex/security/policy"
 )
 
 // Database is the PostgreSQL connection config. Either set DSN directly, or set
@@ -135,7 +138,7 @@ func SkillDir() string {
 // instead of silently connecting to a wrong default. source describes where the
 // DSN came from (for startup logging).
 func PostgresDSN() (dsn, source string, err error) {
-	if v := strings.TrimSpace(os.Getenv("ARTEX_PG_DSN")); v != "" {
+	if v := policy.LookupNonEmpty("ARTEX_PG_DSN"); v != "" {
 		return v, "environment variable ARTEX_PG_DSN", nil
 	}
 	db := Load().Database
@@ -177,16 +180,49 @@ func (d Database) buildDSN() string {
 	return u.String()
 }
 
-// String is a redacted view of the resolved DSN (password masked) for logging.
+var (
+	libpqSecretRe = regexp.MustCompile(`(?i)\b(password|pass|token|api_key|apikey|secret|access_token)\s*=\s*(?:'(?:\\.|[^'])*'|\S+)`)
+	sensitiveKeys = map[string]bool{
+		"password":     true,
+		"pass":         true,
+		"token":        true,
+		"api_key":      true,
+		"apikey":       true,
+		"secret":       true,
+		"access_token": true,
+	}
+)
+
+// Redact returns a redacted view of a DSN or URL with credentials (userinfo
+// passwords, sensitive query parameters, and libpq password= keywords) masked
+// for safe logging.
 func Redact(dsn string) string {
 	u, err := url.Parse(dsn)
-	if err != nil {
-		return dsn
+	if err != nil || (u.Scheme == "" && strings.Contains(dsn, "=")) {
+		return libpqSecretRe.ReplaceAllString(dsn, "$1=****")
 	}
 	if u.User != nil {
 		if _, hasPw := u.User.Password(); hasPw {
 			u.User = url.UserPassword(u.User.Username(), "****")
 		}
 	}
-	return fmt.Sprintf("%s", u.String())
+	if u.RawQuery != "" {
+		q, qerr := url.ParseQuery(u.RawQuery)
+		if qerr != nil {
+			// Fail closed on malformed queries so raw secret params cannot leak.
+			u.RawQuery = "redacted=1"
+		} else {
+			changed := false
+			for k := range q {
+				if sensitiveKeys[strings.ToLower(strings.TrimSpace(k))] {
+					q.Set(k, "****")
+					changed = true
+				}
+			}
+			if changed {
+				u.RawQuery = q.Encode()
+			}
+		}
+	}
+	return u.String()
 }

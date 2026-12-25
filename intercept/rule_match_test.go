@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"regexp"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -134,5 +135,23 @@ func TestMatchToolNameUnchanged(t *testing.T) {
 	}
 	if _, ok := ic.Match("Bash", []byte(`{"command":"WebFetch"}`)); ok {
 		t.Fatal("tool_name rule matched tool input")
+	}
+}
+
+// An exception (allow) rule past its expiry must stop matching immediately even
+// while the rule cache is still warm, so an approved one-off bypass cannot
+// outlive the window the operator granted.
+func TestMatchSkipsExpiredRule(t *testing.T) {
+	past := time.Now().Add(-time.Minute)
+	future := time.Now().Add(time.Hour)
+	i := interceptorWith(compiledRule{InterceptRule: db.InterceptRule{ID: 1, Name: "expired allow", Enabled: true, MatchTarget: "tool_name", MatchType: "string", Pattern: "Bash", Action: "allow", ExpiresAt: &past}})
+	if dec, matched := i.Match("Bash", []byte(`{"command":"id"}`)); matched {
+		t.Fatalf("expired rule still matched: %+v", dec)
+	}
+
+	i = interceptorWith(compiledRule{InterceptRule: db.InterceptRule{ID: 2, Name: "live allow", Enabled: true, MatchTarget: "tool_name", MatchType: "string", Pattern: "Bash", Action: "allow", ExpiresAt: &future}})
+	dec, matched := i.Match("Bash", []byte(`{"command":"id"}`))
+	if !matched || dec.Action != "allow" {
+		t.Fatalf("unexpired rule should match: matched=%v dec=%+v", matched, dec)
 	}
 }

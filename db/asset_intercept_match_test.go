@@ -1,6 +1,9 @@
 package db
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func rule(kind, pattern string, enabled bool) AssetInterceptRule {
 	return AssetInterceptRule{Kind: kind, Pattern: pattern, Enabled: enabled}
@@ -52,6 +55,26 @@ func TestMatchAssetInterceptRules(t *testing.T) {
 				t.Fatalf("matched value = %q, want %q", val, c.wantVal)
 			}
 		})
+	}
+}
+
+func TestExpiredAssetRuleStopsMatching(t *testing.T) {
+	past := time.Now().Add(-time.Minute)
+	future := time.Now().Add(time.Hour)
+	expired := AssetInterceptRule{Kind: "fuzzy_domain", Pattern: ".gov.cn", Enabled: true, ExpiresAt: &past}
+	if _, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{expired}, []string{"www.gov.cn"}, nil, nil); ok {
+		t.Fatal("an expired block rule must not match")
+	}
+	live := AssetInterceptRule{Kind: "fuzzy_domain", Pattern: ".gov.cn", Enabled: true, ExpiresAt: &future}
+	if _, _, ok := MatchAssetInterceptRules([]AssetInterceptRule{live}, []string{"www.gov.cn"}, nil, nil); !ok {
+		t.Fatal("a live rule should still match")
+	}
+
+	// An expired allow rule must not open the whitelist gate either.
+	gate := EvaluateAssetGate(nil, []AssetInterceptRule{{Kind: "fuzzy_domain", Pattern: "example.com", Enabled: true, ExpiresAt: &past}},
+		[]string{"other.example.org"}, nil, nil)
+	if gate.Allowed {
+		t.Fatalf("an expired allow rule must not disable the whitelist: %+v", gate)
 	}
 }
 

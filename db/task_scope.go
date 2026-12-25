@@ -141,6 +141,14 @@ func (s *AssetStore) AddAutoScope(taskID int64, assetType, domain, rawURL, ip st
 
 // AddAgentScope parses a (kind,value) pair and records it as task scope.
 // source is "agent" when called from an LLM tool, "manual" from the UI.
+//
+// An agent write is guarded (see CheckAgentScope): the entry must have been named by
+// the operator in the task itself or found by this task, and a company can never be
+// added by an agent. One asset store holds every task's rows, so an unguarded agent
+// could otherwise put another engagement's company into its own test scope. The
+// task's share_global_assets setting does not relax this: it decides what an agent
+// may read, not what it may test. Manual writes are the operator's decision and are
+// not restricted.
 // company: value = company name or id (must already exist). root_domain/subdomain:
 // value = a domain. ip/cidr: value = an IP or CIDR (bare IP → /32,/128).
 func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source string) (TaskScope, error) {
@@ -171,21 +179,16 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 			return ts, err
 		}
 		if source == "agent" {
-			var shared bool
-			if serr := s.db.QueryRow(`SELECT share_global_assets FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&shared); serr != nil {
-				return ts, serr
+			// Same answer whether or not the company exists, so the tool cannot be
+			// used to probe which companies are in the store. This holds with
+			// share_global_assets on or off.
+			linked, lerr := s.TaskCompanyIDs(taskID)
+			if lerr != nil {
+				return ts, lerr
 			}
-			if !shared {
-				var linked bool
-				if comp != nil {
-					if lerr := s.db.QueryRow(`WITH `+directTaskContextCTE+`
-SELECT EXISTS(SELECT 1 FROM task_scope ts JOIN context_tasks ctx ON ctx.task_id=ts.task_id WHERE ts.kind='company' AND ts.company_id=$2)`, taskID, comp.ID).Scan(&linked); lerr != nil {
-						return ts, lerr
-					}
-				}
-				if !linked {
-					return ts, fmt.Errorf("company %q is not linked to this isolated task (enable share_global_assets or link the company manually)", value)
-				}
+			if comp == nil || !linked[comp.ID] {
+				return ts, fmt.Errorf("%w: an agent cannot add a company to the task scope; companies are linked by the operator on the task page. "+
+					"Add the specific domains or addresses this task has found instead", ErrScopeNotDiscovered)
 			}
 		}
 		if comp == nil {
@@ -231,6 +234,11 @@ SELECT EXISTS(SELECT 1 FROM task_scope ts JOIN context_tasks ctx ON ctx.task_id=
 		ts.Value = parsed.Value
 	default:
 		return ts, fmt.Errorf("unsupported kind: %s (company/root_domain/subdomain/ip/cidr/icp/keyword)", kind)
+	}
+	if source == "agent" && ts.Kind != "company" {
+		if err := s.CheckAgentScope(taskID, ts.Kind, ts.Domain, ts.Net, ts.Value); err != nil {
+			return ts, err
+		}
 	}
 	if err := s.upsertTaskScope(ts); err != nil {
 		return ts, err

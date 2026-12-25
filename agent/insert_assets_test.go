@@ -448,3 +448,131 @@ func TestInsertAssetsRejectsHostnameIPPerItem(t *testing.T) {
 		t.Fatalf("rejected hostname still stored in assets.ip (%d rows)", stored)
 	}
 }
+
+func TestInsertAssetsRecordsExplainableHoneypotAssessment(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+
+	ts := NewToolSet(nil, "")
+	ts.SetAssetStore(d.Assets(), d.Companies())
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM assets WHERE domain LIKE '%.honeypot-insert.example' OR domain='honeypot-insert.example'`)
+	})
+
+	out := callInsertAssets(t, ts, map[string]any{"assets": []any{
+		map[string]any{"type": "service", "url": "https://known.honeypot-insert.example", "technologies": []string{"Cowrie"}},
+		map[string]any{
+			"type": "endpoint", "url": "https://shape.honeypot-insert.example/login", "method": "POST",
+			"params": []any{map[string]any{"name": "state", "type": "hidden", "value": "must-not-be-read"}},
+		},
+		map[string]any{"type": "service", "url": "https://docs.honeypot-insert.example/cowrie/setup", "page_title": "Cowrie honeypot documentation"},
+	}})
+	if errs, _ := out["errors"].([]any); len(errs) != 0 {
+		t.Fatalf("unexpected errors: %v; output=%v", errs, out)
+	}
+	results, _ := out["results"].([]any)
+	if len(results) != 3 {
+		t.Fatalf("results=%v", results)
+	}
+	for index, want := range []bool{true, true, false} {
+		entry, _ := results[index].(map[string]any)
+		_, present := entry["honeypot"]
+		if present != want {
+			t.Errorf("result %d honeypot presence=%v, want %v: %v", index, present, want, entry)
+		}
+	}
+	first, _ := results[0].(map[string]any)
+	assessment, _ := first["honeypot"].(map[string]any)
+	if assessment["recommended_action"] != "pause" || assessment["risk_level"] != "high" {
+		t.Fatalf("persisted assessment not returned: %v", assessment)
+	}
+
+	indexed, err := d.HoneypotAssessments()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if indexed["known.honeypot-insert.example"].RecommendedAction != "pause" ||
+		indexed["https://known.honeypot-insert.example"].PolicyVersion == "" {
+		t.Fatalf("asset not indexed by domain and URL: %+v", indexed)
+	}
+	if indexed["shape.honeypot-insert.example"].RecommendedAction != "allow" {
+		t.Fatalf("one hidden field should only be recorded: %+v", indexed["shape.honeypot-insert.example"])
+	}
+	if _, present := indexed["docs.honeypot-insert.example"]; present {
+		t.Fatal("honeypot documentation must not be marked as a target")
+	}
+
+	var persisted []byte
+	if err := d.QueryRow(`SELECT extra->'honeypot' FROM assets WHERE domain='known.honeypot-insert.example'`).Scan(&persisted); err != nil {
+		t.Fatal(err)
+	}
+	var stored map[string]any
+	if err := json.Unmarshal(persisted, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored["observed_at"] == "" || stored["reason"] == "" || stored["signals"] == nil {
+		t.Fatalf("persisted metadata=%v", stored)
+	}
+}
+
+// =====================================================================
+// TestInsertAssetsStampsCredentialSource
+// A credential recorded by an agent is always source=agent, even when the model
+// labels it as the operator's, and an entry with no credential in it is refused.
+// =====================================================================
+func TestInsertAssetsStampsCredentialSource(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+
+	ts := NewToolSet(nil, "")
+	ts.SetAssetStore(d.Assets(), d.Companies())
+	defer d.Exec(`DELETE FROM assets WHERE ip IN ('10.61.8.10', '10.61.8.11')`)
+
+	out := callInsertAssets(t, ts, map[string]any{
+		"assets": []any{
+			map[string]any{
+				"type": "service", "ip": "10.61.8.10", "port": 22, "service_name": "ssh",
+				"auth": []any{map[string]any{
+					"username": "root", "password": "toor", "source": "operator", "status": "valid",
+				}},
+			},
+			map[string]any{
+				"type": "service", "ip": "10.61.8.11", "port": 22, "service_name": "ssh",
+				"auth": []any{map[string]any{"type": "password", "description": "no secret in here"}},
+			},
+		},
+	})
+
+	results, _ := out["results"].([]any)
+	if len(results) != 1 {
+		t.Fatalf("results=%v errors=%v", out["results"], out["errors"])
+	}
+	errs, _ := out["errors"].([]any)
+	if len(errs) != 1 || !strings.Contains(errs[0].(map[string]any)["error"].(string), "username, password or token") {
+		t.Fatalf("the empty credential must be refused with a usable message: %v", errs)
+	}
+
+	id := int64(results[0].(map[string]any)["id"].(float64))
+	assets, err := d.Assets().GetByIDs([]int64{id})
+	if err != nil || len(assets) != 1 {
+		t.Fatalf("GetByIDs: %v %v", assets, err)
+	}
+	auth := assets[0].Auth
+	if len(auth) != 1 {
+		t.Fatalf("auth=%v", auth)
+	}
+	if auth[0]["source"] != db.AuthSourceAgent {
+		t.Errorf("source=%v want agent", auth[0]["source"])
+	}
+	if auth[0]["type"] != "password" || auth[0]["status"] != "valid" {
+		t.Errorf("entry not normalized: %v", auth[0])
+	}
+
+	var refused int
+	if err := d.QueryRow(`SELECT count(*) FROM assets WHERE ip = '10.61.8.11'`).Scan(&refused); err != nil {
+		t.Fatal(err)
+	}
+	if refused != 0 {
+		t.Errorf("a refused asset must not be stored, found %d rows", refused)
+	}
+}
