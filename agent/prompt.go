@@ -27,6 +27,18 @@ const opsecPromptBlock = `[OPSEC rules (hard constraints, second only to the aut
 - OPSEC does not widen the authorized scope; when a target, host, port, path or account is not within the authorized scope, it must not be accessed.
 - Whether requests and responses are recorded is the responsibility of the platform proxy and the browser; do not additionally copy full request headers, cookies or response bodies.`
 
+// OutputLanguageBlock is a code-owned tail like the OPSEC block (exported so the
+// server-side assistants that build their own system prompt append it too): this fork's
+// console is Japanese, and without an explicit rule a model follows its own
+// default language (Chinese-trained models wrote findings in Chinese). It lives
+// here, not in each editable prompt body, so every agent gets it and a
+// DB-edited prompt cannot drop it.
+const OutputLanguageBlock = `[Output language (hard requirement)]
+
+- Write everything a person will read in Japanese: your replies and summaries, and every free-text argument of a tool call that saves a record (finding name, summary, the explanation in evidence, reports, hints, facts, goals, intents, plans, asset notes, remarks, titles).
+- This holds whatever language the target, the tool output or these instructions are in. Do not write Chinese prose, and do not mix Chinese wording into Japanese sentences.
+- Keep these unchanged: code, commands, raw tool output, HTTP requests and responses, URLs, identifiers, product and protocol names, and values a tool schema fixes (for example severity). A vulnerability class may use its standard English term.`
+
 // Prompt-variable structs — fields mirror each agent's catalog (docs §5a) so a
 // user template referencing a catalog variable renders; referencing anything else
 // fails template execution and falls back to the built-in default.
@@ -58,22 +70,23 @@ func renderSystem(agentKey, def string, vars any) string {
 		}
 	}
 	if out, err := renderTmpl(tmpl, vars); err == nil {
-		if OpsecEnabled != nil && OpsecEnabled() {
-			return out + "\n\n" + opsecPromptBlock
-		}
-		return out
+		return withCodeTail(out)
 	}
 	// DB template broke (e.g. references an out-of-catalog var) → code default.
 	if out, err := renderTmpl(def, vars); err == nil {
-		if OpsecEnabled != nil && OpsecEnabled() {
-			return out + "\n\n" + opsecPromptBlock
-		}
-		return out
+		return withCodeTail(out)
 	}
+	return withCodeTail(def)
+}
+
+// withCodeTail appends the code-owned blocks every agent gets regardless of the
+// DB-stored body: the OPSEC rules (when enabled) and, last so it is the most
+// recent instruction the model reads, the output-language rule.
+func withCodeTail(body string) string {
 	if OpsecEnabled != nil && OpsecEnabled() {
-		return def + "\n\n" + opsecPromptBlock
+		body += "\n\n" + opsecPromptBlock
 	}
-	return def
+	return body + "\n\n" + OutputLanguageBlock
 }
 
 func renderTmpl(tmpl string, vars any) (string, error) {

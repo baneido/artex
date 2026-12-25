@@ -10,7 +10,7 @@ func TestRenderSystemOverrideAndFallback(t *testing.T) {
 
 	// no override → built-in default
 	PromptOverride = nil
-	if got := renderSystem("planner", "DEFAULT", PlannerVars{Goal: "g"}); got != "DEFAULT" {
+	if got := renderSystem("planner", "DEFAULT", PlannerVars{Goal: "g"}); got != "DEFAULT\n\n"+OutputLanguageBlock {
 		t.Fatalf("no override should give default, got %q", got)
 	}
 
@@ -21,15 +21,23 @@ func TestRenderSystemOverrideAndFallback(t *testing.T) {
 		}
 		return "", false
 	}
-	if got := renderSystem("planner", "DEFAULT", PlannerVars{Goal: "take X", Scope: "*.x.com"}); got != "goal:take X scope:*.x.com" {
+	if got := renderSystem("planner", "DEFAULT", PlannerVars{Goal: "take X", Scope: "*.x.com"}); got != "goal:take X scope:*.x.com\n\n"+OutputLanguageBlock {
 		t.Fatalf("override render: %q", got)
 	}
 
 	// override referencing a non-catalog var → execution error → fallback to default
 	PromptOverride = func(k string) (string, bool) { return "{{.NotInCatalog}}", true }
-	if got := renderSystem("planner", "DEFAULT", PlannerVars{Goal: "x"}); got != "DEFAULT" {
+	if got := renderSystem("planner", "DEFAULT", PlannerVars{Goal: "x"}); got != "DEFAULT\n\n"+OutputLanguageBlock {
 		t.Fatalf("bad var should fall back to default, got %q", got)
 	}
+
+	// the output-language rule is the last block, after OPSEC when that is on
+	t.Cleanup(func() { OpsecEnabled = nil })
+	OpsecEnabled = func() bool { return true }
+	if got := renderSystem("worker", "DEFAULT", WorkerVars{}); !strings.HasSuffix(got, opsecPromptBlock+"\n\n"+OutputLanguageBlock) || !strings.Contains(OutputLanguageBlock, "Japanese") {
+		t.Fatalf("code tail order wrong: %q", got)
+	}
+	OpsecEnabled = nil
 
 	// full plannerSystem path: DB body [A] is honored, then the code-owned tail
 	// [C] (intermediate artifact output rules) is ALWAYS appended — editing the body can't drop it.
