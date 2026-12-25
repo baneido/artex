@@ -5,7 +5,6 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   GlobeIcon,
-  KeyRoundIcon,
   LayoutTemplateIcon,
   LinkIcon,
   type LucideIcon,
@@ -16,6 +15,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { AssetAuthDialog } from "@/components/asset-auth-dialog";
 import { AssetDslSearch } from "@/components/asset-dsl-search";
 import { ScopeTextEditor } from "@/components/scope-text-editor";
 import {
@@ -650,7 +650,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
               ui("screen.c3405f8c7d9d39"),
               ui("screen.71150dc5f9bf29"),
               ui("screen.0d6a14a9ab254e"),
-              ui("screen.d2d648bd1c94b7"),
+              "Credentials",
               ui("screen.a488e93d69cc12"),
               ui("screen.ed31fbb483ee1b"),
             ]}
@@ -688,24 +688,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
                     <Chips items={asset.technologies ?? []} />
                   </TableCell>
                   <TableCell>
-                    {(asset.auth ?? []).length === 0 ? (
-                      <span className="text-muted-foreground text-xs">—</span>
-                    ) : (
-                      (asset.auth ?? []).map((authItem) => {
-                        const item = authItem as Record<string, string>;
-                        return (
-                          <span
-                            key={`${asset.id}-${item.type ?? ""}-${item.username ?? ""}-${JSON.stringify(item)}`}
-                            className="inline-flex items-center gap-1 text-[11px]"
-                          >
-                            <KeyRoundIcon className="size-3 text-muted-foreground" />
-                            <span className="font-mono">
-                              {item.type || item.username || ui("screen.d2d648bd1c94b7")}
-                            </span>
-                          </span>
-                        );
-                      })
-                    )}
+                    <AssetAuthDialog asset={asset} onSaved={refresh} />
                   </TableCell>
                   <TableCell>
                     <SourceCell asset={asset} />

@@ -86,6 +86,11 @@ func (s *Server) listCompanies(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	// The console edits company credentials, so this response carries them.
+	if err := cs.LoadCompanyAuth(companies); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
 	writeJSON(w, 200, companies)
 }
 
@@ -172,7 +177,52 @@ func (s *Server) getCompany(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"company": c, "scope": scope})
+	auth, err := cs.CompanyAuth(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"company": c, "scope": scope, "auth": auth})
+}
+
+// =====================================================================
+// PUT /api/companies/{id}/auth
+// =====================================================================
+
+// setCompanyAuth replaces the credentials stored on a company: the ones the
+// operator was given for the engagement. The body carries the full list, so
+// removing an entry is sending the list without it. Only the operator writes
+// here, so every entry is stamped as operator-supplied.
+func (s *Server) setCompanyAuth(w http.ResponseWriter, r *http.Request) {
+	cs := s.companyStore()
+	if cs == nil {
+		writeErr(w, 503, "database unavailable")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, 400, "invalid id")
+		return
+	}
+	var req struct {
+		Auth []map[string]any `json:"auth"`
+	}
+	if !decodeCompanyMutationRequest(w, r, &req) {
+		return
+	}
+	items, err := db.NormalizeAuth(req.Auth, db.AuthSourceOperator, true)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	switch err := cs.SetCompanyAuth(id, items); {
+	case errors.Is(err, db.ErrCompanyNotFound):
+		writeErr(w, 404, err.Error())
+	case err != nil:
+		writeErr(w, 500, err.Error())
+	default:
+		writeJSON(w, 200, map[string]any{"auth": items})
+	}
 }
 
 // =====================================================================
@@ -515,12 +565,26 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 		case "root_domain":
 			id, err = as.UpsertRootDomain(db.UpsertRootDomainReq{Domain: a.Domain, ICP: a.ICP, TaskID: req.TaskID})
 		case "ip":
+			// Host-level credentials (a local administrator, a domain account):
+			// validated before the host is written, merged in after.
+			a.Auth, err = db.NormalizeAuth(a.Auth, db.AuthSourceOperator, false)
+			if err != nil {
+				break
+			}
 			id, err = as.UpsertIP(db.UpsertIPReq{IP: a.IP, BoundDomains: a.BoundDomains, OpenPorts: a.OpenPorts, TaskID: req.TaskID})
+			if err == nil {
+				err = as.AppendAssetAuth(id, a.Auth)
+			}
 		case "subdomain":
 			id, err = as.UpsertSubdomain(db.UpsertSubdomainReq{Domain: a.Domain, RecordType: a.RecordType, RecordValue: a.RecordValue, ICP: a.ICP, TaskID: req.TaskID})
 		case "app":
 			id, err = as.UpsertApp(db.UpsertAppReq{Name: a.AppName, BundleID: a.BundleID, Category: a.Category, Description: a.Description, ICP: a.AppICP, TaskID: req.TaskID})
 		case "service":
+			// The API is the operator's path: entries are stamped as operator-supplied.
+			a.Auth, err = db.NormalizeAuth(a.Auth, db.AuthSourceOperator, false)
+			if err != nil {
+				break
+			}
 			if a.URL != "" {
 				svcIP := a.ServiceIP
 				if svcIP == "" {
@@ -559,4 +623,46 @@ func (s *Server) insertAssets(w http.ResponseWriter, r *http.Request) {
 		results = append(results, result{Index: i, ID: id, Type: a.Type, Honeypot: metadata})
 	}
 	writeJSON(w, 200, map[string]any{"results": results, "errors": errs})
+}
+
+// =====================================================================
+// PUT /api/assets/{id}/auth
+// =====================================================================
+
+// setAssetAuth replaces the credentials stored on one service or ip asset. It is
+// the console's edit path: the body carries the full list, so removing an entry
+// is sending the list without it. Entries without a source are stamped as
+// operator-supplied; an entry an agent recorded keeps its source when edited.
+func (s *Server) setAssetAuth(w http.ResponseWriter, r *http.Request) {
+	as := s.assetStore()
+	if as == nil {
+		writeErr(w, 503, "database unavailable")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, 400, "invalid id")
+		return
+	}
+	var req struct {
+		Auth []map[string]any `json:"auth"`
+	}
+	if !decodeCompanyMutationRequest(w, r, &req) {
+		return
+	}
+	items, err := db.NormalizeAuth(req.Auth, db.AuthSourceOperator, false)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	switch err := as.SetAssetAuth(id, items); {
+	case errors.Is(err, db.ErrAssetNotFound):
+		writeErr(w, 404, err.Error())
+	case errors.Is(err, db.ErrAssetAuthUnsupported):
+		writeErr(w, 400, err.Error())
+	case err != nil:
+		writeErr(w, 500, err.Error())
+	default:
+		writeJSON(w, 200, map[string]any{"auth": items})
+	}
 }

@@ -59,10 +59,11 @@ func TestSideActualChatCheckpointToolResultAndTranscriptIsolation(t *testing.T) 
 	for _, streaming := range []bool{false, true} {
 		t.Run(map[bool]string{true: "stream", false: "atomic"}[streaming], func(t *testing.T) {
 			dir := t.TempDir()
-			file := filepath.Join(dir, "sessions", "conv-987654", "asset.txt")
-			if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			sessionDir := filepath.Join(dir, "sessions", "conv-987654")
+			if err := os.MkdirAll(sessionDir, 0o755); err != nil {
 				t.Fatal(err)
 			}
+			file := filepath.Join(sessionDir, "asset.txt")
 			if err := os.WriteFile(file, []byte("controlled-homepage-result"), 0600); err != nil {
 				t.Fatal(err)
 			}

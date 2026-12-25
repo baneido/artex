@@ -942,6 +942,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/assets/counts", s.assetCounts)
 	mux.HandleFunc("POST /api/assets", s.insertAssets)
 	mux.HandleFunc("DELETE /api/assets", s.deleteAssets)
+	mux.HandleFunc("PUT /api/assets/{id}/auth", s.setAssetAuth)
 
 	// company system
 	mux.HandleFunc("GET /api/companies", s.listCompanies)
@@ -949,6 +950,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/companies/{id}", s.getCompany)
 	mux.HandleFunc("DELETE /api/companies/{id}", s.deleteCompany)
 	mux.HandleFunc("POST /api/companies/{id}/scope", s.addCompanyScope)
+	mux.HandleFunc("PUT /api/companies/{id}/auth", s.setCompanyAuth)
 	mux.HandleFunc("POST /api/companies/reattribute", s.reattribute)
 
 	mux.HandleFunc("GET /api/exploration/frontier", s.frontier)
@@ -1002,6 +1004,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/traffic/all", s.deleteAllTraffic)
 	mux.HandleFunc("GET /api/traffic/exchange", s.getTrafficExchange)
 	mux.HandleFunc("GET /api/traffic/blob", s.getTrafficBlob)
+	mux.HandleFunc("POST /api/traffic/import/har", s.importTrafficHAR)
+	mux.HandleFunc("GET /api/traffic/export/har", s.exportTrafficHAR)
 	mux.HandleFunc("GET /api/commands", s.pgListCommands)
 	mux.HandleFunc("GET /api/commands/stats", s.pgToolStats) // call counts aggregated by tool
 	mux.HandleFunc("GET /api/llm/records", s.pgListLLMRecords)
@@ -1767,6 +1771,10 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		if req.ProfileID != nil {
 			if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
 				if apiKey == "" {
+					if !savedKeyAllowedForEndpoint(p.Format, p.BaseURL, p.Proxy, req.Provider, req.BaseURL, req.Proxy) {
+						writeJSON(w, 200, map[string]any{"ok": false, "error": "re-enter api_key when changing provider, base_url, or proxy"})
+						return
+					}
 					apiKey = p.APIKey
 				}
 				if baseURL == "" {
@@ -1824,6 +1832,10 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	if req.ProfileID != nil && (cfg.APIKey == "" || cfg.SessionHeaderKey == "") {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
 			if cfg.APIKey == "" {
+				if !savedKeyAllowedForEndpoint(p.Format, p.BaseURL, p.Proxy, req.Provider, req.BaseURL, req.Proxy) {
+					writeJSON(w, 200, map[string]any{"ok": false, "error": "re-enter api_key when changing provider, base_url, or proxy"})
+					return
+				}
 				cfg.APIKey = p.APIKey
 			}
 			if cfg.SessionHeaderKey == "" {
@@ -1833,8 +1845,18 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	}
 	if cfg.APIKey == "" {
 		s.cfgMu.Lock()
-		cfg.APIKey = s.llmCfg.APIKey
+		savedKey := s.llmCfg.APIKey
+		savedBase := s.llmCfg.BaseURL
+		savedProv := string(s.llmCfg.Format)
+		savedProxy := s.llmCfg.Proxy
 		s.cfgMu.Unlock()
+		if savedKey != "" {
+			if !savedKeyAllowedForEndpoint(savedProv, savedBase, savedProxy, req.Provider, req.BaseURL, req.Proxy) {
+				writeJSON(w, 200, map[string]any{"ok": false, "error": "re-enter api_key when changing provider, base_url, or proxy"})
+				return
+			}
+			cfg.APIKey = savedKey
+		}
 	}
 	if cfg.APIKey == "" {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "no API key provided"})

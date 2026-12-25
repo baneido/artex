@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { AddCredentialDialog, AssetAuthDialog, assetLabel, CompanyAuthDialog } from "@/components/asset-auth-dialog";
 import { AssetDslSearch } from "@/components/asset-dsl-search";
 import { IntelligencePanel } from "@/components/intelligence-panel";
 import { ScopeTextEditor } from "@/components/scope-text-editor";
@@ -108,7 +109,12 @@ const TABS = (ui: UITranslate): { key: string; label: string; icon: LucideIcon }
   { key: "app", label: ui("screen.63c73c4730f447"), icon: SmartphoneIcon },
   { key: "service", label: ui("screen.ec309ab207ef7f"), icon: LayoutTemplateIcon },
   { key: "endpoint", label: ui("screen.c80d519245a7e8"), icon: LinkIcon },
+  { key: "credential", label: "Credentials", icon: KeyRoundIcon },
 ];
+
+// The Credentials tab is a view, not an asset type: it lists the service and ip
+// assets that carry at least one credential.
+const CREDENTIAL_DSL = "has_auth==true";
 
 function AssetsContent() {
   const { ui, liveUI } = useUITranslation();
@@ -148,6 +154,7 @@ function AssetsContent() {
   const [total, setTotal] = React.useState(0);
   const [companies, setCompanies] = React.useState<Company[]>([]);
   const [counts, setCounts] = React.useState<Record<string, number>>({});
+  const [credentialCount, setCredentialCount] = React.useState(0);
   const [tab, setTab] = React.useState("company");
   const [query, setQuery] = React.useState("");
   const [loaded, setLoaded] = React.useState(false);
@@ -183,6 +190,12 @@ function AssetsContent() {
       .then(setCounts)
       .catch(() => {
         /* Keep the last successful counters on a transient failure. */
+      });
+    api
+      .searchAssets(CREDENTIAL_DSL, "", 1, 0)
+      .then((r) => setCredentialCount(r.total))
+      .catch(() => {
+        /* Keep the last successful counter on a transient failure. */
       });
   }, []);
 
@@ -290,7 +303,12 @@ function AssetsContent() {
     const offset = page * size;
     const run = async () => {
       try {
-        const r = dsl ? await api.searchAssets(dsl, tab, size, offset) : await api.assets(tab, size, offset);
+        let r: { assets: Asset[]; total: number };
+        if (tab === "credential") {
+          r = await api.searchAssets(dsl ? `${CREDENTIAL_DSL} AND (${dsl})` : CREDENTIAL_DSL, "", size, offset);
+        } else {
+          r = dsl ? await api.searchAssets(dsl, tab, size, offset) : await api.assets(tab, size, offset);
+        }
         if (assetsRequestRef.current !== request) return;
         setRows(r.assets);
         setRowsTab(tab);
@@ -330,7 +348,12 @@ function AssetsContent() {
 
   const companyName = (id?: number) => (id ? (companyById.get(id) ?? "") : "");
 
-  const tabCounts: Record<string, number> = { ...counts, company: companies.length };
+  const companiesWithCredentials = companies.filter((c) => (c.auth?.length ?? 0) > 0);
+  const tabCounts: Record<string, number> = {
+    ...counts,
+    company: companies.length,
+    credential: credentialCount + companiesWithCredentials.length,
+  };
   const totalAssets = Object.values(counts).reduce((a, b) => a + b, 0);
 
   // rows are already the current server-side page.
@@ -408,6 +431,13 @@ function AssetsContent() {
           <Button variant="outline" size="sm" onClick={refresh} disabled={loading}>
             <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} /> {ui("screen.aee88743413144")}
           </Button>
+          <AddCredentialDialog
+            companies={companies}
+            onSaved={(kind) => {
+              setTab(kind === "company" ? "company" : "credential");
+              refresh();
+            }}
+          />
           <CompanyDialog onSaved={refresh} />
         </div>
       </div>
@@ -435,6 +465,7 @@ function AssetsContent() {
                     <TableHead>{ui("screen.409d0719010a46")}</TableHead>
                     <TableHead className="w-24 text-right">{ui("screen.ae4728f0882849")}</TableHead>
                     <TableHead>{ui("screen.c3f497207f2e9c")}</TableHead>
+                    <TableHead>Credentials</TableHead>
                     <TableHead className="w-36 text-right">{ui("screen.ed31fbb483ee1b")}</TableHead>
                   </TableRow>
                 </TableHeader>
@@ -461,6 +492,9 @@ function AssetsContent() {
                           <span className="text-xs text-muted-foreground">{ui("screen.8d66a21a659363")}</span>
                         )}
                       </TableCell>
+                      <TableCell>
+                        <CompanyAuthDialog company={c} onSaved={refresh} />
+                      </TableCell>
                       <TableCell className="text-right">
                         <div className="flex items-center justify-end gap-1.5">
                           <EditScopeDialog company={c} onSaved={refresh} />
@@ -483,7 +517,7 @@ function AssetsContent() {
                   ))}
                   {companies.length === 0 && (
                     <TableRow>
-                      <TableCell colSpan={4} className="py-10 text-center text-sm text-muted-foreground">
+                      <TableCell colSpan={5} className="py-10 text-center text-sm text-muted-foreground">
                         {ui("screen.1b38865e529a92")}
                       </TableCell>
                     </TableRow>
@@ -541,7 +575,15 @@ function AssetsContent() {
         <TabsContent value="ip" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
           {searchBox}
           <AssetCard
-            cols={["", "IP", ui("screen.ace9cc9aa062fe"), ui("screen.dd799f925f944f"), ui("screen.b4de56b75bf521"), ""]}
+            cols={[
+              "",
+              "IP",
+              ui("screen.ace9cc9aa062fe"),
+              ui("screen.dd799f925f944f"),
+              ui("screen.b4de56b75bf521"),
+              "Credentials",
+              "",
+            ]}
             loaded={loaded}
             total={total}
             page={page}
@@ -567,6 +609,9 @@ function AssetsContent() {
                     items={(a.open_ports ?? []).map((p) => (p.service ? `${p.port}/${p.service}` : String(p.port)))}
                     mono
                   />
+                </TableCell>
+                <TableCell>
+                  <AssetAuthDialog asset={a} onSaved={refresh} />
                 </TableCell>
                 <TableCell className="w-8 pl-0">
                   <Button
@@ -693,7 +738,7 @@ function AssetsContent() {
               ui("screen.06f7d73412128f"),
               ui("screen.c3405f8c7d9d39"),
               ui("screen.0d6a14a9ab254e"),
-              ui("screen.d2d648bd1c94b7"),
+              "Credentials",
               "",
             ]}
             loaded={loaded}
@@ -710,19 +755,20 @@ function AssetsContent() {
               const isHttp = a.service_type === "http";
               const svc = a.service_name || (isHttp ? "http" : "") || a.service_type || "";
               let domainCell: React.ReactNode = "—";
-              if (isHttp && a.url) {
+              const safeHttpUrl = a.url && /^https?:\/\//i.test(a.url.trim()) ? a.url.trim() : "";
+              if (isHttp && safeHttpUrl) {
                 domainCell = (
                   <a
-                    href={a.url}
+                    href={safeHttpUrl}
                     target="_blank"
                     rel="noreferrer"
                     className="text-blue-600 hover:underline dark:text-blue-400"
                   >
-                    {a.domain || a.url}
+                    {a.domain || safeHttpUrl}
                   </a>
                 );
-              } else if (a.domain) {
-                domainCell = a.domain;
+              } else if (a.domain || a.url) {
+                domainCell = a.domain || a.url;
               }
               return (
                 <TableRow key={a.id} className={selected.has(a.id) ? "bg-muted/40" : undefined}>
@@ -755,20 +801,7 @@ function AssetsContent() {
                     <Chips items={a.technologies ?? []} />
                   </TableCell>
                   <TableCell>
-                    {(a.auth ?? []).length === 0 ? (
-                      <span className="text-xs text-muted-foreground">—</span>
-                    ) : (
-                      (a.auth ?? []).map((authItem, i) => {
-                        const item = authItem as Record<string, string>;
-                        const label = item.type || item.username || ui("screen.d2d648bd1c94b7");
-                        return (
-                          <span key={i} className="inline-flex items-center gap-1 text-[11px]">
-                            <KeyRoundIcon className="size-3 text-muted-foreground" />
-                            <span className="font-mono">{label}</span>
-                          </span>
-                        );
-                      })
-                    )}
+                    <AssetAuthDialog asset={a} onSaved={refresh} />
                   </TableCell>
                   <TableCell className="w-8 pl-0">
                     <Button
@@ -832,6 +865,62 @@ function AssetsContent() {
                   >
                     <Trash2Icon className="size-3.5" />
                   </Button>
+                </TableCell>
+              </TableRow>
+            ))}
+          </AssetCard>
+        </TabsContent>
+
+        {/* Credentials */}
+        <TabsContent value="credential" className="mt-0 flex min-h-0 flex-1 flex-col gap-2">
+          {searchBox}
+          {/* Credentials given for a whole engagement live on the company, not on an asset. */}
+          {companiesWithCredentials.length > 0 && (
+            <Card className="max-h-56 shrink-0 overflow-auto py-0">
+              <Table>
+                <TableHeader className="sticky top-0 z-10 bg-card">
+                  <TableRow>
+                    <TableHead>Company (whole engagement)</TableHead>
+                    <TableHead>Credentials</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {companiesWithCredentials.map((c) => (
+                    <TableRow key={c.id}>
+                      <TableCell>
+                        <div className="flex items-center gap-2">
+                          <CompanyAvatar name={c.name} logo={c.logo} />
+                          <span className="font-medium">{c.name}</span>
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <CompanyAuthDialog company={c} onSaved={refresh} />
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </Card>
+          )}
+          <AssetCard
+            cols={["Used on", "Kind", "Company", "Credentials"]}
+            loaded={loaded}
+            total={total}
+            page={page}
+            size={size}
+            onSize={setSize}
+            onPage={setPage}
+            emptyText='No credentials on a target yet. Click "Add credential" in the top right; agents add the ones they find here too.'
+          >
+            {slice(tabData("credential")).map((a) => (
+              <TableRow key={a.id}>
+                <TableCell className="font-mono text-xs font-medium">{assetLabel(a)}</TableCell>
+                <TableCell className="text-xs">
+                  {a.type === "ip" ? "host" : a.service_name || (a.service_type === "http" ? "http" : "service")}
+                </TableCell>
+                <TableCell className="text-xs">{companyName(a.company_id) || "—"}</TableCell>
+                <TableCell>
+                  <AssetAuthDialog asset={a} onSaved={refresh} />
                 </TableCell>
               </TableRow>
             ))}
@@ -929,6 +1018,7 @@ function AssetCard({
   rows: dataRows,
   selected,
   onToggleAll,
+  emptyText,
   children,
 }: {
   cols: string[];
@@ -941,6 +1031,7 @@ function AssetCard({
   rows?: Asset[];
   selected?: Set<number>;
   onToggleAll?: (ids: number[]) => void;
+  emptyText?: string;
   children: React.ReactNode;
 }) {
   const { ui } = useUITranslation();
@@ -980,7 +1071,7 @@ function AssetCard({
             ) : (
               <TableRow>
                 <TableCell colSpan={cols.length} className="py-12 text-center text-sm text-muted-foreground">
-                  {loaded ? ui("screen.ef3763ae265043") : ui("screen.4927a53bcc886a")}
+                  {loaded ? (emptyText ?? ui("screen.ef3763ae265043")) : ui("screen.4927a53bcc886a")}
                 </TableCell>
               </TableRow>
             )}

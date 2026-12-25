@@ -406,8 +406,9 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	env := append([]string(nil), sessionEnv...) // session proxy env
-	for k, v := range params {                  // mirror scalar params to TOOL_<NAME>
+	// session proxy + isolated temp dir + param env; used by both run paths below
+	env := append(toolguard.EnsureTempEnv(workDir, sessionEnv), "PYTHONSAFEPATH=1")
+	for k, v := range params { // mirror scalar params to TOOL_<NAME>
 		if sv, ok := scalarStr(v); ok {
 			env = append(env, "TOOL_"+strings.ToUpper(k)+"="+sv)
 		}
@@ -426,7 +427,7 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 	}
 	c := exec.Command(interp, tmp)
 	c.Dir = workDir
-	c.Env = append(os.Environ(), env...)
+	c.Env = toolguard.MergeEnv(os.Environ(), env)
 	c.Stdin = bytes.NewReader(pj) // params JSON goes on stdin
 	res := toolguard.Run(runCtx, toolguard.FromEnv(), c)
 	body := res.Output

@@ -136,6 +136,9 @@ func run() int {
 	srv := server.New(ctx, mgr, skillDir, *dataDir, config.BaseDir())
 	defer srv.Close()
 	go srv.StartIntelScheduler(ctx)
+	// Remove bootstrap DB/LLM secrets from the process environment now that the
+	// server has loaded them, so agent shells and tools never inherit them.
+	server.ScrubStartupSecrets()
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),

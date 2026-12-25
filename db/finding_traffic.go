@@ -414,6 +414,53 @@ func (s *ExplorationStore) RecordFinding(ctx context.Context, in RecordFindingIn
 	return
 }
 
+// ExplorationFindingCandidate is a lightweight view of an already-recorded
+// finding in the current exploration, used for deterministic fingerprint dedup.
+type ExplorationFindingCandidate struct {
+	FindingID int64
+	NodeID    int64
+	VulnClass string
+	Name      string
+	Summary   string
+	Evidence  string
+	AssetIDs  []int64
+}
+
+// ListFindingCandidates returns active (non-dismissed) findings recorded in
+// this exploration for deterministic duplicate detection.
+func (s *ExplorationStore) ListFindingCandidates(limit int) ([]ExplorationFindingCandidate, error) {
+	if s == nil || s.db == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.db.Query(`SELECT f.id, f.node_id, COALESCE(f.vulnclass,''), COALESCE(f.name,''), COALESCE(f.summary,''), COALESCE(f.evidence,''), COALESCE(f.asset_ids,'[]'::jsonb)
+FROM findings f
+JOIN exploration_nodes n ON n.id = f.node_id
+WHERE n.exploration_id = $1
+  AND COALESCE(f.status,'') NOT IN ('false_positive', 'ignored', 'duplicate')
+ORDER BY f.id DESC
+LIMIT $2`, s.expID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ExplorationFindingCandidate
+	for rows.Next() {
+		var c ExplorationFindingCandidate
+		var rawAssets []byte
+		if err := rows.Scan(&c.FindingID, &c.NodeID, &c.VulnClass, &c.Name, &c.Summary, &c.Evidence, &rawAssets); err != nil {
+			return nil, err
+		}
+		if len(rawAssets) > 0 {
+			_ = json.Unmarshal(rawAssets, &c.AssetIDs)
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
 func (d *DB) FindingIDByNodeID(nodeID int64) (id int64, err error) {
 	err = d.QueryRow(`SELECT id FROM findings WHERE node_id=$1`, nodeID).Scan(&id)
 	return

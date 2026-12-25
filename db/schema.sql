@@ -32,6 +32,10 @@ CREATE TABLE IF NOT EXISTS companies (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Credentials the operator was given for the engagement (domain accounts, VPN
+-- logins, application test accounts). They are a value of the company, like its
+-- scope rules, and use the entry format of assets.auth. Backfill for old databases.
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS auth JSONB[] NOT NULL DEFAULT '{}';
 CREATE INDEX IF NOT EXISTS idx_companies_nkey ON companies(nkey);
 DROP TRIGGER IF EXISTS trg_companies_upd ON companies;
 CREATE TRIGGER trg_companies_upd BEFORE UPDATE ON companies

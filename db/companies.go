@@ -29,6 +29,11 @@ type CompanyWithScope struct {
 	Company
 	Scope      []ScopeRule `json:"scope"`
 	AssetCount int         `json:"asset_count"`
+
+	// Auth is filled only by LoadCompanyAuth, for the operator console. The list
+	// methods leave it empty, so nothing built on them (agent tools, the MCP API)
+	// carries credentials by accident. See company_auth.go.
+	Auth []map[string]any `json:"auth,omitempty"`
 }
 
 // ScopeRule is one company_scope row.

@@ -30,7 +30,7 @@ body:
     attributes:
       label: Version / Commit SHA
       description: Output of `git rev-parse --short HEAD` or version shown in the console.
-      placeholder: v0.3.32-failsafe.1
+      placeholder: v0.3.32-failsafe.3
     validations:
       required: true
   - type: dropdown
