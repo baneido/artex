@@ -392,7 +392,7 @@ function TaskDetailInner() {
   }, [id]);
   React.useEffect(() => {
     load();
-    const timer = setInterval(load, 5000);
+    const timer = setInterval(() => load(), 5000);
     return () => clearInterval(timer);
   }, [load]);
 
